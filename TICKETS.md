@@ -146,11 +146,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Result: Built and reviewed (3 reviews). Relink rewrites the timeline files and the media list (`draft_meta_info.json`); CapCut's own caches (`mini_draft.json`, `patch.json`, subdraft, `.bak`) are left alone. Awaiting Treyson's check in CapCut (see CHECKS.md).
 ## 2. Timeline and clips
 
-- [ ] **CC-020 · Ripple editing** · Size M · Evidence A · Needs CC-002
+- [~] **CC-020 · Ripple editing** · Size M · Evidence A · Needs CC-002
   - Tool: `ripple_delete`, `insert_gap`, `close_gaps`
   - Scope: Shift later clips on chosen tracks or all tracks, keeping captions and audio in step.
   - Out of scope: Cutting clips that cross the edit point unless asked.
   - Done when: Later clips move by exactly the right amount, with no overlaps.
+  - Result: Built and reviewed (2 reviews, approved). ripple_delete, insert_gap, close_gaps; only the chosen track(s) shift (scope all = every track except skipTracks); whole call refused if it would create an overlap or flip clip order; refused when markers or other time-anchored data exist; subtitle_fragment_info_list is not shifted (warning). Track locks are unknown in the file format, so skipTracks is used instead. Huge/unsafe times are now refused in all time-taking tools. Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-021 · Duplicate and copy clips** · Size M · Evidence A · Needs CC-004
   - Tool: `copy_segments(fromDraft, segmentIds, toDraft, atSec)`

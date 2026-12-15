@@ -26,7 +26,7 @@ const tlArg = { timeline: z.string().optional().describe('timeline name or ID; d
 const ok = obj => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] });
 const err = e => ({ content: [{ type: 'text', text: 'ERROR: ' + (e && e.message || e) }], isError: true });
 const wrap = fn => async (a) => { try { return ok(await fn(a)); } catch (e) { return err(e); } };
-const sec = v => { if (v < 0) throw new Error('times cannot be negative'); return v == null ? undefined : Math.round(v * US); };
+const sec = v => { if (v < 0) throw new Error('times cannot be negative'); if (v == null) return undefined; const u = Math.round(v * US); if (!Number.isSafeInteger(u)) throw new Error('that time is out of range'); return u; };
 
 // media-placement option shape shared by add_video/image/audio
 const placeOpts = {
@@ -353,6 +353,33 @@ s.tool('capcut_split_segment', 'Split a segment into two at a timeline time.',
 
 s.tool('capcut_delete_segment', 'Remove a segment.',
   { draft: z.string(), ...tlArg, segmentId: z.string() }, wrap(async (a) => edit(a, 'delete_segment', d => d.deleteSegment(a.segmentId))));
+
+const rippleArgs = { skipTracks: z.array(z.number().int().min(0)).max(200).optional().describe('track indexes that must not move (e.g. a locked track; the project file does not say which tracks are locked)'), dryRun: z.boolean().optional().describe('only report what would move and change nothing') };
+const RIPPLE_NOTE = ' Only whole clips move (their keyframes, animations, fades and speed travel with them); no clip is ever cut unless splitCrossing says so. Refused, with nothing changed, if a move would make clips overlap on a track, would separate a clip from the transition into its next clip, or if the timeline holds markers or other time-anchored data this tool cannot move. Order never changes; the timeline length is recalculated. Session edit, one undo step; capcut_save keeps it. dryRun previews exactly what would happen.';
+s.tool('capcut_ripple_delete', 'Delete a clip and pull the clips after it left by its length. scope "track" (default) moves only later clips on the same track; "all" also moves clips of every other track except skipTracks (keeps captions, audio and overlays in step). Clips that start before the end of the removed span stay where they are, and are listed under leftInPlace; a clip of another moved track that lies inside the removed span would collide with what moves, so it is refused unless deleteCovered is true (then it is deleted too).' + RIPPLE_NOTE,
+  { draft: z.string(), ...tlArg, segmentId: z.string(), scope: z.enum(['track', 'all']).optional(), deleteCovered: z.boolean().optional().describe('with scope "all": also delete clips on other tracks that lie completely inside the removed span'), ...rippleArgs },
+  wrap(async a => {
+    const o = { scope: a.scope, skipTracks: a.skipTracks, deleteCovered: !!a.deleteCovered, dryRun: !!a.dryRun };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.rippleDelete(a.segmentId, o) };
+    return edit(a, 'ripple_delete', d => ({ draft: a.draft, ...d.rippleDelete(a.segmentId, o) }));
+  }));
+
+s.tool('capcut_insert_gap', 'Open an empty gap of durSec at atSec: clips starting at or after atSec move later by durSec, on every track (default) or on one track (trackIndex), except skipTracks. A clip that is playing at atSec on a moved track is refused, or with splitCrossing true cut in two there (only its right half moves).' + RIPPLE_NOTE,
+  { draft: z.string(), ...tlArg, atSec: z.number().min(0), durSec: z.number().positive(), trackIndex: z.number().int().min(0).optional().describe('move only this track; default every track'), splitCrossing: z.boolean().optional(), ...rippleArgs },
+  wrap(async a => {
+    const o = { trackIndex: a.trackIndex, skipTracks: a.skipTracks, splitCrossing: !!a.splitCrossing, dryRun: !!a.dryRun };
+    const at = sec(a.atSec), dur = sec(a.durSec);
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.insertGap(at, dur, o) };
+    return edit(a, 'insert_gap', d => ({ draft: a.draft, ...d.insertGap(at, dur, o) }));
+  }));
+
+s.tool('capcut_close_gaps', 'Pull clips left to close the empty space between them, on one track (trackIndex) or on every track except skipTracks. Each track is closed on its own, so tracks can drift apart from each other: to keep tracks in step use capcut_ripple_delete with scope "all". Gaps shorter than minGapSec are kept (default: every gap is closed). The space before a track\'s first clip is kept unless fromStart is true.' + RIPPLE_NOTE,
+  { draft: z.string(), ...tlArg, trackIndex: z.number().int().min(0).optional(), minGapSec: z.number().min(0).optional(), fromStart: z.boolean().optional().describe('also close the space before the first clip'), ...rippleArgs },
+  wrap(async a => {
+    const o = { trackIndex: a.trackIndex, skipTracks: a.skipTracks, minGapUs: sec(a.minGapSec) ?? 0, fromStart: !!a.fromStart, dryRun: !!a.dryRun };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.closeGaps(o) };
+    return edit(a, 'close_gaps', d => ({ draft: a.draft, ...d.closeGaps(o) }));
+  }));
 
 s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibility on a segment.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), scale: z.number().optional(), scaleX: z.number().optional(), scaleY: z.number().optional(),

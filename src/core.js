@@ -1551,6 +1551,7 @@ export class CapCutDraft {
   moveSegment(segId, atUs, newTrackIndex) {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;
     if (newTrackIndex != null && !this.content.tracks[newTrackIndex]) throw new Error(`no track at index ${newTrackIndex}`);
+    if (!Number.isSafeInteger(atUs + dur)) throw new Error('that time is out of range');
     s.target_timerange.start = atUs;
     if (newTrackIndex != null) { tr.segments = tr.segments.filter(x => x.id !== segId); this.content.tracks[newTrackIndex].segments.push(s); }
     this._recalcDuration(); return { segmentId: segId, atSec: atUs / US, durSec: dur / US };
@@ -1558,6 +1559,7 @@ export class CapCutDraft {
   trimSegment(segId, { atUs, durUs, srcStartUs } = {}) {
     const { s } = this._find(segId);
     if (durUs != null && !(durUs > 0)) throw new Error('clip duration must be positive');
+    if (!Number.isSafeInteger((atUs ?? s.target_timerange.start) + (durUs ?? s.target_timerange.duration))) throw new Error('that time is out of range');
     if (atUs != null) s.target_timerange.start = atUs;
     if (durUs != null) { if (durUs < s.target_timerange.duration) cutKeyframes(s, 0, durUs); s.target_timerange.duration = durUs; if (s.source_timerange) s.source_timerange.duration = Math.round(durUs * (s.speed || 1)); }
     if (srcStartUs != null && s.source_timerange) s.source_timerange.start = srcStartUs;
@@ -1582,11 +1584,157 @@ export class CapCutDraft {
     return { left: segId, right: right.id };
   }
   deleteSegment(segId) { const { tr } = this._find(segId); tr.segments = tr.segments.filter(x => x.id !== segId); this._recalcDuration(); return { deleted: segId }; }
+
+  // ---------- ripple editing ----------
+  // Ripple tools move whole clips along the timeline and nothing else: keyframes, animations, fades, speed and
+  // source times are all measured from the clip's own start, so a clip that only moves needs no other change.
+  // Never cut unless asked (splitCrossing), never leave an overlap that was not there before, never reorder clips.
+  // dryRun runs the very same code on a throwaway copy of the content, so the preview is exactly what would happen.
+  _dry(dryRun, fn) {
+    if (!dryRun) return fn();
+    const keep = this.content; this.content = clone(keep);
+    try { return { ...fn(), dryRun: true }; } finally { this.content = keep; }
+  }
+  // time-anchored data outside the clips whose format has no example here: refuse rather than leave it behind
+  _rippleAnchors() {
+    const c = this.content, found = [];
+    const full = v => Array.isArray(v) ? v.length > 0 : isPlain(v) ? Object.keys(v).length > 0 : false;
+    // real projects hold { id, mark_items: [] } here when there are no markers; only a non-empty mark_items counts
+    const tm = c.time_marks;
+    if (tm != null && (isPlain(tm) ? (Array.isArray(tm.mark_items) ? tm.mark_items.length > 0 : Object.keys(tm).some(k => k !== 'id')) : full(tm) || typeof tm !== 'object')) found.push('time_marks');
+    if (full(c.materials?.time_marks)) found.push('materials.time_marks');
+    if (full(c.keyframe_graph_list)) found.push('keyframe_graph_list');
+    if (isPlain(c.keyframes)) for (const [k, v] of Object.entries(c.keyframes)) if (full(v)) found.push(`keyframes.${k}`);
+    if (found.length) throw new Error(`this timeline has time-anchored data that ripple editing cannot move yet (${found.join(', ')}); nothing changed`);
+  }
+  _rippleTracks({ trackIndex, skipTracks = [] }) {
+    const n = this.content.tracks.length;
+    for (const i of skipTracks) if (!Number.isInteger(i) || i < 0 || i >= n) throw new Error(`skipTracks: no track at index ${i}`);
+    if (trackIndex != null && (!Number.isInteger(trackIndex) || trackIndex < 0 || trackIndex >= n)) throw new Error(`no track at index ${trackIndex}`);
+    const list = trackIndex != null ? [trackIndex] : this.content.tracks.map((_, i) => i);
+    if (trackIndex != null && skipTracks.includes(trackIndex)) throw new Error(`track ${trackIndex} is in skipTracks`);
+    return list.filter(i => !skipTracks.includes(i));
+  }
+  // apply { id: newStart } for the clips of the given tracks (deleted ids are already gone), after checking
+  // that no clip overlaps another one on its track unless it did already, and no transition is torn apart
+  _rippleApply(tracks, newStart, oldTracks, deleted = new Set()) {
+    const c = this.content;
+    const overlaps = (segs, startOf) => {
+      const ss = segs.map(sg => ({ id: sg.id, a: startOf(sg), b: startOf(sg) + sg.target_timerange.duration })).sort((x, y) => x.a - y.a || x.b - y.b), out = new Set();
+      for (let i = 1; i < ss.length; i++) if (ss[i].a < ss[i - 1].b) out.add(ss[i - 1].id + '|' + ss[i].id);
+      return out;
+    };
+    const problems = [];
+    for (const ti of tracks) {
+      const before = oldTracks[ti], after = before.filter(sg => !deleted.has(sg.id));
+      const was = overlaps(before, sg => sg.target_timerange.start), now = overlaps(after, sg => newStart.has(sg.id) ? newStart.get(sg.id) : sg.target_timerange.start);
+      for (const k of now) if (!was.has(k)) { const [a, b] = k.split('|'); problems.push(`track ${ti}: ${a} would overlap ${b}`); }
+      const ordered = [...before].sort((x, y) => x.target_timerange.start - y.target_timerange.start);
+      for (let i = 0; i + 1 < ordered.length; i++) {
+        const cur = ordered[i], nxt = ordered[i + 1];
+        if (deleted.has(cur.id) || !refList(cur).some(id => findMat(c, id)[0] === 'transitions')) continue;
+        if (nxt.target_timerange.start !== cur.target_timerange.start + cur.target_timerange.duration) continue;
+        const at = sg => newStart.has(sg.id) ? newStart.get(sg.id) : sg.target_timerange.start;
+        if (deleted.has(nxt.id) || at(nxt) !== at(cur) + cur.target_timerange.duration) problems.push(`track ${ti}: clip ${cur.id} has a transition into the next clip, which this would separate or remove (take the transition off first)`);
+      }
+      const startOf = sg => newStart.has(sg.id) ? newStart.get(sg.id) : sg.target_timerange.start;
+      const rank = new Map([...before].sort((x, y) => x.target_timerange.start - y.target_timerange.start || before.indexOf(x) - before.indexOf(y)).map((sg, i) => [sg.id, i]));
+      const byNew = after.slice().sort((x, y) => startOf(x) - startOf(y) || rank.get(x.id) - rank.get(y.id));
+      for (let i = 1; i < byNew.length; i++) if (rank.get(byNew[i].id) < rank.get(byNew[i - 1].id)) { problems.push(`track ${ti}: clip ${byNew[i - 1].id} would move in front of clip ${byNew[i].id}, which stays where it is because it reaches into the moved range (skip that track with skipTracks, use scope "track", or shorten or move that clip first)`); break; }
+    }
+    for (const [id, st] of newStart) {
+      const sg = c.tracks.flatMap(t => t.segments || []).find(x => x.id === id);
+      if (st < 0 || !Number.isSafeInteger(st + sg.target_timerange.duration)) problems.push(`clip ${id}: the new time is out of range`);
+    }
+    if (problems.length) throw new Error(`refused, nothing changed: ${problems.slice(0, 10).join('; ')}${problems.length > 10 ? ` (and ${problems.length - 10} more)` : ''}`);
+    for (const tr of c.tracks) for (const sg of tr.segments || []) if (newStart.has(sg.id)) sg.target_timerange.start = newStart.get(sg.id);
+  }
+  _rippleReport(moves, extra = {}) {
+    const MAX = 200, durBefore = extra.durBefore;
+    const { durBefore: _d, ...rest } = extra;
+    this._recalcDuration();
+    const sub = this.content.extra_info?.subtitle_fragment_info_list;
+    const warnings = moves.length && Array.isArray(sub) && sub.length ? [`extra_info.subtitle_fragment_info_list has ${sub.length} entr${sub.length === 1 ? 'y' : 'ies'} with start_time/end_time that were NOT shifted; whether CapCut uses them is unknown`] : [];
+    return { ...rest, ...(warnings.length && { warnings }), movedCount: moves.length, moved: moves.slice(0, MAX).map(m => ({ segmentId: m.id, trackIndex: m.ti, fromSec: m.from / US, toSec: m.to / US })), ...(moves.length > MAX && { movedListTruncated: true }), durationBeforeSec: durBefore / US, durationSec: this.content.duration / US };
+  }
+  // delete one clip and pull later clips left by its length. scope "track": only its own track; "all": every track
+  // except skipTracks. Clips that start before the cut's end stay where they are. deleteCovered also deletes clips on the
+  // other moved tracks that lie completely inside the removed time span (captions of the deleted clip, say).
+  rippleDelete(segId, { scope = 'track', skipTracks = [], deleteCovered = false, dryRun = false } = {}) {
+    if (scope !== 'track' && scope !== 'all') throw new Error('scope must be "track" or "all"');
+    this._find(segId);
+    return this._dry(dryRun, () => {
+      const { tr: own, s: gone } = this._find(segId);      // looked up again: a dry run works on a copy of the content
+      this._rippleAnchors();
+      const c = this.content, ownIdx = c.tracks.indexOf(own);
+      const tracks = scope === 'track' ? [ownIdx] : this._rippleTracks({ skipTracks });
+      if (!tracks.includes(ownIdx)) throw new Error(`the clip's own track (${ownIdx}) is in skipTracks`);
+      const a = gone.target_timerange.start, d = gone.target_timerange.duration, b = a + d, durBefore = c.duration;
+      const oldTracks = c.tracks.map(t => [...(t.segments || [])]);
+      const deleted = new Set([segId]), newStart = new Map(), moves = [], covered = [], leftInPlace = [];
+      for (const ti of tracks) for (const sg of oldTracks[ti]) {
+        if (sg.id === segId) continue;
+        const t0 = sg.target_timerange.start, t1 = t0 + sg.target_timerange.duration;
+        if (t0 >= b) { newStart.set(sg.id, t0 - d); moves.push({ id: sg.id, ti, from: t0, to: t0 - d }); }
+        else if (ti !== ownIdx && t0 >= a && t1 <= b && d > 0) { if (deleteCovered) { deleted.add(sg.id); covered.push(sg.id); } else leftInPlace.push(sg.id); }
+        else if (t1 > a && ti !== ownIdx) leftInPlace.push(sg.id);
+      }
+      this._rippleApply(tracks, newStart, oldTracks, deleted);
+      for (const t of c.tracks) t.segments = (t.segments || []).filter(x => !deleted.has(x.id));
+      return this._rippleReport(moves, { durBefore, deleted: segId, ...(covered.length && { alsoDeleted: covered }), shiftedBySec: d / US, tracks, ...(leftInPlace.length && { leftInPlace, leftInPlaceNote: 'these clips overlap the removed time but were not moved or cut' }) });
+    });
+  }
+  // open a gap of durUs at atUs: clips that start at or after it move right. A clip that starts before atUs and ends after
+  // it is refused, or cut in two there when splitCrossing is true (then only its right half moves).
+  insertGap(atUs, durUs, { trackIndex, skipTracks = [], splitCrossing = false, dryRun = false } = {}) {
+    if (!(atUs >= 0)) throw new Error('atSec must be 0 or more');
+    if (!(durUs > 0)) throw new Error('durSec must be more than 0');
+    return this._dry(dryRun, () => {
+      this._rippleAnchors();
+      const c = this.content, tracks = this._rippleTracks({ trackIndex, skipTracks }), durBefore = c.duration;
+      const crossing = [];
+      for (const ti of tracks) for (const sg of c.tracks[ti].segments || []) { const t0 = sg.target_timerange.start; if (t0 < atUs && t0 + sg.target_timerange.duration > atUs) crossing.push({ id: sg.id, ti }); }
+      if (crossing.length && !splitCrossing) throw new Error(`refused, nothing changed: ${crossing.length} clip(s) cross ${atUs / US}s (${crossing.slice(0, 10).map(x => `${x.id} on track ${x.ti}`).join(', ')}); pick a time between clips, skip those tracks, or pass splitCrossing: true to cut them there`);
+      const oldTracks = c.tracks.map(t => [...(t.segments || [])]);
+      const split = [];
+      for (const x of crossing) { const r = this.splitSegment(x.id, atUs); split.push({ segmentId: x.id, newRightHalf: r.right, trackIndex: x.ti }); }
+      const before = c.tracks.map(t => [...(t.segments || [])]);
+      const newStart = new Map(), moves = [];
+      for (const ti of tracks) for (const sg of before[ti]) { const t0 = sg.target_timerange.start; if (t0 >= atUs) { newStart.set(sg.id, t0 + durUs); moves.push({ id: sg.id, ti, from: t0, to: t0 + durUs }); } }
+      this._rippleApply(tracks, newStart, before);
+      return this._rippleReport(moves, { durBefore, atSec: atUs / US, gapSec: durUs / US, tracks, ...(split.length && { split }) });
+    });
+  }
+  // pull clips left to close the empty space between them, on one track or on every track except skipTracks. Each track
+  // is closed on its own (so tracks can drift apart; use rippleDelete with scope "all" to keep them in step). Gaps shorter
+  // than minGapUs are kept. The space before the first clip is closed only with fromStart.
+  closeGaps({ trackIndex, skipTracks = [], minGapUs = 0, fromStart = false, dryRun = false } = {}) {
+    if (!(minGapUs >= 0)) throw new Error('minGapSec cannot be negative');
+    return this._dry(dryRun, () => {
+      this._rippleAnchors();
+      const c = this.content, tracks = this._rippleTracks({ trackIndex, skipTracks }), durBefore = c.duration;
+      const oldTracks = c.tracks.map(t => [...(t.segments || [])]), newStart = new Map(), moves = [], gaps = [];
+      for (const ti of tracks) {
+        let end = fromStart ? 0 : null, shift = 0;
+        for (const sg of [...oldTracks[ti]].sort((x, y) => x.target_timerange.start - y.target_timerange.start)) {
+          const t0 = sg.target_timerange.start, d = sg.target_timerange.duration;
+          if (end !== null && t0 - shift - end > 0 && t0 - shift - end >= Math.max(minGapUs, 1)) { gaps.push({ trackIndex: ti, atSec: (end + shift) / US, lengthSec: (t0 - shift - end) / US }); shift = t0 - end; }
+          if (shift > 0) { newStart.set(sg.id, t0 - shift); moves.push({ id: sg.id, ti, from: t0, to: t0 - shift }); }
+          end = Math.max(end ?? 0, t0 - shift + d);
+        }
+      }
+      this._rippleApply(tracks, newStart, oldTracks);
+      return this._rippleReport(moves, { durBefore, gapsClosed: gaps.length, gaps: gaps.slice(0, 200), tracks });
+    });
+  }
   setProps(segId, props = {}) { const { s } = this._find(segId);
     if (props.speed != null) {
       if (!(props.speed > 0)) throw new Error('speed must be positive');
       if (s.source_timerange) {
-        const was = s.target_timerange.duration; s.target_timerange.duration = Math.round(s.source_timerange.duration / props.speed);
+        const was = s.target_timerange.duration, nd = Math.round(s.source_timerange.duration / props.speed);
+        if (!(nd > 0)) throw new Error('clip duration must be positive');
+        if (!Number.isSafeInteger(nd + s.target_timerange.start)) throw new Error('that time is out of range');
+        s.target_timerange.duration = nd;
         if (was > 0) scaleKeyframes(s, s.target_timerange.duration / was, s.target_timerange.duration);
       }
     }
