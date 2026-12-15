@@ -51,6 +51,7 @@ All times at the tool boundary are in **seconds** (converted to CapCut's microse
 | Tool | Purpose |
 |---|---|
 | `capcut_list_drafts` | list drafts + duration + lock status |
+| `capcut_list_timelines` | the timelines of a draft: ID, name, which is main, length, whether its files exist |
 | `capcut_read_timeline` | full read: canvas, fps, tracks, every segment |
 | `capcut_clone_draft` | copy a draft (optionally emptied) for a fresh build |
 | `capcut_add_video / _image / _audio` | place media at a time on a track |
@@ -64,6 +65,8 @@ All times at the tool boundary are in **seconds** (converted to CapCut's microse
 | `capcut_raw_patch` | advanced deep-merge escape hatch for undocumented ops |
 | `capcut_validate` | overlaps, duplicate ids, missing media |
 | `capcut_save` / `capcut_discard` | persist / drop the session |
+
+**Timelines.** A project can hold several timelines (the tabs in CapCut). Every tool except `capcut_list_drafts`, `capcut_clone_draft` and `capcut_list_timelines` takes an optional `timeline` (name or ID); leave it out for the main timeline, exactly as before. An ID always wins; a name shared by two timelines is refused with the matching IDs listed. Each timeline has its own session, so edits to two timelines of one project never mix, and saving one writes nothing of the other. Only the main timeline also updates the project-level copies (`draft_info.json`, `template-2.tmp`) and the meta length; any other timeline writes just its own folder under `Timelines/`, and its backup is named `draft_info.json.<timeline id>.<time>.mcpbak` next to the project file. A project with no `Timelines` folder (typical on Windows) has one implicit timeline and accepts any `timeline` value for it. If `Timelines/project.json` is missing or damaged, the default timeline still works but choosing one or listing them gives a clear error. Clips that a timeline lacks a template for are copied from the project's other timelines before `CAPCUT_TEMPLATE_DRAFT`. `capcut_clone_draft` copies every timeline; with `empty: true` it empties every timeline.
 
 ## Companion skill
 A Claude **skill** ships in [`skills/capcut-reels/`](skills/capcut-reels/SKILL.md). It teaches Claude the full production pipeline these tools were built for — record → captions (WhisperFlow) → motion graphics (HyperFrames) → probe/render (ffprobe/ffmpeg) → assemble & caption the CapCut draft via this MCP. Copy the `capcut-reels` folder into your Claude skills directory to install it.
@@ -91,6 +94,7 @@ npm test
 Needs `ffmpeg`/`ffprobe` on PATH, and nothing else: no CapCut, and it doesn't matter whether CapCut is open. The tests start the real server on small made-up Mac and Windows style projects in a temporary folder. Your own projects are never touched.
 
 - `test/tools.test.js` — what each tool does to a project
+- `test/timelines.test.js` — projects with several timelines: choosing, editing and saving one, sessions, damaged indexes
 - `test/safety.test.js` — synced copies, running-app and stale-file guards, locks, project names
 - `test/helpers/` — the made-up projects and media, the harness (`w.save()` checks every file in the project after a save), and the stand-in for the "is CapCut running?" check, which is loaded only by the tests
 

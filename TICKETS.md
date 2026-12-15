@@ -69,11 +69,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: `npm test` passes from a clean checkout, and breaking the synced-copy logic makes it fail.
   - Result: 2026-12-16. 61 tests (`npm test`, about 8 s) cover all 17 tools on Mac and Windows style projects, synced copies, the running-app, stale-file and lock guards, and invalid names. Breaking the synced-copy logic fails 21 to 24 tests. Also fixed six small bugs it exposed: `add_track` ignoring the requested type, bad `trackIndex` leaving data behind on add and move, zero-length trims, negative times, and the `set_props` applied list. Known, left for later tickets: `read_timeline` ignores unsaved edits (CC-005); clips are not checked against track types; new clips copy extra settings from the template clip.
 
-- [ ] **CC-003 · Multiple timelines** · Size L · Evidence A · Needs CC-002
+- [~] **CC-003 · Multiple timelines** · Size L · Evidence A · Needs CC-002
   - Tool: `list_timelines(draft)`; optional `timeline` (name or ID) on every read and edit tool
   - Scope: Read `Timelines/project.json`, then open, edit, validate and save any timeline. Only the main timeline also updates the project-level copies. Default stays the main one.
   - Out of scope: Creating, renaming or reordering timelines (CC-031).
   - Done when: On a 3-timeline project, editing the second changes only its own files. Duplicate names ask for an ID.
+  - Result: 2026-12-16. Built, tested (97 tests) and reviewed twice; waiting for Treyson's check in CapCut (see `CHECKS.md`). `list_timelines` added, optional `timeline` (name or ID) on every other tool except `list_drafts` and `clone_draft`. Saving a non-main timeline writes only its own files plus a backup named per timeline in the project folder; the main timeline behaves as before. Verified against the real project layout: a non-main timeline's `template-2.tmp` is a byte copy of its `draft_info.json`. Two small side effects, both documented in the README: a blank timeline borrows missing clip templates from the project's other timelines first, and `clone_draft` with `empty:true` now empties every timeline.
 
 - [ ] **CC-004 · Clip extras helper** · Size M · Evidence A · Needs CC-002
   - Tool: none (internal, in `src/core.js`)

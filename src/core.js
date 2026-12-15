@@ -41,8 +41,82 @@ function mirrorFiles(dir, cPath, id) {
   if (tl && fs.existsSync(tl) && !fs.readFileSync(tl).equals(raw)) throw new Error('the project file and its Timelines copy differ; open and close the project in CapCut to resync, then retry');
   return found.filter(f => fs.readFileSync(f).equals(raw));
 }
+// a non-main timeline's own template-2.tmp, written only if it is a copy of the timeline file
+function ownMirror(cPath, raw) {
+  const f = path.join(path.dirname(cPath), 'template-2.tmp');
+  return fs.existsSync(f) && fs.readFileSync(f).equals(raw) ? [f] : [];
+}
 function writeAtomic(f, data) { const t = f + '.mcptmp'; fs.writeFileSync(t, data); fs.renameSync(t, f); }
 function checkName(n) { if (!n || n !== path.basename(n) || n.startsWith('.')) throw new Error(`invalid draft name: ${n}`); return n; }
+
+
+// ---- timelines ----
+// A newer project keeps Timelines/project.json (id, name per timeline, plus main_timeline_id) and one folder per
+// timeline. The project-level draft file and template-2.tmp are copies of the MAIN timeline only. An older or
+// Windows-style project has no Timelines folder: it has one implicit timeline.
+const safeId = id => typeof id === 'string' && id !== '' && id === path.basename(id) && !id.startsWith('.');
+const IDX_HELP = 'open and close the project in CapCut to rebuild it';
+// null: no Timelines folder (one implicit timeline). Throws, with a clear message, if the index is missing or unusable.
+function readIndex(dir) {
+  const tdir = path.join(dir, 'Timelines');
+  if (!fs.existsSync(tdir)) return null;
+  const pj = path.join(tdir, 'project.json');
+  if (!fs.existsSync(pj)) throw new Error(`Timelines/project.json is missing, so the timelines of this project cannot be listed; ${IDX_HELP}`);
+  let p;
+  try { p = JSON.parse(fs.readFileSync(pj, 'utf8')); } catch { throw new Error(`Timelines/project.json is not valid JSON; ${IDX_HELP}`); }
+  if (!p || typeof p !== 'object' || !Array.isArray(p.timelines) || !safeId(p.main_timeline_id)) throw new Error(`Timelines/project.json is malformed (needs a timelines list and a main_timeline_id); ${IDX_HELP}`);
+  const timelines = [];
+  for (const t of p.timelines) {
+    if (!t || typeof t !== 'object' || !safeId(t.id)) throw new Error(`Timelines/project.json is malformed (a timeline has no usable id); ${IDX_HELP}`);
+    if (t.is_marked_delete) continue;   // deleted in CapCut
+    timelines.push({ id: t.id, name: typeof t.name === 'string' ? t.name : '', main: t.id === p.main_timeline_id });
+  }
+  if (!timelines.some(t => t.main)) throw new Error(`Timelines/project.json is malformed (the main timeline is not in the list); ${IDX_HELP}`);
+  return { mainId: p.main_timeline_id, timelines };
+}
+const fmtTl = t => `${JSON.stringify(t.name)} (${t.id})${t.main ? ' [main]' : ''}`;
+
+// Which timeline of a project is meant. Returns { main, key, id, name, cPath, explicit, implicit }; cPath is the
+// file that holds that timeline. With nothing asked for, the main timeline is chosen even when the index is unusable.
+export function resolveTimeline(name, timeline) {
+  checkName(name);
+  const dir = path.join(DRAFTS_DIR, name), project = contentFile(dir);
+  if (!project) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
+  const asked = typeof timeline === 'string' && timeline.trim() !== '' ? timeline : null;
+  const base = { dir, explicit: asked !== null };
+  let idx;
+  try { idx = readIndex(dir); } catch (e) { if (asked === null) return { ...base, main: true, key: 'main', id: null, name: null, cPath: project, implicit: true }; throw e; }
+  if (!idx) return { ...base, main: true, key: 'main', id: null, name: null, cPath: project, implicit: true };   // any value resolves to the only timeline
+  let t;
+  if (asked === null) t = idx.timelines.find(x => x.main);
+  else {
+    const byId = idx.timelines.filter(x => x.id === asked);
+    const hits = byId.length ? byId : idx.timelines.filter(x => x.name === asked);
+    if (!hits.length) throw new Error(`no timeline "${asked}" in ${name}; available: ${idx.timelines.map(fmtTl).join(', ')}`);
+    if (hits.length > 1) throw new Error(`the name "${asked}" matches ${hits.length} timelines in ${name}; pass the ID of one of them: ${hits.map(fmtTl).join(', ')}`);
+    t = hits[0];
+  }
+  if (t.main) return { ...base, main: true, key: 'main', id: t.id, name: t.name, cPath: project, implicit: false };
+  const cPath = contentFile(path.join(dir, 'Timelines', t.id));
+  if (!cPath) throw new Error(`timeline ${fmtTl(t)} is listed in Timelines/project.json but its files are missing (Timelines/${t.id}); nothing was read or changed`);
+  return { ...base, main: false, key: t.id, id: t.id, name: t.name, cPath, implicit: false };
+}
+
+export function listTimelines(name) {
+  checkName(name);
+  const dir = path.join(DRAFTS_DIR, name), project = contentFile(dir);
+  if (!project) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
+  const read = f => { try { const c = JSON.parse(fs.readFileSync(f, 'utf8')); return { id: c.id, name: c.name, durationSec: +(c.duration / US).toFixed(3) }; } catch { return null; } };
+  const idx = readIndex(dir);
+  if (!idx) { const c = read(project) || {}; return { draft: name, implicit: true, mainTimelineId: c.id ?? null, timelines: [{ id: c.id ?? null, name: c.name || name, main: true, present: true, durationSec: c.durationSec ?? null }] }; }
+  return {
+    draft: name, mainTimelineId: idx.mainId,
+    timelines: idx.timelines.map(t => {
+      const f = t.main ? project : contentFile(path.join(dir, 'Timelines', t.id));
+      return { id: t.id, name: t.name, main: t.main, present: !!f, durationSec: f ? (read(f)?.durationSec ?? null) : null };
+    }),
+  };
+}
 
 function probeDur(file) {
   try { return Math.round(parseFloat(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file]).toString().trim()) * US); }
@@ -99,21 +173,34 @@ function capcutRunning() {
 }
 
 export class CapCutDraft {
-  constructor(name) {
+  constructor(name, timeline) {
     this.name = checkName(name);
     this.dir = path.join(DRAFTS_DIR, name);
-    this.cPath = contentFile(this.dir);
-    if (!this.cPath) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
+    this.tl = resolveTimeline(name, timeline);   // which timeline of the project; the main one by default
+    this.cPath = this.tl.cPath;
     this.raw = fs.readFileSync(this.cPath, 'utf8');
     this.content = JSON.parse(this.raw);
-    this.metaPath = path.join(this.dir, 'draft_meta_info.json');
+    this.metaPath = path.join(this.dir, 'draft_meta_info.json');   // describes the project; its length is the main timeline's
     this.meta = fs.existsSync(this.metaPath) ? JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) : null;
     this._tpl = null;
   }
   templates() {
     if (this._tpl) return this._tpl;
     let t = harvest(this.content);
-    // fill any missing segment type from the template draft
+    // fill any missing segment type from the other timelines of this project, then from the template draft
+    if (!t.video || !t.text || !t.audio) {
+      try {
+        for (const e of listTimelines(this.name).timelines) {
+          if (e.id === this.tl.id && !this.tl.implicit) continue;
+          const f = e.main ? contentFile(this.dir) : contentFile(path.join(this.dir, 'Timelines', e.id));
+          if (!f || f === this.cPath) continue;
+          try { const bt = harvest(JSON.parse(fs.readFileSync(f, 'utf8')));
+            for (const k of ['video', 'audio', 'text', 'image']) if (!t[k] && bt[k]) t[k] = bt[k];
+            for (const k of Object.keys(bt.tracks)) if (!t.tracks[k]) t.tracks[k] = bt.tracks[k];
+          } catch {}
+        }
+      } catch {}
+    }
     if (!t.video || !t.text || !t.audio) {
       try { const base = JSON.parse(fs.readFileSync(contentFile(path.join(DRAFTS_DIR, TEMPLATE_DRAFT)), 'utf8')); const bt = harvest(base);
         for (const k of ['video', 'audio', 'text', 'image']) if (!t[k] && bt[k]) t[k] = bt[k];
@@ -129,7 +216,7 @@ export class CapCutDraft {
   timeline() {
     const c = this.content;
     return {
-      name: this.name, durationSec: +(c.duration / US).toFixed(3), fps: c.fps,
+      name: this.name, ...(this.tl.explicit && { timeline: { id: this.tl.id ?? c.id, name: this.tl.name ?? (c.name || this.name), main: this.tl.main } }), durationSec: +(c.duration / US).toFixed(3), fps: c.fps,
       canvas: c.canvas_config && { w: c.canvas_config.width, h: c.canvas_config.height, ratio: c.canvas_config.ratio },
       locked: fs.existsSync(path.join(this.dir, '.locked')), capcutRunning: capcutRunning(),
       tracks: (c.tracks || []).map((tr, ti) => ({
@@ -313,14 +400,17 @@ export class CapCutDraft {
     if (!force && fs.existsSync(path.join(this.dir, '.locked'))) throw new Error('draft has a .locked file. CapCut is not running, so it is probably stale; pass force:true to save anyway.');
     if (fs.readFileSync(this.cPath, 'utf8') !== this.raw) throw new Error('draft changed on disk since it was loaded; discard and redo the edits.');
     const v = this.validate();
-    const targets = [this.cPath, ...mirrorFiles(this.dir, this.cPath, this.content.id)];
-    const backup = `${this.cPath}.${new Date().toISOString().replace(/[:.]/g, '-')}.mcpbak`;
+    // the main timeline is mirrored at project level; any other timeline owns only its own folder
+    const targets = [this.cPath, ...(this.tl.main ? mirrorFiles(this.dir, this.cPath, this.content.id) : ownMirror(this.cPath, fs.readFileSync(this.cPath)))];
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    // backups of other timelines are named after the timeline and kept next to the project file, so none can collide
+    const backup = this.tl.main ? `${this.cPath}.${stamp}.mcpbak` : path.join(this.dir, `${path.basename(this.cPath)}.${this.tl.id}.${stamp}.mcpbak`);
     fs.copyFileSync(this.cPath, backup);
     const out = JSON.stringify(this.content);
     for (const f of targets) writeAtomic(f, out);
     this.raw = out;
-    if (this.meta) { this.meta.tm_duration = this.content.duration; writeAtomic(this.metaPath, JSON.stringify(this.meta)); }
-    return { saved: this.name, backup, filesWritten: targets.length, durationSec: +(this.content.duration / US).toFixed(3), validation: v };
+    if (this.meta && this.tl.main) { this.meta.tm_duration = this.content.duration; writeAtomic(this.metaPath, JSON.stringify(this.meta)); }
+    return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, durationSec: +(this.content.duration / US).toFixed(3), validation: v };
   }
 }
 
@@ -338,6 +428,16 @@ export function cloneDraft(base, newName, { empty = false } = {}) {
     for (const tr of d.content.tracks) tr.segments = [];
     d.content.duration = 0;
     const r = d.save(); fs.unlinkSync(r.backup);
+    // the other timelines are emptied too, so no old clips hide in another tab
+    let others = [];
+    try { others = listTimelines(newName).timelines.filter(t => !t.main && t.present); } catch {}
+    for (const t of others) {
+      const o = new CapCutDraft(newName, t.id);
+      for (const k of Object.keys(o.content.materials || {})) if (Array.isArray(o.content.materials[k])) o.content.materials[k] = [];
+      for (const tr of o.content.tracks || []) tr.segments = [];
+      o.content.duration = 0;
+      fs.unlinkSync(o.save().backup);
+    }
   }
   return { created: newName, dir: dst };
 }

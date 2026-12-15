@@ -90,3 +90,25 @@ export function timelineCopies(style, { copies = style === 'mac', id = MAIN_ID }
   const main = CONTENT_NAME[style];
   return copies ? [main, 'template-2.tmp', `Timelines/${id}/${main}`, `Timelines/${id}/template-2.tmp`] : [main];
 }
+
+// ---- multi-timeline projects ----
+const put = (dir, name, data) => {
+  const file = path.join(dir, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data));
+};
+// write the files of one timeline folder (its draft file and a template-2.tmp copy of it)
+export function writeTimeline(dir, style, id, content) {
+  for (const n of [CONTENT_NAME[style], 'template-2.tmp']) put(dir, `Timelines/${id}/${n}`, content);
+}
+// replace Timelines/project.json; entries are { id, name, deleted? }
+export function writeIndex(dir, mainId, entries) {
+  put(dir, 'Timelines/project.json', { id: 'PROJECT-ID', main_timeline_id: mainId, timelines: entries.map(e => ({ id: e.id, name: e.name, is_marked_delete: !!e.deleted })) });
+}
+// turn a project made by writeProject into a 3-timeline one: main (Timeline 01), OTHER (Timeline 02) and a third.
+// Every timeline gets its own name so files can be told apart.
+export const THIRD_ID = 'TIMELINE-THIRD';
+export function addThirdTimeline(dir, media, style, { name = 'Timeline 03' } = {}) {
+  writeTimeline(dir, style, THIRD_ID, { ...sampleContent(media, THIRD_ID), future_setting: 'third timeline' });
+  writeIndex(dir, MAIN_ID, [{ id: MAIN_ID, name: 'Timeline 01' }, { id: OTHER_ID, name: 'Timeline 02' }, { id: THIRD_ID, name }]);
+}
