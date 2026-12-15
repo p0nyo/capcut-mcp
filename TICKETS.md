@@ -76,11 +76,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: On a 3-timeline project, editing the second changes only its own files. Duplicate names ask for an ID.
   - Result: 2026-12-16. Built, tested (97 tests) and reviewed twice; waiting for Treyson's check in CapCut (see `CHECKS.md`). `list_timelines` added, optional `timeline` (name or ID) on every other tool except `list_drafts` and `clone_draft`. Saving a non-main timeline writes only its own files plus a backup named per timeline in the project folder; the main timeline behaves as before. Verified against the real project layout: a non-main timeline's `template-2.tmp` is a byte copy of its `draft_info.json`. Two small side effects, both documented in the README: a blank timeline borrows missing clip templates from the project's other timelines first, and `clone_draft` with `empty:true` now empties every timeline.
 
-- [ ] **CC-004 · Clip extras helper** · Size M · Evidence A · Needs CC-002
+- [x] **CC-004 · Clip extras helper** · Size M · Evidence A · Needs CC-002
   - Tool: none (internal, in `src/core.js`)
   - Scope: One way to attach, replace, read and remove the extras a clip refers to (effects, fades, masks and so on), copying any extra shared with another clip before changing it.
   - Out of scope: New user-facing features.
   - Done when: Changing a shared extra on one clip leaves the other clip alone, and removal leaves no orphaned data.
+  - Result: 2026-12-16. Built, tested (129 tests) and reviewed twice. Helpers in `src/core.js`: `clipExtras`, `danglingExtraRefs`, `attachExtra`, `replaceExtra` (copies before changing anything another clip uses), `removeExtra`, `deleteMaterialIfUnreferenced`, `findReferences`, `unreferencedMaterials` and `copyExtras(source, ids, target, mk)`, with matching `CapCutDraft` methods except `copyExtras`. Checked against 13 real projects: no false orphans, and the embedded audio-fade copy CapCut keeps inside a video's own data is treated as the clip's own. Existing tools produce identical files, except a split of a clip that lists the same extra twice now makes one copy instead of two. Nothing for Treyson to check in CapCut.
 
 - [ ] **CC-005 · Full clip details** · Size M · Evidence A · Needs CC-002
   - Tool: `read_timeline(draft, detail)`; new `read_segment(draft, segmentId)`
@@ -151,6 +152,7 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Scope: Copy clips with all their extras, within or between projects, keeping relative timing.
   - Out of scope: Copying media files; compound clips (CC-026).
   - Done when: The copy matches the original, and editing it does not affect the original.
+  - Note from CC-004: `copyExtras` gives the copy new extra ids but does not update an embedded copy inside a duplicated main material (the audio fade case). Repoint those here; returning an id map from `copyExtras` would help.
 
 - [ ] **CC-022 · Replace media** · Size S · Evidence A · Needs CC-004
   - Tool: `replace_media(draft, segmentId, file, srcStartSec)`
@@ -453,6 +455,7 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Scope: Fade in and out on audio and on video with sound, plus removal.
   - Out of scope: Crossfading two clips automatically.
   - Done when: CapCut shows the same fade times, and fades longer than the clip are rejected.
+  - Note from CC-004: CapCut embeds a copy of the fade in the video's own data (`materials.videos[i].audio_fade`). `removeExtra` deletes the fade but leaves that copy and reports it as `ownedLeft`; clear it here. After a split, both halves share the video data, so the left half's embedded copy counts as someone else's use; pass `owns` or handle the split case explicitly.
 
 - [ ] **CC-101 · Volume and loudness** · Size M · Evidence A · Needs CC-004
   - Tool: `set_volume(draft, segmentIds, db or mute)`, `level_loudness(draft, segmentIds, target)`

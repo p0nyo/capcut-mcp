@@ -85,6 +85,7 @@ A Claude **skill** ships in [`skills/capcut-reels/`](skills/capcut-reels/SKILL.m
 ## Architecture
 - `src/core.js` — pure engine (`CapCutDraft` class + `cloneDraft`/`listDrafts`). Testable without MCP.
 - `src/server.js` — thin MCP stdio server; declares the tools and calls the core.
+- Clip extras (internal, no tool yet): a clip's `extra_material_refs` point at objects in `materials`. Features that add or change them should use the helpers in `src/core.js` (`clipExtras`, `attachExtra`, `replaceExtra`, `removeExtra`, `copyExtras`, `findReferences`, `deleteMaterialIfUnreferenced`, `unreferencedMaterials`, `danglingExtraRefs`; `CapCutDraft` has a method for each except `copyExtras`) so a shared extra is copied before it is changed and one is deleted only when nothing else refers to it.
 - `test/` — automated tests, see below.
 
 ## Tests
@@ -95,6 +96,7 @@ Needs `ffmpeg`/`ffprobe` on PATH, and nothing else: no CapCut, and it doesn't ma
 
 - `test/tools.test.js` — what each tool does to a project
 - `test/timelines.test.js` — projects with several timelines: choosing, editing and saving one, sessions, damaged indexes
+- `test/extras.test.js` — the clip extras helper: attach, read, replace a shared extra, remove, and a save round trip
 - `test/safety.test.js` — synced copies, running-app and stale-file guards, locks, project names
 - `test/helpers/` — the made-up projects and media, the harness (`w.save()` checks every file in the project after a save), and the stand-in for the "is CapCut running?" check, which is loaded only by the tests
 

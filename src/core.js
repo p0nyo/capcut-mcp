@@ -150,6 +150,209 @@ function harvest(content) {
   return t;
 }
 
+// ---- clip extras ----
+// A clip (segment) names its main material in `material_id` and its extras (speed, canvas, fades, masks, effects ...)
+// in `extra_material_refs`. Each extra is an object in some array under `materials`; which array is not fixed.
+// An extra may also be shared (two clips list it) or named from elsewhere (e.g. `constant_material_id`, a combo in
+// `materials.drafts`, an effect-track clip's own `material_id`). Everything that edits extras goes through the
+// functions below so that a shared extra is copied before it is changed, and an extra is deleted only when nothing
+// refers to it any more. These functions work on the parsed content, never touch the disk, and change nothing when
+// they throw. `CapCutDraft` has thin wrappers (`clipExtras`, `attachExtra`, `replaceExtra`, `removeExtra`, ...).
+const isPlain = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const refPath = stack => stack.reduce((p, k) => (typeof k === 'number' ? `${p}[${k}]` : p ? `${p}.${k}` : k), '');
+
+// depth-first walk handing every string in the document to visit(string, stack), where stack is the key/index path
+function walkStrings(v, stack, visit) {
+  if (typeof v === 'string') visit(v, stack);
+  else if (Array.isArray(v)) v.forEach((x, i) => { stack.push(i); walkStrings(x, stack, visit); stack.pop(); });
+  else if (v && typeof v === 'object') for (const k of Object.keys(v)) { stack.push(k); walkStrings(v[k], stack, visit); stack.pop(); }
+}
+// every definition of a material id: [{ key, index, material }] (normally one)
+function materialDefs(content) {
+  const defs = new Map();
+  for (const key of Object.keys(content.materials || {})) {
+    const arr = content.materials[key];
+    if (Array.isArray(arr)) arr.forEach((material, index) => { if (material && typeof material.id === 'string') (defs.get(material.id) || defs.set(material.id, []).get(material.id)).push({ key, index, material }); });
+  }
+  return defs;
+}
+// Every place that names one of the wanted ids (a Set), except the material's own `id` field. Anything in the
+// document counts, so an id named by a field this code has never heard of still keeps its material alive.
+// Returns Map id -> [{ path, at (the same path as keys), kind, trackIndex, segmentIndex, segmentId }]; kind is 'clip-main' (segment
+// material_id), 'clip-extra' (segment extra_material_refs) or 'other'.
+function scanRefs(content, want) {
+  const out = new Map();
+  walkStrings(content, [], (s, st) => {
+    if (!want.has(s)) return;
+    if (st[0] === 'materials' && st.length === 4 && st[3] === 'id') return;   // the definition itself
+    const r = { path: refPath(st), at: [...st], kind: 'other', trackIndex: null, segmentIndex: null, segmentId: null };
+    if (st[0] === 'tracks' && st[2] === 'segments' && typeof st[1] === 'number' && typeof st[3] === 'number') {
+      r.trackIndex = st[1]; r.segmentIndex = st[3]; r.segmentId = content.tracks[st[1]].segments[st[3]].id ?? null;
+      if (st[4] === 'material_id' && st.length === 5) r.kind = 'clip-main';
+      else if (st[4] === 'extra_material_refs' && st.length === 6) r.kind = 'clip-extra';
+    }
+    (out.get(s) || out.set(s, []).get(s)).push(r);
+  });
+  return out;
+}
+// every reference to a material id anywhere in the content (see scanRefs for the shape)
+export function findReferences(content, id) { return scanRefs(content, new Set([id])).get(id) || []; }
+// materials nothing refers to, as [{ key, id }]
+export function unreferencedMaterials(content) {
+  const defs = materialDefs(content), refs = scanRefs(content, new Set(defs.keys()));
+  return [...defs].filter(([id]) => !refs.has(id)).flatMap(([id, d]) => d.map(x => ({ key: x.key, id })));
+}
+
+// A source of ids that cannot clash with any string already in the content (live materials, clips, tracks, and
+// dangling references alike: a new material must not silently revive an id some clip still lists).
+function idMaker(content) {
+  const used = new Set();
+  walkStrings(content, [], s => used.add(s));
+  return () => { let id; do id = uid(); while (used.has(id)); used.add(id); return id; };
+}
+function locate(content, clipOrId) {
+  for (const [ti, tr] of (content.tracks || []).entries()) for (const [si, seg] of (tr.segments || []).entries()) if (typeof clipOrId === 'string' ? seg.id === clipOrId : seg === clipOrId) return { ti, si, seg };
+  throw new Error(`segment not found: ${typeof clipOrId === 'string' ? clipOrId : clipOrId && clipOrId.id}`);
+}
+// the clip's extra_material_refs, or [] when it has none; anything else is refused
+function refList(seg) {
+  const l = seg.extra_material_refs;
+  if (l == null) return [];
+  if (!Array.isArray(l)) throw new Error(`segment ${seg.id}: extra_material_refs is not a list`);
+  return l;
+}
+function checkKey(content, key) {
+  if (typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || key in Object.prototype) throw new Error(`invalid materials key: ${JSON.stringify(key)}`);
+  const m = content.materials || {};
+  if (Object.hasOwn(m, key) && !Array.isArray(m[key])) throw new Error(`materials.${key} is not a list`);
+}
+const checkMaterial = m => { if (!isPlain(m)) throw new Error('an extra material must be an object'); };
+// copy `material` into materials[key] under a fresh id; the caller's object is not touched or kept
+function addMaterial(content, key, material, mk) {
+  const m = clone(material); m.id = mk();
+  content.materials = content.materials || {};
+  (content.materials[key] = content.materials[key] || []).push(m);
+  return m;
+}
+// Give a new clip its own copy of each extra in `ids` (the template's or the original clip's), read from `source`
+// and written into `target` (the same content by default; pass another project's content to copy between
+// projects). An id listed twice maps to one copy. An id with no material is kept as it is within one content and
+// dropped when copying between two. Returns the new list.
+export function copyExtras(source, ids, target = source, mk = idMaker(target)) {
+  const made = new Map();
+  return ids.flatMap(id => {
+    if (!made.has(id)) { const [k, m] = findMat(source, id); made.set(id, m ? addMaterial(target, k, m, mk).id : (target === source ? id : null)); }
+    return made.get(id) === null ? [] : [made.get(id)];
+  });
+}
+
+// the extras of a clip as [{ id, key, material }] in list order. An id listed twice appears once; an id with no
+// material (dangling) is left out (see danglingExtraRefs). `key` limits it to one materials array. The materials
+// are the live objects, so copy before editing; use replaceExtra to change one.
+export function clipExtras(content, clipOrId, key) {
+  const seen = new Set(), out = [];
+  for (const id of refList(locate(content, clipOrId).seg)) {
+    if (seen.has(id)) continue; seen.add(id);
+    const [k, material] = findMat(content, id);
+    if (material && (key == null || k === key)) out.push({ id, key: k, material });
+  }
+  return out;
+}
+// ids in the clip's extra_material_refs that name no material
+export function danglingExtraRefs(content, clipOrId) {
+  return [...new Set(refList(locate(content, clipOrId).seg))].filter(id => !findMat(content, id)[1]);
+}
+// Add a new extra to a clip: a copy of `material` goes into materials[key] with a fresh id, and the id is added to
+// the clip's list (which is created if missing). Returns { id, key, material } for the stored copy.
+export function attachExtra(content, clipOrId, key, material) {
+  const { seg } = locate(content, clipOrId);
+  checkKey(content, key); checkMaterial(material); refList(seg);
+  const m = addMaterial(content, key, material, idMaker(content));
+  (seg.extra_material_refs = seg.extra_material_refs || []).push(m.id);
+  return { id: m.id, key, material: m };
+}
+// Which references does this clip own, besides its own listing of the extra? The caller may claim some with
+// `owns(ref)` (ref as returned by findReferences). Automatically owned: a copy of the extra embedded in the clip's
+// own main material (CapCut keeps a full copy of an audio fade in materials.videos[i].audio_fade, same id) when no
+// other clip uses that main material. Returns { foreign, owned }: refs that must be respected, and refs that are
+// the clip's own (other than its list entries).
+function splitRefs(content, loc, id, owns) {
+  const { ti, si, seg } = loc, all = findReferences(content, id);
+  const mainId = typeof seg.material_id === 'string' ? seg.material_id : null;
+  let mainAlone = null;   // is this clip the only user of its main material? (computed on demand)
+  const embedded = r => {
+    if (!mainId || r.at[0] !== 'materials' || r.at.length <= 4 || r.at[r.at.length - 1] !== 'id') return false;
+    const holder = content.materials[r.at[1]]?.[r.at[2]];
+    if (!holder || holder.id !== mainId) return false;
+    if (mainAlone === null) mainAlone = findReferences(content, mainId).every(x => x.kind === 'clip-main' && x.trackIndex === ti && x.segmentIndex === si);
+    return mainAlone;
+  };
+  const out = { foreign: [], owned: [] };
+  for (const r of all) {
+    if (r.kind === 'clip-extra' && r.trackIndex === ti && r.segmentIndex === si) continue;
+    (embedded(r) || (typeof owns === 'function' && owns(r)) ? out.owned : out.foreign).push(r);
+  }
+  return out;
+}
+// delete every definition of a material id if nothing refers to it (references the caller owns can be waved
+// through with `owns`). Returns { deleted, stillUsedBy }.
+export function deleteMaterialIfUnreferenced(content, id, { owns } = {}) {
+  const blockers = findReferences(content, id).filter(r => !(typeof owns === 'function' && owns(r)));
+  if (blockers.length) return { deleted: false, stillUsedBy: blockers.map(r => r.path) };
+  let deleted = false;
+  for (const k of Object.keys(content.materials || {})) { const arr = content.materials[k]; if (Array.isArray(arr)) for (let i = arr.length - 1; i >= 0; i--) if (arr[i] && arr[i].id === id) { arr.splice(i, 1); deleted = true; } }
+  return { deleted, stillUsedBy: [] };
+}
+// Change an extra of this clip only. `change` is a replacement object, or a function that edits a copy of the
+// material (and may return a different object instead); it is applied to every definition of the id. If anything
+// else refers to the extra (another clip, a cross-reference), the clip gets its own copy under a new id and
+// everything else keeps the original; otherwise it is replaced in place under the same id. References the clip owns
+// (see splitRefs; `owns` adds more) do not count as sharing and, when a copy is made, are pointed at the new id.
+// Returns { id, previousId, key, copied, material, repointed } (repointed: paths of owned references updated).
+export function replaceExtra(content, clipOrId, id, change, { owns } = {}) {
+  const loc = locate(content, clipOrId), { seg } = loc, list = refList(seg);
+  if (!list.includes(id)) throw new Error(`segment ${seg.id} does not use extra ${id}`);
+  const defs = materialDefs(content).get(id) || [];
+  if (!defs.length) throw new Error(`extra ${id} of segment ${seg.id} has no material to replace`);
+  const nexts = defs.map(d => {
+    let n;
+    if (typeof change === 'function') { const c = clone(d.material); const r = change(c); n = r === undefined ? c : r; } else n = clone(change);
+    checkMaterial(n); return clone(n);
+  });
+  const { foreign, owned } = splitRefs(content, loc, id, owns), copied = foreign.length > 0;
+  const mk = copied ? idMaker(content) : null, newId = copied ? mk() : id, repointed = [];
+  defs.forEach((d, i) => {
+    nexts[i].id = newId;
+    if (copied) content.materials[d.key].push(nexts[i]); else content.materials[d.key][d.index] = nexts[i];
+  });
+  if (copied) {
+    list.forEach((x, i) => { if (x === id) list[i] = newId; });
+    for (const r of owned) { let o = content; for (const k of r.at.slice(0, -1)) o = o[k]; o[r.at[r.at.length - 1]] = newId; repointed.push(r.path); }
+  }
+  return { id: newId, previousId: id, key: defs[0].key, copied, material: nexts[0], repointed };
+}
+// Take an extra off a clip (every time it is listed), and delete its material when nothing else refers to it.
+// References the clip owns (the embedded copy in its own main material, plus whatever `owns` claims) do not keep
+// it alive; they are reported in `ownedLeft` and left for the caller to clear. If a reference the clip does not own
+// (a cross-reference, an effect-track clip) names the extra, nothing changes: { removed: false, deleted: false,
+// stillUsedBy }. If only other clips list it, the clip lets go of it and the material stays.
+// Returns { id, key, removed, deleted, stillUsedBy, ownedLeft }.
+export function removeExtra(content, clipOrId, id, { owns } = {}) {
+  const loc = locate(content, clipOrId), { seg } = loc, list = refList(seg);
+  if (!list.includes(id)) throw new Error(`segment ${seg.id} does not use extra ${id}`);
+  const key = findMat(content, id)[0];
+  const { foreign, owned } = splitRefs(content, loc, id, owns), ownedLeft = owned.map(r => r.path);
+  // other clips that list the extra, and the embedded copies in their own main materials, count as plain sharing
+  const holders = new Set();
+  for (const tr of content.tracks || []) for (const sg of tr.segments || []) if (sg !== seg && Array.isArray(sg.extra_material_refs) && sg.extra_material_refs.includes(id)) holders.add(sg.material_id);
+  const sharing = r => r.kind === 'clip-extra' || (r.at[0] === 'materials' && r.at.length > 4 && r.at[r.at.length - 1] === 'id' && holders.has(content.materials[r.at[1]]?.[r.at[2]]?.id));
+  if (foreign.some(r => !sharing(r))) return { id, key, removed: false, deleted: false, stillUsedBy: foreign.map(r => r.path), ownedLeft };
+  for (let i = list.length - 1; i >= 0; i--) if (list[i] === id) list.splice(i, 1);
+  if (foreign.length) return { id, key, removed: true, deleted: false, stillUsedBy: foreign.map(r => r.path), ownedLeft };
+  const d = deleteMaterialIfUnreferenced(content, id, { owns: r => ownedLeft.includes(r.path) });
+  return { id, key, removed: true, deleted: d.deleted, stillUsedBy: [], ownedLeft };
+}
+
 export function listDrafts() {
   let names = [];
   try { names = fs.readdirSync(DRAFTS_DIR).filter(n => { try { return fs.statSync(path.join(DRAFTS_DIR, n)).isDirectory() && !n.startsWith('.') && !!contentFile(path.join(DRAFTS_DIR, n)); } catch { return false; } }); } catch {}
@@ -265,7 +468,7 @@ export class CapCutDraft {
     ['local_material_id', 'origin_material_id', 'local_id', 'request_id', 'aigc_history_id', 'aigc_item_id'].forEach(k => { if (k in mat) mat[k] = ''; });
     const matKey = kind === 'audio' ? 'audios' : (kind === 'image' ? 'videos' : 'videos'); // CapCut stores images in videos[]
     this._mats(matKey).push(mat);
-    const refs = tpl.refs.map(({ k, m }) => { const c = clone(m); c.id = uid(); this._mats(k).push(c); return c.id; });
+    const mk = idMaker(this.content), refs = tpl.refs.map(({ k, m }) => addMaterial(this.content, k, m, mk).id);
     const seg = clone(tpl.seg); seg.id = uid(); seg.material_id = mat.id; seg.extra_material_refs = refs;
     const at = opts.atUs || 0;
     seg.target_timerange = { start: at, duration: dur };
@@ -299,7 +502,7 @@ export class CapCutDraft {
       mat.content = JSON.stringify(content);
     } catch { mat.content = JSON.stringify({ text, styles: [{ range: [0, text.length], size: opts.fontSize || 15, fill: { content: { solid: { color: hexToRgb(opts.color || '#ffffff') } } } }] }); }
     this._mats('texts').push(mat);
-    const refs = tpl.refs.map(({ k, m }) => { const c = clone(m); c.id = uid(); this._mats(k).push(c); return c.id; });
+    const mk = idMaker(this.content), refs = tpl.refs.map(({ k, m }) => addMaterial(this.content, k, m, mk).id);
     const seg = clone(tpl.seg); seg.id = uid(); seg.material_id = mat.id; seg.extra_material_refs = refs;
     const at = opts.atUs || 0, dur = opts.durUs || 3 * US;
     seg.target_timerange = { start: at, duration: dur };
@@ -313,6 +516,15 @@ export class CapCutDraft {
   }
 
   // ---------- edit existing segments ----------
+  // clip extras (see the helpers above); a clip is named by its segment id
+  clipExtras(segId, key) { return clipExtras(this.content, segId, key); }
+  attachExtra(segId, key, material) { return attachExtra(this.content, segId, key, material); }
+  replaceExtra(segId, id, change, opts) { return replaceExtra(this.content, segId, id, change, opts); }
+  removeExtra(segId, id, opts) { return removeExtra(this.content, segId, id, opts); }
+  findReferences(id) { return findReferences(this.content, id); }
+  danglingExtraRefs(segId) { return danglingExtraRefs(this.content, segId); }
+  unreferencedMaterials() { return unreferencedMaterials(this.content); }
+  deleteMaterialIfUnreferenced(id, opts) { return deleteMaterialIfUnreferenced(this.content, id, opts); }
   _find(segId) { for (const tr of this.content.tracks) { const s = (tr.segments || []).find(x => x.id === segId); if (s) return { tr, s }; } throw new Error(`segment not found: ${segId}`); }
   moveSegment(segId, atUs, newTrackIndex) {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;
@@ -336,7 +548,7 @@ export class CapCutDraft {
     const left = atUs - t0;
     const right = clone(s); right.id = uid();
     // clone extra_material_refs so the two halves don't share state
-    right.extra_material_refs = (s.extra_material_refs || []).map(id => { const [k, m] = findMat(this.content, id); if (!m) return id; const c = clone(m); c.id = uid(); this._mats(k).push(c); return c.id; });
+    right.extra_material_refs = copyExtras(this.content, s.extra_material_refs || []);
     const sl = Math.round(left * (s.speed || 1)), sd = s.source_timerange?.duration;
     s.target_timerange.duration = left; if (s.source_timerange) s.source_timerange.duration = sl;
     right.target_timerange = { start: atUs, duration: d - left };
