@@ -84,12 +84,12 @@ s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibilit
   wrap(async (a) => get(a.draft).setProps(a.segmentId, a)));
 
 s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into draft_content (undocumented ops). Use with care.',
-  { draft: z.string(), patch: z.record(z.any()) }, wrap(async ({ draft, patch }) => get(draft).rawPatch(patch)));
+  { draft: z.string(), patch: z.record(z.string(), z.any()) }, wrap(async ({ draft, patch }) => get(draft).rawPatch(patch)));
 
 s.tool('capcut_validate', 'Check the (in-session) draft for overlaps, duplicate ids/render_index, missing media.',
   { draft: z.string() }, wrap(async ({ draft }) => get(draft).validate()));
 
-s.tool('capcut_save', 'Write session edits to disk (backs up .mcpbak, validates). Refuses if CapCut is open unless force:true.',
+s.tool('capcut_save', 'Write session edits to disk (backs up .mcpbak, validates). Always refuses while CapCut is open; force:true only overrides a stale .locked file.',
   { draft: z.string(), force: z.boolean().optional() },
   wrap(async ({ draft, force }) => { const r = get(draft).save({ force: !!force }); open.delete(draft); return r; }));
 

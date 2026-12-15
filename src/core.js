@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
 const STD_WIN = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Projects/com.lveditor.draft');
@@ -26,12 +26,30 @@ const uid = () => crypto.randomUUID().toUpperCase();
 const clone = o => JSON.parse(JSON.stringify(o));
 const US = 1e6;
 
+// Windows CapCut stores the timeline in draft_content.json, macOS in draft_info.json.
+function contentFile(dir) {
+  const names = process.platform === 'darwin' ? ['draft_info.json', 'draft_content.json'] : ['draft_content.json', 'draft_info.json'];
+  return names.map(n => path.join(dir, n)).find(f => fs.existsSync(f)) || null;
+}
+// Newer CapCut keeps byte-identical copies of the main timeline; all of them must be saved together.
+function mirrorFiles(dir, cPath, id) {
+  const raw = fs.readFileSync(cPath);
+  const c = [path.join(dir, 'template-2.tmp')];
+  if (id) for (const n of [path.basename(cPath), 'template-2.tmp']) c.push(path.join(dir, 'Timelines', id, n));
+  const found = c.filter(f => fs.existsSync(f));
+  const tl = id && path.join(dir, 'Timelines', id, path.basename(cPath));
+  if (tl && fs.existsSync(tl) && !fs.readFileSync(tl).equals(raw)) throw new Error('the project file and its Timelines copy differ; open and close the project in CapCut to resync, then retry');
+  return found.filter(f => fs.readFileSync(f).equals(raw));
+}
+function writeAtomic(f, data) { const t = f + '.mcptmp'; fs.writeFileSync(t, data); fs.renameSync(t, f); }
+function checkName(n) { if (!n || n !== path.basename(n) || n.startsWith('.')) throw new Error(`invalid draft name: ${n}`); return n; }
+
 function probeDur(file) {
-  try { return Math.round(parseFloat(execSync(`ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "${file}"`).toString().trim()) * US); }
+  try { return Math.round(parseFloat(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file]).toString().trim()) * US); }
   catch { return 5 * US; }
 }
 function probeWH(file) {
-  try { const [w, h] = execSync(`ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "${file}"`).toString().trim().split('x').map(Number); return { w: w || 1920, h: h || 1080 }; }
+  try { const [w, h] = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', file]).toString().trim().split('x').map(Number); return { w: w || 1920, h: h || 1080 }; }
   catch { return { w: 1920, h: 1080 }; }
 }
 
@@ -48,7 +66,7 @@ function harvest(content) {
     if (!t.tracks[track.type]) { const tk = clone(track); tk.segments = []; t.tracks[track.type] = tk; }
     for (const seg of (track.segments || [])) {
       const [, mat] = findMat(content, seg.material_id);
-      const type = mat && mat.type ? mat.type : track.type;
+      const type = track.type === 'video' ? (mat && mat.type === 'photo' ? 'image' : 'video') : track.type;
       if (t[type]) continue;
       if (!mat) continue;
       const refs = (seg.extra_material_refs || []).map(id => { const [k, m] = findMat(content, id); return m ? { k, m: clone(m) } : null; }).filter(Boolean);
@@ -60,28 +78,34 @@ function harvest(content) {
 
 export function listDrafts() {
   let names = [];
-  try { names = fs.readdirSync(DRAFTS_DIR).filter(n => { try { return fs.statSync(path.join(DRAFTS_DIR, n)).isDirectory() && fs.existsSync(path.join(DRAFTS_DIR, n, 'draft_content.json')); } catch { return false; } }); } catch {}
+  try { names = fs.readdirSync(DRAFTS_DIR).filter(n => { try { return fs.statSync(path.join(DRAFTS_DIR, n)).isDirectory() && !n.startsWith('.') && !!contentFile(path.join(DRAFTS_DIR, n)); } catch { return false; } }); } catch {}
   return names.map(name => {
     const dir = path.join(DRAFTS_DIR, name);
     let dur = null;
-    try { dur = JSON.parse(fs.readFileSync(path.join(dir, 'draft_content.json'), 'utf8')).duration / US; } catch {}
+    try { dur = JSON.parse(fs.readFileSync(contentFile(dir), 'utf8')).duration / US; } catch {}
     return { name, locked: fs.existsSync(path.join(dir, '.locked')), durationSec: dur };
   });
 }
 
 // is CapCut running? (writing while open gets clobbered by autosave)
 function capcutRunning() {
+  if (process.platform === 'darwin') {
+    try { execFileSync('/usr/bin/pgrep', ['-x', 'CapCut']); return true; }
+    catch (e) { return e.status !== 1; }   // 1 = no match; anything else is unknown, so assume running
+  }
   if (process.platform !== 'win32') return false;
-  try { return /CapCut\.exe/i.test(execSync('tasklist /FI "IMAGENAME eq CapCut.exe" /NH', { encoding: 'utf8' })); }
+  try { return /CapCut\.exe/i.test(execFileSync('tasklist', ['/FI', 'IMAGENAME eq CapCut.exe', '/NH'], { encoding: 'utf8' })); }
   catch { return false; }
 }
 
 export class CapCutDraft {
   constructor(name) {
-    this.name = name;
+    this.name = checkName(name);
     this.dir = path.join(DRAFTS_DIR, name);
-    if (!fs.existsSync(path.join(this.dir, 'draft_content.json'))) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
-    this.content = JSON.parse(fs.readFileSync(path.join(this.dir, 'draft_content.json'), 'utf8'));
+    this.cPath = contentFile(this.dir);
+    if (!this.cPath) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
+    this.raw = fs.readFileSync(this.cPath, 'utf8');
+    this.content = JSON.parse(this.raw);
     this.metaPath = path.join(this.dir, 'draft_meta_info.json');
     this.meta = fs.existsSync(this.metaPath) ? JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) : null;
     this._tpl = null;
@@ -91,7 +115,7 @@ export class CapCutDraft {
     let t = harvest(this.content);
     // fill any missing segment type from the template draft
     if (!t.video || !t.text || !t.audio) {
-      try { const base = JSON.parse(fs.readFileSync(path.join(DRAFTS_DIR, TEMPLATE_DRAFT, 'draft_content.json'), 'utf8')); const bt = harvest(base);
+      try { const base = JSON.parse(fs.readFileSync(contentFile(path.join(DRAFTS_DIR, TEMPLATE_DRAFT)), 'utf8')); const bt = harvest(base);
         for (const k of ['video', 'audio', 'text', 'image']) if (!t[k] && bt[k]) t[k] = bt[k];
         for (const k of Object.keys(bt.tracks)) if (!t.tracks[k]) t.tracks[k] = bt.tracks[k];
       } catch {}
@@ -112,7 +136,7 @@ export class CapCutDraft {
         index: ti, type: tr.type, name: tr.name, segments: (tr.segments || []).map(s => {
           const [, m] = findMat(c, s.material_id);
           return {
-            id: s.id, material: m ? (m.material_name || (m.path || '').split(/[\\/]/).pop() || m.type) : null,
+            id: s.id, material: m ? (m.material_name || m.name || (m.path || '').split(/[\\/]/).pop() || m.type) : null,
             atSec: +(s.target_timerange.start / US).toFixed(3), durSec: +(s.target_timerange.duration / US).toFixed(3),
             srcStartSec: +((s.source_timerange?.start || 0) / US).toFixed(3), renderIndex: s.render_index, trackRenderIndex: s.track_render_index,
           };
@@ -139,14 +163,17 @@ export class CapCutDraft {
   // ---------- add media (video/image/audio) ----------
   _addMedia(kind, file, opts) {
     if (!fs.existsSync(file)) throw new Error(`file not found: ${file}`);
-    const type = kind === 'audio' ? 'audio' : (kind === 'image' ? 'photo' : 'video');
+    const type = kind === 'audio' ? 'extract_music' : (kind === 'image' ? 'photo' : 'video');
     const tplType = kind === 'image' ? (this.templates().image ? 'image' : 'video') : kind;
-    const tpl = this.templates()[tplType] || this.templates().video;
-    if (!tpl) throw new Error(`no ${kind} template available`);
-    const dur = opts.durUs != null ? opts.durUs : probeDur(file);
+    const tpl = this.templates()[tplType];
+    if (!tpl) throw new Error(`no ${kind} template available; set CAPCUT_TEMPLATE_DRAFT to a draft that contains one`);
+    const speed = opts.speed || 1;
+    const dur = opts.durUs != null ? opts.durUs : (kind === 'image' ? 5 * US : Math.round((probeDur(file) - (opts.srcStartUs || 0)) / speed));
+    if (!(dur > 0)) throw new Error('clip duration must be positive');
     const mat = clone(tpl.mat); mat.id = uid(); mat.path = file.replace(/\\/g, '/'); mat.material_name = path.basename(file); mat.type = type;
     if (kind !== 'audio') { const { w, h } = probeWH(file); mat.width = w; mat.height = h; }
-    mat.duration = kind === 'audio' ? probeDur(file) : (mat.duration || probeDur(file));
+    if (kind === 'audio') { mat.name = path.basename(file); for (const k of ['music_id', 'effect_id', 'resource_id', 'source_from']) if (typeof mat[k] === 'string') mat[k] = ''; }
+    if (kind !== 'image') mat.duration = probeDur(file);
     ['local_material_id', 'origin_material_id', 'local_id', 'request_id', 'aigc_history_id', 'aigc_item_id'].forEach(k => { if (k in mat) mat[k] = ''; });
     const matKey = kind === 'audio' ? 'audios' : (kind === 'image' ? 'videos' : 'videos'); // CapCut stores images in videos[]
     this._mats(matKey).push(mat);
@@ -154,8 +181,9 @@ export class CapCutDraft {
     const seg = clone(tpl.seg); seg.id = uid(); seg.material_id = mat.id; seg.extra_material_refs = refs;
     const at = opts.atUs || 0;
     seg.target_timerange = { start: at, duration: dur };
-    seg.source_timerange = { start: opts.srcStartUs || 0, duration: dur };
-    this._applyProps(seg, opts);
+    seg.source_timerange = { start: opts.srcStartUs || 0, duration: Math.round(dur * speed) };
+    this._applyProps(seg, { ...opts, speed });
+    if (kind === 'audio') seg.clip = null;   // CapCut leaves clip empty on audio
     seg.render_index = this._nextRender();
     const track = this._resolveTrack(opts, kind === 'audio' ? 'audio' : 'video');
     seg.track_render_index = opts.trackRenderIndex != null ? opts.trackRenderIndex : (this.content.tracks.indexOf(track));
@@ -176,7 +204,7 @@ export class CapCutDraft {
       const content = JSON.parse(mat.content);
       content.text = text;
       if (content.styles && content.styles[0]) {
-        content.styles[0].range = [0, text.length];
+        content.styles = [content.styles[0]]; content.styles[0].range = [0, text.length];
         if (opts.color) content.styles[0].fill = { content: { solid: { color: hexToRgb(opts.color) } } };
         if (opts.fontSize) content.styles[0].size = opts.fontSize;
       }
@@ -208,8 +236,8 @@ export class CapCutDraft {
   trimSegment(segId, { atUs, durUs, srcStartUs } = {}) {
     const { s } = this._find(segId);
     if (atUs != null) s.target_timerange.start = atUs;
-    if (durUs != null) { s.target_timerange.duration = durUs; s.source_timerange.duration = durUs; }
-    if (srcStartUs != null) s.source_timerange.start = srcStartUs;
+    if (durUs != null) { s.target_timerange.duration = durUs; if (s.source_timerange) s.source_timerange.duration = Math.round(durUs * (s.speed || 1)); }
+    if (srcStartUs != null && s.source_timerange) s.source_timerange.start = srcStartUs;
     this._recalcDuration(); return { segmentId: segId };
   }
   splitSegment(segId, atUs) {
@@ -220,17 +248,22 @@ export class CapCutDraft {
     const right = clone(s); right.id = uid();
     // clone extra_material_refs so the two halves don't share state
     right.extra_material_refs = (s.extra_material_refs || []).map(id => { const [k, m] = findMat(this.content, id); if (!m) return id; const c = clone(m); c.id = uid(); this._mats(k).push(c); return c.id; });
-    s.target_timerange.duration = left; s.source_timerange.duration = left;
+    const sl = Math.round(left * (s.speed || 1)), sd = s.source_timerange?.duration;
+    s.target_timerange.duration = left; if (s.source_timerange) s.source_timerange.duration = sl;
     right.target_timerange = { start: atUs, duration: d - left };
-    right.source_timerange = { start: (s.source_timerange.start || 0) + left, duration: d - left };
+    if (s.source_timerange) right.source_timerange = { start: (s.source_timerange.start || 0) + sl, duration: sd - sl };
     right.render_index = this._nextRender();
     tr.segments.push(right);
     return { left: segId, right: right.id };
   }
   deleteSegment(segId) { const { tr } = this._find(segId); tr.segments = tr.segments.filter(x => x.id !== segId); this._recalcDuration(); return { deleted: segId }; }
-  setProps(segId, props = {}) { const { s } = this._find(segId); this._applyProps(s, props); return { segmentId: segId, applied: Object.keys(props) }; }
+  setProps(segId, props = {}) { const { s } = this._find(segId);
+    if (props.speed != null) { if (!(props.speed > 0)) throw new Error('speed must be positive'); if (s.source_timerange) s.target_timerange.duration = Math.round(s.source_timerange.duration / props.speed); }
+    this._applyProps(s, props); this._recalcDuration(); return { segmentId: segId, applied: Object.keys(props) }; }
   _applyProps(seg, p) {
-    seg.clip = seg.clip || { alpha: 1, flip: { horizontal: false, vertical: false }, rotation: 0, scale: { x: 1, y: 1 }, transform: { x: 0, y: 0 } };
+    const isAudio = this.content.tracks.some(t => t.type === 'audio' && (t.segments || []).includes(seg));
+    if (!isAudio) seg.clip = seg.clip || { alpha: 1, flip: { horizontal: false, vertical: false }, rotation: 0, scale: { x: 1, y: 1 }, transform: { x: 0, y: 0 } };
+    if (seg.clip) {
     if (p.scale != null) { seg.clip.scale = { x: p.scale, y: p.scale }; }
     if (p.scaleX != null) seg.clip.scale.x = p.scaleX;
     if (p.scaleY != null) seg.clip.scale.y = p.scaleY;
@@ -238,6 +271,7 @@ export class CapCutDraft {
     if (p.posY != null) seg.clip.transform.y = p.posY;
     if (p.rotation != null) seg.clip.rotation = p.rotation;
     if (p.opacity != null) seg.clip.alpha = p.opacity;
+    }
     if (p.volume != null) seg.volume = p.volume;
     if (p.visible != null) seg.visible = p.visible;
     if (p.speed != null) { seg.speed = p.speed; const spId = (seg.extra_material_refs || []).find(id => findMat(this.content, id)[0] === 'speeds'); if (spId) { const [, sp] = findMat(this.content, spId); if (sp) sp.speed = p.speed; } }
@@ -272,32 +306,36 @@ export class CapCutDraft {
 
   // ---------- save ----------
   save({ force = false } = {}) {
-    if (!force) {
-      if (fs.existsSync(path.join(this.dir, '.locked'))) throw new Error('draft is locked (open in CapCut). Close CapCut, or pass force:true. Autosave will overwrite edits made while open.');
-      if (capcutRunning()) throw new Error('CapCut is running. Close it before saving, or pass force:true.');
-    }
+    // force only overrides a stale .locked file, never a running CapCut
+    if (capcutRunning()) throw new Error('CapCut is running. Quit it before saving.');
+    if (!force && fs.existsSync(path.join(this.dir, '.locked'))) throw new Error('draft has a .locked file. CapCut is not running, so it is probably stale; pass force:true to save anyway.');
+    if (fs.readFileSync(this.cPath, 'utf8') !== this.raw) throw new Error('draft changed on disk since it was loaded; discard and redo the edits.');
     const v = this.validate();
-    const cPath = path.join(this.dir, 'draft_content.json');
-    try { fs.copyFileSync(cPath, cPath + '.mcpbak'); } catch {}
-    const tmp = cPath + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(this.content)); fs.renameSync(tmp, cPath);
-    if (this.meta) { try { fs.copyFileSync(this.metaPath, this.metaPath + '.mcpbak'); } catch {} const mt = this.metaPath + '.tmp'; fs.writeFileSync(mt, JSON.stringify(this.meta)); fs.renameSync(mt, this.metaPath); }
-    return { saved: this.name, durationSec: +(this.content.duration / US).toFixed(3), validation: v };
+    const targets = [this.cPath, ...mirrorFiles(this.dir, this.cPath, this.content.id)];
+    const backup = `${this.cPath}.${new Date().toISOString().replace(/[:.]/g, '-')}.mcpbak`;
+    fs.copyFileSync(this.cPath, backup);
+    const out = JSON.stringify(this.content);
+    for (const f of targets) writeAtomic(f, out);
+    this.raw = out;
+    if (this.meta) { this.meta.tm_duration = this.content.duration; writeAtomic(this.metaPath, JSON.stringify(this.meta)); }
+    return { saved: this.name, backup, filesWritten: targets.length, durationSec: +(this.content.duration / US).toFixed(3), validation: v };
   }
 }
 
 // clone a whole draft folder to a new name (valid scaffolding), optionally emptied
 export function cloneDraft(base, newName, { empty = false } = {}) {
-  const src = path.join(DRAFTS_DIR, base), dst = path.join(DRAFTS_DIR, newName);
-  if (!fs.existsSync(path.join(src, 'draft_content.json'))) throw new Error(`base draft not found: ${base}`);
+  const src = path.join(DRAFTS_DIR, checkName(base)), dst = path.join(DRAFTS_DIR, checkName(newName));
+  if (!contentFile(src)) throw new Error(`base draft not found: ${base}`);
   if (fs.existsSync(dst)) throw new Error(`draft already exists: ${newName}`);
-  fs.mkdirSync(dst, { recursive: true });
-  for (const fn of fs.readdirSync(src)) { const s = path.join(src, fn); try { if (fs.statSync(s).isFile()) fs.copyFileSync(s, path.join(dst, fn)); } catch {} }
+  if (capcutRunning()) throw new Error('CapCut is running. Quit it before cloning.');
+  fs.cpSync(src, dst, { recursive: true, filter: f => path.basename(f) !== '.locked' && !f.endsWith('.mcpbak') });
+  const d = new CapCutDraft(newName);
+  if (d.meta) { d.meta.draft_id = uid(); d.meta.draft_name = newName; d.meta.draft_fold_path = dst; writeAtomic(d.metaPath, JSON.stringify(d.meta)); }
   if (empty) {
-    const d = new CapCutDraft(newName);
     for (const k of Object.keys(d.content.materials)) if (Array.isArray(d.content.materials[k])) d.content.materials[k] = [];
     for (const tr of d.content.tracks) tr.segments = [];
-    d.content.duration = 0; d.content.id = uid(); d.content.name = newName;
-    fs.writeFileSync(path.join(dst, 'draft_content.json'), JSON.stringify(d.content));
+    d.content.duration = 0;
+    const r = d.save(); fs.unlinkSync(r.backup);
   }
   return { created: newName, dir: dst };
 }
