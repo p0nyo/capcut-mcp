@@ -6,6 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { CapCutDraft, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
+import { searchAssets, cleanupNow, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -36,6 +37,11 @@ const optsFrom = a => ({ atUs: sec(a.atSec), durUs: sec(a.durSec), srcStartUs: s
 const s = new McpServer({ name: 'capcut', version: '0.1.0' });
 
 s.tool('capcut_list_drafts', `List CapCut drafts in ${DRAFTS_DIR} with duration and lock status.`, {}, wrap(async () => ({ draftsDir: DRAFTS_DIR, drafts: listDrafts() })));
+
+s.tool('capcut_search_assets', `Search names and IDs of the effects, transitions, filters, text effects, text templates, masks, songs (and a few more kinds) CapCut has cached on this computer. Read-only, offline: it only sees what CapCut has downloaded a list of, not the whole online library. Types: ${ASSET_TYPES.join(', ')}. Matches are case-insensitive; an exact ID, then exact name, name start, word start, and any part of a name rank in that order. Returns id, resourceId, name, type, category, isPro (null when the data does not say), downloaded (is the asset folder already in CapCut's cache; null for songs) and which catalogue it came from.`,
+  { query: z.string().optional().describe('text to look for in names, or an ID; may be empty when type is given'), type: z.enum(ASSET_TYPES).optional().describe('only this kind of asset'),
+    limit: z.number().int().min(1).max(100).optional().describe('how many results, default 20, at most 100') },
+  wrap(async ({ query, type, limit }) => searchAssets({ query, type, limit })));
 
 // Reading never opens a session or changes anything. If a session for this project and timeline holds unsaved edits,
 // the read comes from it and says so; otherwise it comes from disk, so it also sees changes made outside.
@@ -127,6 +133,7 @@ s.tool('capcut_save', 'Write session edits to disk (backs up .mcpbak, validates)
 s.tool('capcut_discard', 'Drop unsaved session edits and reload the draft from disk.',
   { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => { open.delete(timeline && timeline.trim() ? keyOf(draft, timeline) : `${draft}\0main`); return { discarded: draft, ...(timeline && { timeline }) }; }));
 
+process.stdin.on('end', () => { cleanupNow(); process.exit(0); });   // the client went away: do not leave temp copies behind
 const transport = new StdioServerTransport();
 await s.connect(transport);
 process.stderr.write(`[capcut-mcp] ready. drafts: ${DRAFTS_DIR}\n`);

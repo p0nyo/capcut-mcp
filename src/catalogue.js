@@ -1,0 +1,234 @@
+// capcut-catalogue: search the effect/transition/filter/... catalogue CapCut caches on this computer.
+// Read-only. CapCut keeps its server answers in SQLite files (User Data/Cache/ressdk_db/<id>/rp.db, table http_cache),
+// and recent changes live in the -wal file next to each. To read both without writing into CapCut's folder, each database
+// and its -wal are COPIED into a private temp folder, read there with the sqlite3 command line tool, and the copy is
+// deleted again straight away. Only a small index of asset fields is kept (in memory), never a raw response.
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import { spawn } from 'child_process';
+
+// ---- where the catalogue and the downloaded assets live (override with CAPCUT_CATALOGUE_DIR / CAPCUT_ASSET_CACHE_DIR) ----
+const WIN_CACHE = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Cache');
+const MAC_CACHE = path.join(os.homedir(), 'Movies/CapCut/User Data/Cache');
+const DEFAULT_CACHE = process.platform === 'win32' ? WIN_CACHE : MAC_CACHE;
+export const catalogueDir = () => process.env.CAPCUT_CATALOGUE_DIR || path.join(DEFAULT_CACHE, 'ressdk_db');
+export const assetCacheDir = () => process.env.CAPCUT_ASSET_CACHE_DIR || path.join(DEFAULT_CACHE, 'effect');
+
+export const MIN_FREE_BYTES = 8 * 2 ** 30;         // never copy when less than this would be left free
+const MAX_DB_BYTES = 2 * 2 ** 30;                  // a database + wal bigger than this is skipped
+const MAX_ITEMS = 200000;                          // size cap of the in-memory index
+const REFRESH_MS = () => { const v = Number(process.env.CAPCUT_CATALOGUE_REFRESH_SEC); return (Number.isFinite(v) && v >= 0 ? v : 60) * 1000; };
+
+// effect_type numbers seen in the cached responses, and the name this tool gives them
+const TYPE_BY_EFFECT_TYPE = { 1: 'text_effect', 2: 'sticker', 6: 'text_template', 7: 'effect', 8: 'effect', 10: 'font', 11: 'tts_voice', 12: 'filter',
+  13: 'animation', 18: 'text_animation', 19: 'transition', 26: 'voice_effect', 97: 'mask' };
+export const TYPES = [...new Set(Object.values(TYPE_BY_EFFECT_TYPE)), 'song'];
+const ANIMATION_KIND = { 1: 'in', 2: 'out', 3: 'combo' };
+
+// ---- the sqlite3 command line tool ----
+const sqliteCandidates = () => process.env.CAPCUT_SQLITE3 ? [process.env.CAPCUT_SQLITE3] : ['/usr/bin/sqlite3', 'sqlite3'];   // a set path is the only one tried
+const children = new Set();
+const MAX_OUTPUT = 512 * 2 ** 20, TIMEOUT_MS = 180000;
+// spawn (not execFile, which cannot detach) so the tool runs in its own process group and a kill reaches anything it starts
+const run = (cmd, args, input) => new Promise((resolve, reject) => {
+  const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+  const out = [], err = [];
+  let size = 0, failure = null;
+  const stop = e => { failure ??= e; try { process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } };
+  const timer = setTimeout(() => stop(new Error('sqlite3 took too long')), TIMEOUT_MS);
+  children.add(child);
+  child.stdout.on('data', d => { size += d.length; if (size > MAX_OUTPUT) stop(new Error('sqlite3 output too large')); else out.push(d); });
+  child.stderr.on('data', d => { if (err.length < 64) err.push(d); });
+  child.stdin.on('error', () => {});
+  child.on('error', e => { clearTimeout(timer); children.delete(child); reject(e); });
+  child.on('close', code => {
+    clearTimeout(timer); children.delete(child);
+    const stderr = Buffer.concat(err).toString('utf8');
+    if (failure || code !== 0) return reject(Object.assign(failure || new Error(`sqlite3 exited with code ${code}`), { stderr }));
+    resolve(Buffer.concat(out).toString('utf8'));
+  });
+  child.stdin.end(input);
+});
+let sqliteCmd;
+async function findSqlite() {
+  if (sqliteCmd) return sqliteCmd;
+  for (const c of sqliteCandidates()) { try { await run(c, ['-version'], ''); return (sqliteCmd = c); } catch { /* try the next */ } }
+  throw new Error('the sqlite3 command line tool was not found (it ships with macOS at /usr/bin/sqlite3). Install it, or set CAPCUT_SQLITE3 to its path');
+}
+
+// What we pull out of one database: asset fields only. effect_item_list holds effects of every kind; the panel answers hold
+// them per category; collection answers hold songs. Anything else in a response (accounts, devices, urls, tokens) is never selected.
+const FIELDS = `json_extract(v,'$.common_attr.id') AS id, json_extract(v,'$.common_attr.effect_id') AS eid,
+  json_extract(v,'$.common_attr.effect_type') AS et, json_extract(v,'$.common_attr.sub_type') AS st, json_extract(v,'$.common_attr.title') AS name,
+  COALESCE(
+    CASE WHEN json_valid(json_extract(v,'$.common_attr.extra')) THEN json_extract(json_extract(v,'$.common_attr.extra'),'$.is_vip') END,
+    CASE WHEN json_valid(json_extract(v,'$.common_attr.business_info.json_str')) THEN json_extract(json_extract(v,'$.common_attr.business_info.json_str'),'$.is_vip') END) AS vip`;
+const SQL = `
+WITH b AS MATERIALIZED (
+  SELECT url, CASE WHEN json_valid(CAST(response_body AS TEXT)) THEN CAST(response_body AS TEXT) ELSE '{}' END AS body FROM http_cache
+  WHERE url LIKE '/artist/v1/effect/get_resources_by_category_id_%' OR url LIKE '/artist/v1/panel/get_panel_info_%' OR url LIKE '/lv/v1/get_collection_songs_%'),
+cats AS MATERIALIZED (
+  SELECT b.url AS url, CAST(json_extract(c.value, '$.category_id') AS TEXT) AS cid, json_extract(c.value, '$.category_name') AS cname
+  FROM b, json_each(b.body, '$.data.categories') c WHERE b.url LIKE '/artist/v1/panel/%' AND c.type = 'object'),
+songs AS MATERIALIZED (
+  SELECT i.value AS value FROM b, json_each(b.body, '$.data.songs') i WHERE b.url LIKE '/lv/v1/get_collection_songs_%' AND i.type = 'object'),
+items AS MATERIALIZED (
+  SELECT NULL AS cat, i.value AS v FROM b, json_each(b.body, '$.data.effect_item_list') i WHERE b.url LIKE '/artist/v1/effect/%' AND i.type = 'object'
+  UNION ALL
+  SELECT cats.cname, i.value FROM b, json_each(b.body, '$.data.category_resources') cr JOIN json_each(CASE WHEN cr.type = 'object' THEN cr.value ELSE '{}' END, '$.effect_item_list') i
+    LEFT JOIN cats ON cats.url = b.url AND cats.cid = cr.key WHERE b.url LIKE '/artist/v1/panel/%' AND i.type = 'object')
+SELECT cat, ${FIELDS}, NULL AS artist FROM items
+WHERE json_extract(v,'$.common_attr.effect_type') IN (${Object.keys(TYPE_BY_EFFECT_TYPE).join(',')})
+UNION ALL
+SELECT NULL, CAST(json_extract(i.value,'$.id') AS TEXT), json_extract(i.value,'$.web_id'), -1, NULL, json_extract(i.value,'$.title'),
+  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, json_extract(i.value,'$.author')
+FROM songs i;`;
+
+const str = v => (v == null || v === '') ? null : String(v);
+function toItem(r, label) {
+  const name = str(r.name);
+  if (!name) return null;
+  if (r.et === -1) return { id: str(r.id), resourceId: str(r.eid), name, type: 'song', category: null, artist: str(r.artist), isPro: r.vip == null ? null : !!r.vip, dbSource: label };
+  const type = TYPE_BY_EFFECT_TYPE[r.et];
+  if (!type || !str(r.id) && !str(r.eid)) return null;
+  const it = { id: str(r.id) || str(r.eid), resourceId: str(r.eid) || str(r.id), name, type, category: str(r.cat)?.trim() || null, isPro: r.vip == null ? null : !!r.vip, dbSource: label };
+  if (type === 'animation' && ANIMATION_KIND[r.st]) it.kind = ANIMATION_KIND[r.st];
+  return it;
+}
+
+// ---- copy a database + its wal to a private temp folder, consistently, and read the asset fields ----
+const statSig = f => { try { const s = fs.statSync(f); return `${s.size}:${s.mtimeMs}`; } catch { return 'none'; } };
+const free = dir => { const s = fs.statfsSync(dir); return s.bavail * s.bsize; };
+const minFree = () => { const v = Number(process.env.CAPCUT_MIN_FREE_GB); return Math.max(MIN_FREE_BYTES, Number.isFinite(v) ? v * 2 ** 30 : 0); };
+const tidy = d => { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } };
+const live = new Set();
+// remove every temp copy and stop any sqlite3 still running (exit, SIGTERM, SIGINT, or the client closing stdin)
+export function cleanupNow() {
+  for (const c of children) { try { process.kill(process.platform === 'win32' ? c.pid : -c.pid, 'SIGKILL'); } catch { try { c.kill('SIGKILL'); } catch { /* gone */ } } }
+  children.clear();
+  live.forEach(tidy); live.clear();
+}
+process.on('exit', cleanupNow);
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { cleanupNow(); process.exit(sig === 'SIGINT' ? 130 : 143); });
+function sweepOld() {      // leftovers of a server that was killed in the middle of a read (SIGKILL): real folders only, older than an hour
+  try {
+    for (const n of fs.readdirSync(os.tmpdir())) {
+      if (!n.startsWith('capcut-mcp-cat-')) continue;
+      const p = path.join(os.tmpdir(), n), st = fs.lstatSync(p);
+      if (st.isDirectory() && Date.now() - st.mtimeMs > 3600e3) tidy(p);
+    }
+  } catch { /* nothing to sweep */ }
+}
+async function readDb(dbFile, label) {
+  const wal = dbFile + '-wal';
+  const need = (fs.statSync(dbFile).size) + (fs.existsSync(wal) ? fs.statSync(wal).size : 0);
+  if (need > MAX_DB_BYTES) throw new Error('database is larger than 2 GB, skipped');
+  if (free(os.tmpdir()) - need < minFree()) throw new Error(`not enough free disk space to copy the database (needs ${Math.ceil(need / 2 ** 20)} MB and at least ${minFree() / 2 ** 30} GB must stay free)`);
+  sweepOld();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'capcut-mcp-cat-'));
+  live.add(tmp);
+  try {
+    const copy = path.join(tmp, 'rp.db');
+    let ok = false;
+    for (let attempt = 0; attempt < 4 && !ok; attempt++) {     // CapCut may be writing: copy again until db and wal did not change meanwhile
+      const before = [statSig(dbFile), statSig(wal)];
+      fs.copyFileSync(dbFile, copy);
+      if (before[1] !== 'none') fs.copyFileSync(wal, copy + '-wal'); else fs.rmSync(copy + '-wal', { force: true });
+      ok = before[0] === statSig(dbFile) && before[1] === statSig(wal);
+      if (!ok) await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
+    }
+    if (!ok) throw new Error('the database kept changing while it was copied (CapCut is busy); try again in a moment');
+    let out;
+    try { out = await run(await findSqlite(), ['-json', '-cmd', '.timeout 5000', copy], SQL); }
+    catch (e) {
+      if (/not found|ENOENT/.test(e.message) && !e.stderr) throw e;
+      const line = String(e.stderr || e.message).split('\n')[0].replace(tmp, '<temp>').slice(0, 160);
+      throw new Error(`not a readable catalogue database (${line})`);
+    }
+    const rows = out.trim() ? JSON.parse(out) : [];
+    return rows.map(r => toItem(r, label)).filter(Boolean);
+  } finally { tidy(tmp); live.delete(tmp); }
+}
+
+// ---- the index: built when first needed, rebuilt when the files change (not more often than every 60 s) ----
+let cache = null;       // { sig, builtAt, items, dbs, skipped, truncated, newest }
+let building = null;
+function listDbs(dir) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { throw new Error(`catalogue folder not found: ${dir} (open CapCut once, or set CAPCUT_CATALOGUE_DIR)`); }
+  const dbs = names.map(n => path.join(dir, n, 'rp.db')).filter(f => { try { return fs.statSync(f).isFile(); } catch { return false; } })
+    .map(f => ({ file: f, mtime: Math.max(fs.statSync(f).mtimeMs, fs.existsSync(f + '-wal') ? fs.statSync(f + '-wal').mtimeMs : 0) }))
+    .sort((a, b) => b.mtime - a.mtime || (a.file < b.file ? -1 : 1));
+  if (!dbs.length) throw new Error(`no catalogue databases (ressdk_db/<id>/rp.db) found in ${dir}`);
+  return dbs;
+}
+const signature = dbs => dbs.map(d => `${d.file}|${statSig(d.file)}|${statSig(d.file + '-wal')}`).join('\n');
+
+async function build(dbs, sig) {
+  const items = [], seen = new Map(), skipped = [], infoDbs = [];
+  let truncated = false;
+  for (const [i, d] of dbs.entries()) {
+    const label = `catalogue-${i + 1}/http_cache`;
+    let rows;
+    try { rows = await readDb(d.file, label); } catch (e) { skipped.push({ dbSource: `catalogue-${i + 1}`, reason: e.message }); continue; }
+    let added = 0;
+    for (const it of rows) {
+      const key = `${it.type}\0${it.resourceId || it.id}`, at = seen.get(key);
+      if (at !== undefined) { if (!items[at].category && it.category) items[at].category = it.category; continue; }
+      if (items.length >= MAX_ITEMS) { truncated = true; continue; }
+      seen.set(key, items.length); items.push(it); added++;
+    }
+    infoDbs.push({ dbSource: `catalogue-${i + 1}`, assets: added, modified: new Date(d.mtime).toISOString() });
+  }
+  if (!infoDbs.length) throw new Error(`could not read any catalogue database: ${skipped.map(s => s.reason).join('; ')}`);
+  for (const it of items) it.lower = norm(it.name);
+  return { sig, builtAt: Date.now(), items, dbs: infoDbs, skipped, truncated, newest: new Date(Math.max(...dbs.map(d => d.mtime))).toISOString() };
+}
+async function getIndex() {
+  const dbs = listDbs(catalogueDir()), sig = signature(dbs);
+  if (cache && cache.sig === sig) return cache;
+  if (cache && Date.now() - cache.builtAt < REFRESH_MS()) return cache;
+  if (!building) building = build(dbs, sig).then(c => (cache = c), e => { if (!cache) throw e; return cache; }).finally(() => { building = null; });
+  return building;
+}
+export const resetCatalogueCache = () => { cache = null; };
+
+// ---- searching ----
+const norm = s => String(s).normalize('NFKC').toLowerCase();
+function rank(it, q) {
+  if (!q) return 5;
+  if (norm(it.id) === q || (it.resourceId && norm(it.resourceId) === q)) return 0;
+  if (it.lower === q) return 1;
+  if (it.lower.startsWith(q)) return 2;
+  if (it.lower.split(/[\s_\-.,:/()\[\]]+/).some(w => w.startsWith(q))) return 3;
+  if (it.lower.includes(q)) return 4;
+  return -1;
+}
+function downloaded(it, dir) {
+  if (it.type === 'song') return null;           // song files in the cache are not named by anything in the catalogue
+  for (const id of new Set([it.resourceId, it.id])) { if (!id || /[\\/]|^\.+$/.test(id)) continue; try { if (fs.statSync(path.join(dir, id)).isDirectory()) return true; } catch { /* not there */ } }
+  return false;
+}
+
+export async function searchAssets({ query = '', type, limit = 20 } = {}) {
+  if (type != null && !TYPES.includes(type)) throw new Error(`unknown type "${type}"; use one of: ${TYPES.join(', ')}`);
+  const q = norm(String(query).trim());
+  if (!q && !type) throw new Error('give a query, a type, or both');
+  const lim = Math.min(100, Math.max(1, Math.floor(Number(limit) || 20)));
+  const idx = await getIndex();
+  const hits = [];
+  for (const it of idx.items) { if (type && it.type !== type) continue; const r = rank(it, q); if (r >= 0) hits.push([r, it]); }
+  hits.sort((a, b) => a[0] - b[0] || a[1].name.length - b[1].name.length || (a[1].lower < b[1].lower ? -1 : a[1].lower > b[1].lower ? 1 : 0));
+  const dir = assetCacheDir();
+  const results = hits.slice(0, lim).map(([, it]) => {
+    const { lower, ...pub } = it;
+    return { id: pub.id, resourceId: pub.resourceId, name: pub.name, type: pub.type, ...(pub.kind && { kind: pub.kind }), ...(pub.artist && { artist: pub.artist }),
+      category: pub.category, isPro: pub.isPro, downloaded: downloaded(it, dir), dbSource: pub.dbSource };
+  });
+  return {
+    query, ...(type && { type }), total: hits.length, returned: results.length, results,
+    catalogue: { note: 'Only what CapCut has cached on this computer: browse a category in CapCut to add more. Not an online search.', lastChange: idx.newest, indexedAt: new Date(idx.builtAt).toISOString(),
+      assets: idx.items.length, databases: idx.dbs, ...(idx.skipped.length && { unreadable: idx.skipped }), ...(idx.truncated && { truncated: `index capped at ${MAX_ITEMS} assets` }) },
+  };
+}

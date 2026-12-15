@@ -111,11 +111,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
 
 ## 1. Asset library
 
-- [ ] **CC-010 · Search the local catalogue** · Size M · Evidence A · Needs CC-002
+- [x] **CC-010 · Search the local catalogue** · Size M · Evidence A · Needs CC-002
   - Tool: `search_assets(query, type, limit)`
   - Scope: Search names and IDs in `User Data/Cache/ressdk_db/*/rp.db` (`http_cache` table). Read recent changes too (the `-wal` file) without writing to CapCut's folder. Cover text effects, transitions, filters, effects, text templates, masks and songs.
   - Out of scope: Online search; using the asset; returning raw responses or account data.
   - Done when: Known assets are found by name, only asset fields are returned, and CapCut's files are unchanged.
+  - Result: Done as `capcut_search_assets`; reads copies of the catalogue and WAL with the system sqlite3, only asset fields returned, temp copies removed on exit and signals. Tool name has the `capcut_` prefix like the other tools. Windows untested; type names are inferred from data. Nothing to check in CapCut.
 
 - [ ] **CC-011 · Reuse assets from own projects** · Size M · Evidence A · Needs CC-004
   - Tool: `list_used_assets(type)`, `copy_asset(fromDraft, fromSegment, asset, toDraft, toSegment)`

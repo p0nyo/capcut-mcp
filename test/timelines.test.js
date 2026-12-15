@@ -96,11 +96,11 @@ describe('choosing a timeline', () => {
     assert.deepEqual(w.disk(), disk);
   });
 
-  test('every tool that works on a project accepts timeline, and the two that do not need it do not take it', async t => {
+  test('every tool that works on a project accepts timeline, and the ones that do not need it do not take it', async t => {
     const { client } = await setup(t);
     const props = Object.fromEntries((await client.listTools()).tools.map(x => [x.name, Object.keys(x.inputSchema.properties)]));
     for (const [name, p] of Object.entries(props)) {
-      const expected = !['capcut_list_drafts', 'capcut_clone_draft', 'capcut_list_timelines'].includes(name);
+      const expected = !['capcut_list_drafts', 'capcut_clone_draft', 'capcut_list_timelines', 'capcut_search_assets'].includes(name);
       assert.equal(p.includes('timeline'), expected, name);
     }
   });
