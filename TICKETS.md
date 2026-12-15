@@ -90,11 +90,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Every kind of extra in the test projects is reported, and unknown kinds are listed by name, not hidden.
   - Result: 2026-12-16. Built, tested (153 tests) and reviewed twice. `read_timeline` has `detail` (`summary` default, or `full`); new `read_segment`. Reads include unsaved edits and say so (`unsavedEdits`), never create a session or write anything. Default output for plain clips is unchanged except text clips now show their `text`. Dry run over all 35 timeline files in the real projects: 2108 clips, 0 errors; the only unknown extra kind is `drafts/combination` (compound clips), listed by name. Unverified against real data (none in the projects): speed `mode` and `curve_speed`, `reverse`, `common_mask`; the README says so. Nothing for Treyson to check in CapCut.
 
-- [ ] **CC-006 · Undo and backups** · Size M · Evidence A · Needs CC-002
+- [~] **CC-006 · Undo and backups** · Size M · Evidence A · Needs CC-002
   - Tool: `undo(draft)`, `list_backups(draft)`, `restore_backup(draft, backup)`
   - Scope: Undo unsaved edits one step at a time. List backups by date and restore one, backing up the current state first.
   - Out of scope: CapCut's own undo history; deleting old backups.
   - Done when: Edit, save, restore returns the exact earlier timeline in every synced copy.
+  - Result: 2026-12-16. Built, tested (227 tests) and reviewed; waiting for Treyson's check in CapCut (see `CHECKS.md`). `undo` (50 steps / 64M characters, bounded), `list_backups` (newest first, bare names only) and `restore_backup` (backs up the current state first, writes every synced copy byte for byte, same running-app guard as save with no way around it). A failed edit is now rolled back and adds no undo step. Known gaps, left for later: no test covers the rollback or backup-name uniqueness; `list_backups` has no cap (1500 backups of 5 MB took 21 s); a restore that fails halfway leaves the project needing an open/close in CapCut, as `save` does.
 
 - [ ] **CC-007 · Sample kit** · Size S · Evidence – · Needs CC-002
   - Tool: none (`SAMPLES.md` and a local compare script)

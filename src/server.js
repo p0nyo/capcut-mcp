@@ -5,12 +5,14 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { CapCutDraft, cloneDraft, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
+import { CapCutDraft, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
 const keyOf = (name, timeline) => `${name}\0${resolveTimeline(name, timeline).key}`;   // name and ID of one timeline share a session
 const get = (name, timeline) => { const k = keyOf(name, timeline); if (!open.has(k)) open.set(k, new CapCutDraft(name, timeline)); return open.get(k); };
+// every tool that changes session content goes through this, so undo can step back over it (a failed edit is rolled back, no step)
+const edit = (a, label, fn) => { const d = get(a.draft, a.timeline); return d.edit(label, () => fn(d)); };
 const tlArg = { timeline: z.string().optional().describe('timeline name or ID; default is the main timeline (see capcut_list_timelines). Duplicate names need the ID') };
 const ok = obj => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] });
 const err = e => ({ content: [{ type: 'text', text: 'ERROR: ' + (e && e.message || e) }], isError: true });
@@ -60,52 +62,63 @@ s.tool('capcut_clone_draft', 'Copy a draft folder to a new name (valid scaffoldi
 
 s.tool('capcut_add_video', 'Add a video clip at a time on a track. Session edit; call capcut_save to persist.',
   { draft: z.string(), ...tlArg, file: z.string(), ...placeOpts },
-  wrap(async (a) => get(a.draft, a.timeline).addVideo(a.file, optsFrom(a))));
+  wrap(async (a) => edit(a, 'add_video', d => d.addVideo(a.file, optsFrom(a)))));
 
 s.tool('capcut_add_image', 'Add an image at a time on a track.',
   { draft: z.string(), ...tlArg, file: z.string(), ...placeOpts },
-  wrap(async (a) => get(a.draft, a.timeline).addImage(a.file, optsFrom(a))));
+  wrap(async (a) => edit(a, 'add_image', d => d.addImage(a.file, optsFrom(a)))));
 
 s.tool('capcut_add_audio', 'Add an audio clip at a time on a track.',
   { draft: z.string(), ...tlArg, file: z.string(), ...placeOpts },
-  wrap(async (a) => get(a.draft, a.timeline).addAudio(a.file, optsFrom(a))));
+  wrap(async (a) => edit(a, 'add_audio', d => d.addAudio(a.file, optsFrom(a)))));
 
 s.tool('capcut_add_text', 'Add a text overlay. Requires a text template (a draft with a text layer; see CAPCUT_TEMPLATE_DRAFT).',
   { draft: z.string(), ...tlArg, text: z.string(), atSec: z.number(), durSec: z.number().optional(),
     fontSize: z.number().optional(), color: z.string().optional().describe('hex e.g. #ffffff'),
     posX: z.number().optional(), posY: z.number().optional(), trackIndex: z.number().int().optional() },
-  wrap(async (a) => get(a.draft, a.timeline).addText(a.text, { atUs: sec(a.atSec), durUs: sec(a.durSec), fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY, trackIndex: a.trackIndex })));
+  wrap(async (a) => edit(a, 'add_text', d => d.addText(a.text, { atUs: sec(a.atSec), durUs: sec(a.durSec), fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY, trackIndex: a.trackIndex }))));
 
 s.tool('capcut_add_track', 'Add a new track (video | audio | text | sticker).',
   { draft: z.string(), ...tlArg, type: z.enum(['video', 'audio', 'text', 'sticker']).optional(), name: z.string().optional() },
-  wrap(async ({ draft, timeline, type, name }) => ({ trackIndex: get(draft, timeline).addTrack(type || 'video', name) })));
+  wrap(async (a) => ({ trackIndex: edit(a, 'add_track', d => d.addTrack(a.type || 'video', a.name)) })));
 
 s.tool('capcut_move_segment', 'Move a segment to a new start time and optionally another track.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number(), trackIndex: z.number().int().optional() },
-  wrap(async ({ draft, timeline, segmentId, atSec, trackIndex }) => get(draft, timeline).moveSegment(segmentId, sec(atSec), trackIndex)));
+  wrap(async (a) => edit(a, 'move_segment', d => d.moveSegment(a.segmentId, sec(a.atSec), a.trackIndex))));
 
 s.tool('capcut_trim_segment', 'Change a segment start / duration / source in-point (seconds).',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number().optional(), durSec: z.number().optional(), srcStartSec: z.number().optional() },
-  wrap(async ({ draft, timeline, segmentId, atSec, durSec, srcStartSec }) => get(draft, timeline).trimSegment(segmentId, { atUs: sec(atSec), durUs: sec(durSec), srcStartUs: sec(srcStartSec) })));
+  wrap(async (a) => edit(a, 'trim_segment', d => d.trimSegment(a.segmentId, { atUs: sec(a.atSec), durUs: sec(a.durSec), srcStartUs: sec(a.srcStartSec) }))));
 
 s.tool('capcut_split_segment', 'Split a segment into two at a timeline time.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number() },
-  wrap(async ({ draft, timeline, segmentId, atSec }) => get(draft, timeline).splitSegment(segmentId, sec(atSec))));
+  wrap(async (a) => edit(a, 'split_segment', d => d.splitSegment(a.segmentId, sec(a.atSec)))));
 
 s.tool('capcut_delete_segment', 'Remove a segment.',
-  { draft: z.string(), ...tlArg, segmentId: z.string() }, wrap(async ({ draft, timeline, segmentId }) => get(draft, timeline).deleteSegment(segmentId)));
+  { draft: z.string(), ...tlArg, segmentId: z.string() }, wrap(async (a) => edit(a, 'delete_segment', d => d.deleteSegment(a.segmentId))));
 
 s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibility on a segment.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), scale: z.number().optional(), scaleX: z.number().optional(), scaleY: z.number().optional(),
     posX: z.number().optional(), posY: z.number().optional(), rotation: z.number().optional(), opacity: z.number().optional(),
     volume: z.number().optional(), speed: z.number().optional(), visible: z.boolean().optional() },
-  wrap(async ({ draft, timeline, segmentId, ...props }) => get(draft, timeline).setProps(segmentId, props)));
+  wrap(async ({ draft, timeline, segmentId, ...props }) => edit({ draft, timeline }, 'set_props', d => d.setProps(segmentId, props))));
 
 s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into draft_content (undocumented ops). Use with care.',
-  { draft: z.string(), ...tlArg, patch: z.record(z.string(), z.any()) }, wrap(async ({ draft, timeline, patch }) => get(draft, timeline).rawPatch(patch)));
+  { draft: z.string(), ...tlArg, patch: z.record(z.string(), z.any()) }, wrap(async (a) => edit(a, 'raw_patch', d => d.rawPatch(a.patch))));
 
 s.tool('capcut_validate', 'Check the (in-session) draft for overlaps, duplicate ids/render_index, missing media.',
   { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => get(draft, timeline).validate()));
+
+s.tool('capcut_undo', 'Undo the latest unsaved edit of this draft and timeline, one step per call (up to 50 steps, and less on a very large project). Does nothing, and says so, when there is nothing to undo. Cannot undo a save; use capcut_restore_backup for that.',
+  { draft: z.string(), ...tlArg },
+  wrap(async ({ draft, timeline }) => { const live = open.get(keyOf(draft, timeline)); return live ? live.undo() : { undone: false, message: 'nothing to undo: no unsaved edits in this session' }; }));
+
+s.tool('capcut_list_backups', 'List the .mcpbak backups that saves and restores made for a draft, newest first: file name, time, which timeline, size, and clip count and length when cheap to read. Optionally only one timeline. Backups are never deleted by this server.',
+  { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => listBackups(draft, timeline)));
+
+s.tool('capcut_restore_backup', 'Put a backup (a name from capcut_list_backups) back as a timeline. Backs up the current state first (so a restore can itself be restored), writes every synced copy like save, and drops any unsaved session for that draft and timeline. Refuses while CapCut is open; force:true only overrides a stale .locked file.',
+  { draft: z.string(), backup: z.string().describe('file name exactly as capcut_list_backups shows it'), ...tlArg, force: z.boolean().optional() },
+  wrap(async ({ draft, backup, timeline, force }) => { const k = keyOf(draft, timeline); const had = open.has(k); const r = restoreBackup(draft, backup, timeline, { force: !!force }); open.delete(k); return { ...r, droppedSession: had }; }));
 
 s.tool('capcut_save', 'Write session edits to disk (backs up .mcpbak, validates). Always refuses while CapCut is open; force:true only overrides a stale .locked file.',
   { draft: z.string(), ...tlArg, force: z.boolean().optional() },

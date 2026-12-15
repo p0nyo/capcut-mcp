@@ -11,3 +11,8 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
   4. Edit two timelines in one session and save each separately. Both tabs keep their own edits.
   5. If two timelines share a name, the tool asks for an ID and the ID works.
   6. Optional: `clone_draft` with `empty:true` gives a project whose tabs are all empty.
+
+- [ ] **CC-006 · Undo and backups.** On a clone of a real project, with CapCut closed:
+  1. Move a clip with `move_segment` and `save`, then `list_backups` and `restore_backup` with the listed name. Open the clone in CapCut: clips and positions are as before the edit, and the project length shown matches.
+  2. Restore the newest backup (made by the restore). The edit is back.
+  3. If the clone has several timelines, repeat on a non-main one. The main timeline did not change.

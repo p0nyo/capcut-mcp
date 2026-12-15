@@ -25,6 +25,7 @@ const TEMPLATE_DRAFT = process.env.CAPCUT_TEMPLATE_DRAFT || '0723';
 const uid = () => crypto.randomUUID().toUpperCase();
 const clone = o => JSON.parse(JSON.stringify(o));
 const US = 1e6;
+export const UNDO_MAX_STEPS = 50, UNDO_MAX_CHARS = 64e6;
 
 // Windows CapCut stores the timeline in draft_content.json, macOS in draft_info.json.
 function contentFile(dir) {
@@ -47,6 +48,18 @@ function ownMirror(cPath, raw) {
   return fs.existsSync(f) && fs.readFileSync(f).equals(raw) ? [f] : [];
 }
 function writeAtomic(f, data) { const t = f + '.mcptmp'; fs.writeFileSync(t, data); fs.renameSync(t, f); }
+// A backup is named after its timeline file and the time. Main: <file>.<time>.mcpbak; any other timeline:
+// <file>.<timeline id>.<time>.mcpbak, in the project folder. Never reuses a name, so a backup is never overwritten.
+const STAMP = '\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z';
+const BACKUP_RE = new RegExp(`^(draft_info\\.json|draft_content\\.json)\\.(?:(.+)\\.)?(${STAMP})\\.mcpbak$`);
+const stampOf = t => new Date(t).toISOString().replace(/[:.]/g, '-');
+function newBackupPath(dir, cPath, tl) {
+  for (let t = Date.now(); ; t++) {
+    const stamp = stampOf(t);
+    const f = tl.main ? `${cPath}.${stamp}.mcpbak` : path.join(dir, `${path.basename(cPath)}.${tl.id}.${stamp}.mcpbak`);
+    if (!fs.existsSync(f)) return f;
+  }
+}
 function checkName(n) { if (!n || n !== path.basename(n) || n.startsWith('.')) throw new Error(`invalid draft name: ${n}`); return n; }
 
 
@@ -532,6 +545,30 @@ export class CapCutDraft {
     this.metaPath = path.join(this.dir, 'draft_meta_info.json');   // describes the project; its length is the main timeline's
     this.meta = fs.existsSync(this.metaPath) ? JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) : null;
     this._tpl = null;
+    this.history = [];        // undo steps, oldest first: { label, snap } where snap is the content (JSON text) before that edit
+    this.historyLost = 0;     // steps dropped because of the bounds below
+  }
+  // ---------- undo ----------
+  // Every editing tool runs through edit(): the content is saved as JSON text before the change. Bounds: at most
+  // UNDO_MAX_STEPS steps and UNDO_MAX_CHARS characters of snapshots in total; the oldest go first, but the latest step is always kept.
+  // A failed edit is rolled back and leaves no step; an edit that changes nothing leaves no step either.
+  edit(label, fn) {
+    const snap = JSON.stringify(this.content);
+    let r;
+    try { r = fn(); } catch (e) { this.content = JSON.parse(snap); throw e; }
+    if (JSON.stringify(this.content) !== snap) {
+      this.history.push({ label, snap });
+      let total = this.history.reduce((n, h) => n + h.snap.length, 0);
+      while (this.history.length > 1 && (this.history.length > UNDO_MAX_STEPS || total > UNDO_MAX_CHARS)) { total -= this.history.shift().snap.length; this.historyLost++; }
+    }
+    return r;
+  }
+  // put the content back as it was before the latest edit
+  undo() {
+    const h = this.history.pop();
+    if (!h) return { undone: false, message: this.historyLost ? 'nothing more to undo (older steps were dropped to save memory)' : 'nothing to undo: no unsaved edits in this session' };
+    this.content = JSON.parse(h.snap);
+    return { undone: true, undid: h.label, stepsLeft: this.history.length, ...(this.historyLost && { olderStepsDropped: this.historyLost }), unsavedEdits: this.hasUnsavedEdits() };
   }
   templates() {
     if (this._tpl) return this._tpl;
@@ -759,9 +796,8 @@ export class CapCutDraft {
     const v = this.validate();
     // the main timeline is mirrored at project level; any other timeline owns only its own folder
     const targets = [this.cPath, ...(this.tl.main ? mirrorFiles(this.dir, this.cPath, this.content.id) : ownMirror(this.cPath, fs.readFileSync(this.cPath)))];
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     // backups of other timelines are named after the timeline and kept next to the project file, so none can collide
-    const backup = this.tl.main ? `${this.cPath}.${stamp}.mcpbak` : path.join(this.dir, `${path.basename(this.cPath)}.${this.tl.id}.${stamp}.mcpbak`);
+    const backup = newBackupPath(this.dir, this.cPath, this.tl);
     fs.copyFileSync(this.cPath, backup);
     const out = JSON.stringify(this.content);
     for (const f of targets) writeAtomic(f, out);
@@ -769,6 +805,63 @@ export class CapCutDraft {
     if (this.meta && this.tl.main) { this.meta.tm_duration = this.content.duration; writeAtomic(this.metaPath, JSON.stringify(this.meta)); }
     return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, durationSec: +(this.content.duration / US).toFixed(3), validation: v };
   }
+}
+
+// ---- backups ----
+// Lists the .mcpbak files that saves and restores wrote for this project, newest first. Anything else in the folder is ignored.
+export function listBackups(name, timeline) {
+  const want = typeof timeline === 'string' && timeline.trim() !== '' ? resolveTimeline(name, timeline) : null;
+  const dir = path.join(DRAFTS_DIR, checkName(name));
+  if (!contentFile(dir)) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
+  let tls = [], mainId = null;
+  try { const idx = readIndex(dir); if (idx) { tls = idx.timelines; mainId = idx.mainId; } } catch {}
+  const mainName = (() => { try { return JSON.parse(fs.readFileSync(contentFile(dir), 'utf8')); } catch { return {}; } })();
+  const out = [];
+  for (const f of fs.readdirSync(dir)) {
+    const m = BACKUP_RE.exec(f);
+    if (!m) continue;
+    const full = path.join(dir, f);
+    let st; try { st = fs.lstatSync(full); } catch { continue; }
+    if (!st.isFile()) continue;
+    const id = m[2] ?? mainId ?? mainName.id ?? null;     // a backup with no timeline id is the main timeline's
+    if (want && (want.main ? m[2] != null && m[2] !== want.id : m[2] !== want.id)) continue;
+    const t = tls.find(x => x.id === id);
+    const e = { backup: f, time: m[3].replace(/T(\d+)-(\d+)-(\d+)-(\d+)Z/, 'T$1:$2:$3.$4Z'), timeline: { id, name: t ? t.name : (m[2] == null ? (mainName.name || null) : null), main: m[2] == null || id === mainId }, sizeBytes: st.size };
+    if (st.size <= 5e6) { try { const c = JSON.parse(fs.readFileSync(full, 'utf8')); e.clips = (c.tracks || []).reduce((n, tr) => n + (Array.isArray(tr?.segments) ? tr.segments.length : 0), 0); e.durationSec = sec3(c.duration); } catch { e.readable = false; } }
+    out.push(e);
+  }
+  out.sort((a, b) => (a.time < b.time ? 1 : a.time > b.time ? -1 : a.backup < b.backup ? 1 : -1));
+  return { draft: name, ...(want && { timeline: want.id ?? null }), backups: out };
+}
+
+// Put a backup back as the timeline: the current state is backed up first, then the backup's own bytes go to every copy
+// that save would write. Refuses while CapCut is running (same guard as save). The caller drops the open session.
+export function restoreBackup(name, backup, timeline, { force = false } = {}) {
+  if (capcutRunning()) throw new Error('CapCut is running. Quit it before restoring.');
+  const tl = resolveTimeline(name, timeline), dir = tl.dir;
+  if (!force && fs.existsSync(path.join(dir, '.locked'))) throw new Error('draft has a .locked file. CapCut is not running, so it is probably stale; pass force:true to restore anyway.');
+  const m = typeof backup === 'string' ? BACKUP_RE.exec(backup) : null;
+  if (!m || backup !== path.basename(backup)) throw new Error(`"${backup}" is not a backup name; use a name from capcut_list_backups`);
+  const bPath = path.join(dir, backup);
+  let st; try { st = fs.lstatSync(bPath); } catch { throw new Error(`no backup "${backup}" in ${name}; use a name from capcut_list_backups`); }
+  if (!st.isFile()) throw new Error(`"${backup}" is not a regular file`);
+  if (tl.main ? m[2] != null && m[2] !== tl.id : m[2] !== tl.id) throw new Error(`backup "${backup}" belongs to ${m[2] ? `timeline ${m[2]}` : 'the main timeline'}, not ${tl.main ? 'the main timeline' : `timeline ${tl.id}`}; pass the matching timeline`);
+  if (path.basename(tl.cPath) !== m[1]) throw new Error(`backup "${backup}" is of ${m[1]}, but this timeline is stored in ${path.basename(tl.cPath)}`);
+  const data = fs.readFileSync(bPath);
+  let c;
+  try { c = JSON.parse(data.toString('utf8')); } catch { throw new Error(`backup "${backup}" is not valid JSON; nothing was changed`); }
+  if (!isPlain(c) || !Array.isArray(c.tracks)) throw new Error(`backup "${backup}" is not a timeline (no tracks list); nothing was changed`);
+  if (typeof c.id === 'string' && tl.id && c.id !== tl.id) throw new Error(`backup "${backup}" holds timeline ${c.id}, not ${tl.id}; nothing was changed`);
+  const cur = fs.readFileSync(tl.cPath);
+  let curId = tl.id; if (!curId) { try { curId = JSON.parse(cur.toString('utf8')).id; } catch {} }
+  const targets = [tl.cPath, ...(tl.main ? mirrorFiles(dir, tl.cPath, curId) : ownMirror(tl.cPath, cur))];
+  const metaPath = path.join(dir, 'draft_meta_info.json');
+  const meta = tl.main && fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, 'utf8')) : null;
+  const backupOfCurrent = newBackupPath(dir, tl.cPath, tl);
+  fs.writeFileSync(backupOfCurrent, cur);
+  for (const f of targets) writeAtomic(f, data);
+  if (meta && typeof c.duration === 'number') { meta.tm_duration = c.duration; writeAtomic(metaPath, JSON.stringify(meta)); }
+  return { restored: name, backup, ...(tl.explicit && { timeline: tl.id ?? c.id ?? null }), backupOfCurrent: path.basename(backupOfCurrent), filesWritten: targets.length, durationSec: sec3(c.duration) };
 }
 
 // clone a whole draft folder to a new name (valid scaffolding), optionally emptied
