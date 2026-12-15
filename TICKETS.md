@@ -435,11 +435,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Import then export gives the same text and times within one frame.
   - Result: Built and reviewed (2 reviews, last one only test gaps, now closed). Overlapping cues go on extra tracks (up to 4); malformed times refuse the import unless skipInvalid; ranges counted in code points (also fixed for add_text with stylePreset). Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-089 · Auto captions** · Size L · Evidence – · Needs CC-088
+- [~] **CC-089 · Auto captions** · Size L · Evidence – · Needs CC-088
   - Tool: `transcribe(file or draft, language)`, `auto_caption(draft, source, stylePreset)`
   - Scope: Use the installed `whisper-cli` locally, map speech times through trims and speed changes, and group words into short captions. Ask before downloading a speech model.
   - Out of scope: CapCut's own auto captions; translation.
   - Done when: Captions on a trimmed, sped-up voice clip line up with the speech. No audio leaves the Mac.
+  - Result: Built and reviewed (1 review; the only blocker was missing download-path tests, since added with mutation checks). Local whisper-cli, speech mapped through trim and speed (timeline = start + (t - source start)/speed), words grouped (32 chars, 4 s, 0.6 s pause). Model install is a separate explicit tool (official whisper.cpp repo, pinned SHA-256, redirects only to huggingface.co/hf.co hosts); base.en was downloaded once for testing into ~/.capcut-mcp/models. Real test: captions within about 0.1 s at 1.5x and 2x. Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-090 · Word-by-word captions** · Size M · Evidence B · Needs CC-082, CC-089
   - Tool: `mode: "word"` or `"highlight"` on `auto_caption`
