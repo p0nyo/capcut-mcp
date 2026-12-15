@@ -5,7 +5,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import path from 'path';
 import { CapCutDraft, ASSET_TYPES as USED_TYPES, usedAssets, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
+import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { searchAssets, cleanupNow, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
@@ -89,6 +91,38 @@ s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_asse
       const source = keyOf(a.fromDraft, a.fromTimeline) === keyOf(a.toDraft, a.toTimeline) ? d : read;   // one timeline: the target session itself, so "same clip" is caught
       return { draft: a.toDraft, ...d.copyAssetFrom(source, a.fromSegment, a.asset, a.toSegment) };
     });
+  }));
+
+// Media tools work on every timeline of the project (a material can be used by several), so they take no `timeline`.
+const mediaTimelines = (draft, live) => listTimelines(draft).timelines.filter(t => t.present).map(t => {
+  const id = t.id ?? undefined, { d, unsaved } = live ? { d: get(draft, id), unsaved: false } : view(draft, id);
+  return { id: t.id, name: t.name, main: t.main, content: d.content, session: d, unsaved: unsaved || d.hasUnsavedEdits() };
+});
+const lim = (cap, what) => z.number().int().min(1).max(cap).optional().describe(`search bound: ${what}; at most ${cap}`);
+
+s.tool('capcut_find_missing_media', 'List the video, audio and image files the project uses that no longer exist on disk, across ALL timelines and compound clips: material id, kind, stored path, expected length, which timelines use it. With searchFolders it also looks in those folders (and only those; read-only, never following symlinks, including a symlinked search folder, bounded by depth, entries and one time budget for walking and probing) for files with the same name, and checks kind and length with ffprobe: a candidate is "exact" only when name, kind and length all match; several candidates make the material "ambiguous" and nothing is chosen for you. The project stores no file size, so size is only reported for candidates. Without ffprobe, lengths cannot be checked (lengthCheck: "unavailable") and candidates are only "unverified". Includes unsaved session edits. Pass matches to capcut_relink_media.',
+  { draft: z.string(), searchFolders: z.array(z.string()).max(20).optional().describe('absolute folders to search, e.g. where you moved the media; nothing else is searched'),
+    maxDepth: lim(SEARCH_CAPS.maxDepth, "folder depth below each searchFolder, default 8"), maxEntries: lim(SEARCH_CAPS.maxEntries, "files and folders looked at, default 50000"), maxSeconds: lim(SEARCH_CAPS.maxSeconds, "time spent walking, default 10"), limit: z.number().int().min(1).max(500).optional().describe('how many missing materials to list, default 200') },
+  wrap(async ({ draft, searchFolders, maxDepth, maxEntries, maxSeconds, limit }) => {
+    const tls = mediaTimelines(draft, false);
+    const bad = (searchFolders || []).filter(f => !path.isAbsolute(f));
+    if (bad.length) throw new Error(`searchFolders must be absolute paths: ${bad.join(', ')}`);
+    const r = findWithCandidates(tls, path.join(DRAFTS_DIR, draft), searchFolders, { maxDepth, maxEntries, maxSeconds });
+    const max = limit ?? 200, list = r.missing.slice(0, max).map(({ expectedDurationUs, ...e }) => e);
+    return { draft, ...(tls.some(t => t.unsaved) && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), lengthCheck: r.lengthCheck, ...(r.lengthCheck === 'unavailable' && { lengthCheckNote: 'ffprobe was not found, so file lengths cannot be compared; install ffmpeg to get exact matches' }),
+      timelinesChecked: tls.length, totalMissing: r.missing.length, ...(r.missing.length > max && { truncated: true }), ...(r.search && { search: r.search }), missing: list };
+  }));
+
+s.tool('capcut_relink_media', 'Point missing media at the files you approve: matches is a list of { materialId, newPath } (ids from capcut_find_missing_media). Every match is re-checked first (the material is still missing, the file exists, its kind and length fit; the name may differ) and if ANY is refused nothing changes and each reason is listed. Otherwise the path is rewritten, with any copy of it in the same material, in every timeline and compound clip that uses that material; saving the main timeline also updates the same path in the media list of draft_meta_info.json (file_Path, exact match, backed up first), while the caches of CapCut (mini_draft.json, patch.json, subdraft, draft_agency_config.json, .bak files) are left as they are. A newPath symlink is judged by its target. Session edit on each timeline that changed (reported in timelinesChanged): call capcut_save for each, and capcut_undo (with timeline) for each to step back. No media file is moved or written. Without ffprobe lengths cannot be checked and the match is refused unless acceptUnverifiedLength is true.',
+  { draft: z.string(), matches: z.array(z.object({ materialId: z.string(), newPath: z.string().describe('absolute path of the file') })).min(1).max(200), acceptUnverifiedLength: z.boolean().optional() },
+  wrap(async ({ draft, matches, acceptUnverifiedLength }) => {
+    const dir = path.join(DRAFTS_DIR, draft), tls = mediaTimelines(draft, true);
+    const { plan, errors } = planRelink(tls, dir, matches, { acceptUnverifiedLength: !!acceptUnverifiedLength });
+    if (errors.length) throw new Error(`nothing was changed; ${errors.length} match(es) refused:\n${errors.join('\n')}`);
+    const { counts, changed } = applyPlan(tls, plan, dir);
+    return { draft, relinked: plan.map(p => ({ materialId: p.entry.materialId, kind: p.entry.kind, oldPath: p.entry.path, newPath: p.newPath, lengthVerified: p.verified, fieldsChanged: counts.get(p.entry.materialId).fields, timelines: counts.get(p.entry.materialId).timelines })),
+      timelinesChanged: tls.filter(t => changed.has(t.id)).map(t => ({ id: t.id, name: t.name, main: t.main })), unsavedEdits: true,
+      next: 'Session edit only: call capcut_save once per timeline in timelinesChanged (timeline: its id) to keep it, or capcut_undo per timeline to step back.' };
   }));
 
 s.tool('capcut_list_timelines', 'List the timelines of a draft (id, name, which is main, length). Only the main timeline is mirrored at project level; others are edited in place.',

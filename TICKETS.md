@@ -138,12 +138,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: The result is written here, and CC-060 to CC-064 say whether undownloaded assets are allowed.
   - Blocked: This is an experiment that needs CapCut open, which only Treyson can run. Steps are in CHECKS.md. CC-060 and anything that needs it wait until it is answered.
 
-- [ ] **CC-014 · Relink missing media** · Size M · Evidence A · Needs CC-003
+- [~] **CC-014 · Relink missing media** · Size M · Evidence A · Needs CC-003
   - Tool: `find_missing_media(draft)`, `relink_media(draft, matches)`
   - Scope: List missing files across all timelines, search folders you name by filename, length and size, and update the paths you approve.
   - Out of scope: Recovering deleted files; moving files; guessing between several matches.
   - Done when: Moved files relink on a test project, and a same-name file of a different length is rejected.
-
+  - Result: Built and reviewed (3 reviews). Relink rewrites the timeline files and the media list (`draft_meta_info.json`); CapCut's own caches (`mini_draft.json`, `patch.json`, subdraft, `.bak`) are left alone. Awaiting Treyson's check in CapCut (see CHECKS.md).
 ## 2. Timeline and clips
 
 - [ ] **CC-020 · Ripple editing** · Size M · Evidence A · Needs CC-002

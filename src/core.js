@@ -5,6 +5,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { execFileSync } from 'child_process';
+import { applyMetaSwaps } from './media.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
 const STD_WIN = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Projects/com.lveditor.draft');
@@ -53,6 +54,8 @@ function writeAtomic(f, data) { const t = f + '.mcptmp'; fs.writeFileSync(t, dat
 const STAMP = '\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z';
 const BACKUP_RE = new RegExp(`^(draft_info\\.json|draft_content\\.json)\\.(?:(.+)\\.)?(${STAMP})\\.mcpbak$`);
 const stampOf = t => new Date(t).toISOString().replace(/[:.]/g, '-');
+// the meta backup that goes with a timeline backup (same time stamp); it does not match BACKUP_RE, so list_backups does not show it
+const metaBackupFor = bk => path.join(path.dirname(bk), `draft_meta_info.json.${BACKUP_RE.exec(path.basename(bk))[3]}.mcpbak`);
 function newBackupPath(dir, cPath, tl) {
   for (let t = Date.now(); ; t++) {
     const stamp = stampOf(t);
@@ -747,8 +750,11 @@ export class CapCutDraft {
     this.content = JSON.parse(this.raw);
     this.metaPath = path.join(this.dir, 'draft_meta_info.json');   // describes the project; its length is the main timeline's
     this.meta = fs.existsSync(this.metaPath) ? JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) : null;
+    this.metaRaw = this.meta ? fs.readFileSync(this.metaPath, 'utf8') : null;
+    this.metaSwaps = [];      // [oldPath, newPath] pairs for the media list in draft_meta_info.json, written when the main timeline is saved
     this._tpl = null;
     this.history = [];        // undo steps, oldest first: { label, snap } where snap is the content (JSON text) before that edit
+    this.stepCount = 0;       // steps ever recorded; unlike history.length it still grows once the oldest steps are dropped
     this.historyLost = 0;     // steps dropped because of the bounds below
   }
   // ---------- undo ----------
@@ -756,11 +762,11 @@ export class CapCutDraft {
   // UNDO_MAX_STEPS steps and UNDO_MAX_CHARS characters of snapshots in total; the oldest go first, but the latest step is always kept.
   // A failed edit is rolled back and leaves no step; an edit that changes nothing leaves no step either.
   edit(label, fn) {
-    const snap = JSON.stringify(this.content);
+    const snap = JSON.stringify(this.content), swaps = JSON.stringify(this.metaSwaps);
     let r;
-    try { r = fn(); } catch (e) { this.content = JSON.parse(snap); throw e; }
-    if (JSON.stringify(this.content) !== snap) {
-      this.history.push({ label, snap });
+    try { r = fn(); } catch (e) { this.content = JSON.parse(snap); this.metaSwaps = JSON.parse(swaps); throw e; }
+    if (JSON.stringify(this.content) !== snap || JSON.stringify(this.metaSwaps) !== swaps) {
+      this.history.push({ label, snap, swaps }); this.stepCount++;
       let total = this.history.reduce((n, h) => n + h.snap.length, 0);
       while (this.history.length > 1 && (this.history.length > UNDO_MAX_STEPS || total > UNDO_MAX_CHARS)) { total -= this.history.shift().snap.length; this.historyLost++; }
     }
@@ -771,6 +777,7 @@ export class CapCutDraft {
     const h = this.history.pop();
     if (!h) return { undone: false, message: this.historyLost ? 'nothing more to undo (older steps were dropped to save memory)' : 'nothing to undo: no unsaved edits in this session' };
     this.content = JSON.parse(h.snap);
+    this.metaSwaps = JSON.parse(h.swaps ?? '[]');
     return { undone: true, undid: h.label, stepsLeft: this.history.length, ...(this.historyLost && { olderStepsDropped: this.historyLost }), unsavedEdits: this.hasUnsavedEdits() };
   }
   templates() {
@@ -803,7 +810,7 @@ export class CapCutDraft {
 
   // ---------- read ----------
   // true when the session holds changes that are not on disk yet
-  hasUnsavedEdits() { return JSON.stringify(this.content) !== JSON.stringify(JSON.parse(this.raw)); }
+  hasUnsavedEdits() { return this.metaSwaps.length > 0 || JSON.stringify(this.content) !== JSON.stringify(JSON.parse(this.raw)); }
   // detail: "summary" (short, the default) or "full" (everything describeClip knows about every clip)
   timeline({ detail = 'summary' } = {}) {
     if (detail !== 'summary' && detail !== 'full') throw new Error(`detail must be "summary" or "full", not ${JSON.stringify(detail)}`);
@@ -1013,16 +1020,21 @@ export class CapCutDraft {
     if (!force && fs.existsSync(path.join(this.dir, '.locked'))) throw new Error('draft has a .locked file. CapCut is not running, so it is probably stale; pass force:true to save anyway.');
     if (fs.readFileSync(this.cPath, 'utf8') !== this.raw) throw new Error('draft changed on disk since it was loaded; discard and redo the edits.');
     const v = this.validate();
+    const swapping = this.tl.main && this.metaSwaps.length > 0 && this.meta;
+    if (swapping && fs.readFileSync(this.metaPath, 'utf8') !== this.metaRaw) throw new Error('draft_meta_info.json changed on disk since it was loaded; discard and redo the edits.');
     // the main timeline is mirrored at project level; any other timeline owns only its own folder
     const targets = [this.cPath, ...(this.tl.main ? mirrorFiles(this.dir, this.cPath, this.content.id) : ownMirror(this.cPath, fs.readFileSync(this.cPath)))];
     // backups of other timelines are named after the timeline and kept next to the project file, so none can collide
     const backup = newBackupPath(this.dir, this.cPath, this.tl);
     fs.copyFileSync(this.cPath, backup);
+    // the media list in draft_meta_info.json is backed up with the same time stamp as the timeline backup; restore_backup puts it back
+    if (swapping) fs.copyFileSync(this.metaPath, metaBackupFor(backup));
     const out = JSON.stringify(this.content);
     for (const f of targets) writeAtomic(f, out);
     this.raw = out;
+    const metaPaths = swapping ? applyMetaSwaps(this.meta, this.metaSwaps) : 0;
     if (this.meta && this.tl.main) { this.meta.tm_duration = this.content.duration; writeAtomic(this.metaPath, JSON.stringify(this.meta)); }
-    return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, durationSec: +(this.content.duration / US).toFixed(3), validation: v };
+    return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, ...(swapping && { mediaListPathsUpdated: metaPaths }), durationSec: +(this.content.duration / US).toFixed(3), validation: v };
   }
 }
 
@@ -1075,9 +1087,13 @@ export function restoreBackup(name, backup, timeline, { force = false } = {}) {
   let curId = tl.id; if (!curId) { try { curId = JSON.parse(cur.toString('utf8')).id; } catch {} }
   const targets = [tl.cPath, ...(tl.main ? mirrorFiles(dir, tl.cPath, curId) : ownMirror(tl.cPath, cur))];
   const metaPath = path.join(dir, 'draft_meta_info.json');
-  const meta = tl.main && fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, 'utf8')) : null;
+  const metaNow = tl.main && fs.existsSync(metaPath) ? fs.readFileSync(metaPath, 'utf8') : null;
+  const pairedMeta = metaBackupFor(path.join(dir, backup));   // saved with this backup when media paths were relinked
+  const usePaired = tl.main && metaNow !== null && fs.existsSync(pairedMeta) && fs.lstatSync(pairedMeta).isFile();
+  const meta = metaNow === null ? null : JSON.parse(usePaired ? fs.readFileSync(pairedMeta, 'utf8') : metaNow);
   const backupOfCurrent = newBackupPath(dir, tl.cPath, tl);
   fs.writeFileSync(backupOfCurrent, cur);
+  if (usePaired) fs.writeFileSync(metaBackupFor(backupOfCurrent), metaNow);
   for (const f of targets) writeAtomic(f, data);
   if (meta && typeof c.duration === 'number') { meta.tm_duration = c.duration; writeAtomic(metaPath, JSON.stringify(meta)); }
   return { restored: name, backup, ...(tl.explicit && { timeline: tl.id ?? c.id ?? null }), backupOfCurrent: path.basename(backupOfCurrent), filesWritten: targets.length, durationSec: sec3(c.duration) };

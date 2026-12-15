@@ -35,7 +35,7 @@ export async function connect(t, { args = [], env }) {
 }
 
 // A drafts folder holding the project "Sample", and a server pointed at it.
-export async function setup(t, { style = 'mac', copies, locked, templateDraft = 'None' } = {}) {
+export async function setup(t, { style = 'mac', copies, locked, templateDraft = 'None', pathEnv = process.env.PATH } = {}) {
   const home = path.join(root, `world-${++count}`), drafts = path.join(home, 'drafts'), stateFile = path.join(home, 'capcut-state');
   fs.mkdirSync(drafts, { recursive: true });
   const dir = (name = 'Sample') => path.join(drafts, name);
@@ -47,7 +47,7 @@ export async function setup(t, { style = 'mac', copies, locked, templateDraft = 
   const server = await connect(t, {
     args: ['--import', FAKE_SYSTEM],
     // HOME is redirected too, so a mistake here can never reach the real CapCut folder
-    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CAPCUT_DRAFTS_DIR: drafts, CAPCUT_TEMPLATE_DRAFT: templateDraft,
+    env: { PATH: pathEnv, HOME: home, USERPROFILE: home, CAPCUT_DRAFTS_DIR: drafts, CAPCUT_TEMPLATE_DRAFT: templateDraft,
       TEST_PLATFORM: style === 'mac' ? 'darwin' : 'win32', TEST_CAPCUT_STATE: stateFile },
   });
   const file = (rel, name) => path.join(dir(name), rel);

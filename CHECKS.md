@@ -23,3 +23,7 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
   3. The source project looks unchanged.
 
 - [ ] **CC-013 · Does CapCut fetch missing assets? (blocks CC-060)** Make a clone `mcp-check-fetch` with CapCut closed. Using `search_assets`, pick one free effect, one free transition and one free filter that show `downloaded: false`, and attach them by id to clips (use `raw_patch`, or CC-062/064 once built). Open the clone. Write down for each: does CapCut download it, show a placeholder, or drop it? Tell me the result and I will record it in TICKETS.md.
+
+- [ ] **CC-014 · Relink media.** With CapCut closed, `clone_draft` a project and name it `mcp-check-media`. Move or rename one media file it uses.
+  1. `find_missing_media` with `searchFolders` pointing at the new location, then `relink_media` with the match, then `save` the main timeline and every other timeline listed in `timelinesChanged`.
+  2. Open `mcp-check-media` in CapCut. The relinked clips show video, audio or image with no "media missing" badge, and the media pool lists the new path. The pool may still list the old path from CapCut's own caches (deliberately not rewritten); tell me if so.

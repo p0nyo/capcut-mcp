@@ -6,8 +6,8 @@ import { setup, media, findSegment, findMaterial, segmentsOf } from './helpers/h
 import { US, blankContent, sampleContent } from './helpers/fixtures.js';
 
 const draft = 'Sample';
-const TOOLS = ['add_audio', 'add_image', 'add_text', 'add_track', 'add_video', 'clone_draft', 'copy_asset', 'delete_segment', 'discard', 'list_backups', 'list_drafts', 'list_timelines', 'list_used_assets',
-  'move_segment', 'raw_patch', 'read_segment', 'read_timeline', 'restore_backup', 'save', 'search_assets', 'set_props', 'split_segment', 'trim_segment', 'undo', 'validate'];
+const TOOLS = ['add_audio', 'add_image', 'add_text', 'add_track', 'add_video', 'clone_draft', 'copy_asset', 'delete_segment', 'discard', 'find_missing_media', 'list_backups', 'list_drafts', 'list_timelines', 'list_used_assets',
+  'move_segment', 'raw_patch', 'read_segment', 'read_timeline', 'relink_media', 'restore_backup', 'save', 'search_assets', 'set_props', 'split_segment', 'trim_segment', 'undo', 'validate'];
 
 // after adding clips: everything that was there before is still there, unchanged, and nothing unused was added
 function assertOnlyAdded(before, after) {
