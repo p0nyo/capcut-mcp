@@ -1278,6 +1278,61 @@ export class CapCutDraft {
     if (r.trimmedToSec !== undefined) this._recalcDuration();   // a shorter sound shortens its clip
     return r;
   }
+  // Fade in / out on a clip that has sound. inUs / outUs: undefined keeps that side, 0 removes it, > 0 sets it.
+  // Fades live in an `audio_fade` extra (materials.audio_fades: fade_in_duration / fade_out_duration, microseconds,
+  // fade_type 0) in the clip's extra_material_refs. They are measured in TIMELINE time (the clip's target duration),
+  // also when the clip's speed is not 1 (real clips at speed 1.53 hold round fade values, e.g. 400000, against a
+  // timeline duration, not a source one). A video clip's own material also carries a full copy (materials.videos[i].audio_fade,
+  // same id, null when there is no fade); it is kept in step. Both sides 0 removes the extra and the embedded copy.
+  setFade(segId, { inUs, outUs } = {}) {
+    const { tr, s } = this._find(segId);
+    const check = (v, n) => { if (v === undefined || v === null) return undefined; if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${n} must be a finite number of seconds`); if (v < 0) throw new Error(`${n} cannot be negative (use 0 to remove a fade)`); return Math.round(v); };
+    const fin = check(inUs, 'fade in'), fout = check(outUs, 'fade out');
+    if (fin === undefined && fout === undefined) throw new Error('give a fade in and/or a fade out (0 removes a side)');
+    let embedded = null;   // index of the clip's own video material, when it can carry the fade copy
+    if (tr.type === 'audio') { if (!(this.content.materials?.audios || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segId} has no audio material`); }
+    else if (tr.type === 'video') {
+      const i = (this.content.materials?.videos || []).findIndex(m => m.id === s.material_id), m = i < 0 ? null : this.content.materials.videos[i];
+      if (i < 0 && (this.content.materials?.drafts || []).some(d => d.id === s.material_id)) throw new Error(`segment ${segId} is a compound clip; set the fade on the clips inside it`);
+      if (!m || m.type === 'photo' || m.has_audio === false) throw new Error(`segment ${segId} has no sound (an image or a video without audio), so it cannot fade`);
+      embedded = i;
+    } else throw new Error(`segment ${segId} is a ${tr.type} clip and has no sound, so it cannot fade`);
+    const dur = s.target_timerange.duration, fades = this.clipExtras(segId, 'audio_fades');
+    if (fades.length > 1) throw new Error(`segment ${segId} has ${fades.length} fades; remove the extra ones first`);
+    const cur = fades[0]?.material, cin = cur?.fade_in_duration || 0, cout = cur?.fade_out_duration || 0;
+    const nin = fin ?? cin, nout = fout ?? cout;
+    if (nin > dur) throw new Error(`fade in (${nin / US}s) is longer than the clip (${dur / US}s)`);
+    if (nout > dur) throw new Error(`fade out (${nout / US}s) is longer than the clip (${dur / US}s)`);
+    if (nin + nout > dur) throw new Error(`fade in (${nin / US}s) and fade out (${nout / US}s) together are longer than the clip (${dur / US}s)`);
+    const vids = this.content.materials?.videos, emb = () => (embedded === null ? undefined : vids[embedded]);
+    const mine = id => this.content.tracks.every(t => (t.segments || []).every(x => x === s || !(x.extra_material_refs || []).includes(id)));
+    // an embedded copy is claimed only when no other clip lists the same fade (a split leaves two clips on one video material)
+    const owns = id => r => embedded !== null && mine(id) && r.path === `materials.videos[${embedded}].audio_fade.id`;
+    const sameAsNow = cur && nin === cin && nout === cout;
+    if (!nin && !nout) {
+      if (!cur) return { segmentId: segId, fadeInSec: 0, fadeOutSec: 0, changed: false };
+      const r = removeExtra(this.content, s, fades[0].id, { owns: owns(fades[0].id) });
+      if (!r.removed) throw new Error(`the fade is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
+      const e = emb(); if (e && e.audio_fade && e.audio_fade.id === r.id && mine(r.id)) e.audio_fade = null;
+      return { segmentId: segId, fadeInSec: 0, fadeOutSec: 0, changed: true, removed: true };
+    }
+    let id;
+    if (cur) {
+      if (sameAsNow) return { segmentId: segId, fadeInSec: nin / US, fadeOutSec: nout / US, changed: false };
+      const r = replaceExtra(this.content, s, fades[0].id, m => { m.fade_in_duration = nin; m.fade_out_duration = nout; }, { owns: owns(fades[0].id) });
+      id = r.id;
+      const e = emb(); if (e && (!e.audio_fade || [r.id, r.previousId].includes(e.audio_fade.id))) e.audio_fade = clone(r.material);
+    } else {
+      const r = attachExtra(this.content, s, 'audio_fades', { type: 'audio_fade', fade_type: 0, fade_in_duration: nin, fade_out_duration: nout });
+      id = r.id;
+      // CapCut lists the fade right after speeds / placeholder_infos (before beats, canvases, animations, channel mappings)
+      const list = s.extra_material_refs; list.splice(list.lastIndexOf(r.id), 1);
+      let at = 0; while (at < list.length && ['speeds', 'placeholder_infos'].includes(findMat(this.content, list[at])[0])) at++;
+      list.splice(at, 0, r.id);
+      const e = emb(); if (e && !e.audio_fade) e.audio_fade = clone(r.material);
+    }
+    return { segmentId: segId, fadeInSec: nin / US, fadeOutSec: nout / US, changed: true, fadeId: id };
+  }
   _find(segId) { for (const tr of this.content.tracks) { const s = (tr.segments || []).find(x => x.id === segId); if (s) return { tr, s }; } throw new Error(`segment not found: ${segId}`); }
   moveSegment(segId, atUs, newTrackIndex) {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;

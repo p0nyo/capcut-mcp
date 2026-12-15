@@ -278,6 +278,10 @@ s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibilit
     volume: z.number().optional(), speed: z.number().optional(), visible: z.boolean().optional() },
   wrap(async ({ draft, timeline, segmentId, ...props }) => edit({ draft, timeline }, 'set_props', d => d.setProps(segmentId, props))));
 
+s.tool('capcut_set_fade', 'Set, change or remove the fade in and/or fade out of a clip that has sound (an audio clip, or a video clip with audio; images, text, stickers and silent videos are refused). Seconds, measured on the timeline (so a sped-up clip fades over the time you hear). Leave a side out to keep it, 0 to remove that side; both ending at 0 removes the fade completely. Each side and their sum must fit inside the clip. Values are rounded to a microsecond. Session edit, one undo step; call capcut_save to persist.',
+  { draft: z.string(), ...tlArg, segmentId: z.string(), inSec: z.number().optional().describe('fade in length, seconds (0 removes it, omit to keep)'), outSec: z.number().optional().describe('fade out length, seconds (0 removes it, omit to keep)') },
+  wrap(async (a) => edit(a, 'set_fade', d => d.setFade(a.segmentId, { inUs: a.inSec == null ? undefined : a.inSec * US, outUs: a.outSec == null ? undefined : a.outSec * US }))));
+
 s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into draft_content (undocumented ops). Use with care.',
   { draft: z.string(), ...tlArg, patch: z.record(z.string(), z.any()) }, wrap(async (a) => edit(a, 'raw_patch', d => d.rawPatch(a.patch))));
 

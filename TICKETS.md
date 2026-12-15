@@ -459,11 +459,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
 
 ## 6. Audio
 
-- [ ] **CC-100 · Audio fades** · Size S · Evidence A · Needs CC-004
+- [~] **CC-100 · Audio fades** · Size S · Evidence A · Needs CC-004
   - Tool: `set_fade(draft, segmentId, inSec, outSec)`
   - Scope: Fade in and out on audio and on video with sound, plus removal.
   - Out of scope: Crossfading two clips automatically.
   - Done when: CapCut shows the same fade times, and fades longer than the clip are rejected.
+  - Result: Built and reviewed (1 review, approved). Fade times are in timeline time (inferred from one real clip, unproven at speed other than 1). Each side and the sum must fit the clip; new fade sits after speeds in the refs like real files; shared fades copied first. Awaiting Treyson's check in CapCut.
   - Note from CC-004: CapCut embeds a copy of the fade in the video's own data (`materials.videos[i].audio_fade`). `removeExtra` deletes the fade but leaves that copy and reports it as `ownedLeft`; clear it here. After a split, both halves share the video data, so the left half's embedded copy counts as someone else's use; pass `owns` or handle the split case explicitly.
 
 - [ ] **CC-101 · Volume and loudness** · Size M · Evidence A · Needs CC-004
