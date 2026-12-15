@@ -314,11 +314,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: AI transitions; closing gaps automatically.
   - Done when: Two different transitions play in CapCut. Gaps and clips that are too short give errors.
 
-- [ ] **CC-061 · Clip animations** · Size M · Evidence A · Needs CC-004, CC-010
+- [~] **CC-061 · Clip animations** · Size M · Evidence A · Needs CC-004, CC-010
   - Tool: `set_animation(draft, segmentId, kind, asset, durSec)`
   - Scope: In, out and combo animations on video and images, plus removal.
   - Out of scope: Text animations (CC-085).
   - Done when: One of each plays, and in plus out never exceeds the clip length.
+  - Result: Built and reviewed (1 review, approved). In, out, combo on video and images; combo and in/out exclude each other; total must fit the clip; durations in timeline time. Only an 'in' had a real example, so out and combo are unverified. A missing asset is refused unless allowMissing. Trim or speed change does not refit animations (validate warns). Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-062 · Video effects** · Size M · Evidence A · Needs CC-004, CC-010
   - Tool: `add_effect(draft, asset, atSec, durSec, segmentId, settings)`, `update_effect`, `remove_effect`

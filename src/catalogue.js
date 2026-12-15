@@ -232,3 +232,37 @@ export async function searchAssets({ query = '', type, limit = 20 } = {}) {
       assets: idx.items.length, databases: idx.dbs, ...(idx.skipped.length && { unreadable: idx.skipped }), ...(idx.truncated && { truncated: `index capped at ${MAX_ITEMS} assets` }) },
   };
 }
+
+// CapCut on macOS is sandboxed and writes paths in its container form (~/Library/Containers/<app>/Data/Movies/CapCut/...), as real entries do.
+// When that container exists, a path under the plain ~/Movies/CapCut is written in that form; other locations are left alone.
+function inContainer(p) {
+  const plain = path.join(os.homedir(), 'Movies/CapCut'), boxed = path.join(os.homedir(), 'Library/Containers/com.lemon.lvoverseas/Data/Movies/CapCut');
+  if (p.startsWith(plain + path.sep)) { try { if (fs.statSync(boxed).isDirectory()) return boxed + p.slice(plain.length); } catch { /* no container */ } }
+  return p;
+}
+// ---- what CapCut has downloaded of one asset (read-only) ----
+// The asset's folder is <cache>/<id>/<hash folder>/; an animation's own default length is setting.animation_duration (seconds) in extra.json.
+export function localAsset(id) {
+  const dir = assetCacheDir();
+  if (typeof id !== 'string' || !id || /[\\/]|^\.+$/.test(id)) return { downloaded: false };
+  let subs; try { subs = fs.readdirSync(path.join(dir, id), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => ({ n: e.name, t: fs.statSync(path.join(dir, id, e.name)).mtimeMs })).sort((a, b) => b.t - a.t || (a.n < b.n ? -1 : 1)); } catch { return { downloaded: false }; }
+  if (!subs.length) return { downloaded: false };
+  const folder = inContainer(path.join(dir, id, subs[0].n));   // several version folders: the newest wins
+  let defaultDurSec = null;
+  try { const v = JSON.parse(fs.readFileSync(path.join(folder, 'extra.json'), 'utf8'))?.setting?.animation_duration; if (typeof v === 'number' && v > 0 && v < 3600) defaultDurSec = v; } catch { /* no default */ }
+  return { downloaded: true, path: folder, defaultDurSec };
+}
+
+// Find one video animation by id or exact name, optionally of one kind. { found } or { none } or { ambiguous: [...] } or { wrongKind }.
+export async function findAnimation(query, kind) {
+  const q = norm(String(query).trim());
+  const r = await searchAssets({ query, type: 'animation', limit: 100 });
+  const exact = r.results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q);
+  const right = kind ? exact.filter(a => a.kind === kind) : exact;
+  if (right.length === 1) return { found: right[0] };
+  if (right.length > 1) return { ambiguous: right.slice(0, 8).map(a => ({ id: a.id, name: a.name, kind: a.kind, category: a.category })) };
+  if (exact.length) return { wrongKind: [...new Set(exact.map(a => a.kind))] };
+  const t = await searchAssets({ query, type: 'text_animation', limit: 5 });
+  if (t.results.some(a => norm(a.id) === q || norm(a.name) === q)) return { textAnimation: true };
+  return { none: true };
+}

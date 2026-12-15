@@ -6,13 +6,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import path from 'path';
-import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
+import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { resolveFont } from './fonts.js';
 import { normalizeStyle } from './textstyle.js';
 import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './textpresets.js';
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
-import { searchAssets, cleanupNow, TYPES as ASSET_TYPES } from './catalogue.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -281,6 +281,50 @@ s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibilit
 s.tool('capcut_set_fade', 'Set, change or remove the fade in and/or fade out of a clip that has sound (an audio clip, or a video clip with audio; images, text, stickers and silent videos are refused). Seconds, measured on the timeline (so a sped-up clip fades over the time you hear). Leave a side out to keep it, 0 to remove that side; both ending at 0 removes the fade completely. Each side and their sum must fit inside the clip. Values are rounded to a microsecond. Session edit, one undo step; call capcut_save to persist.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), inSec: z.number().optional().describe('fade in length, seconds (0 removes it, omit to keep)'), outSec: z.number().optional().describe('fade out length, seconds (0 removes it, omit to keep)') },
   wrap(async (a) => edit(a, 'set_fade', d => d.setFade(a.segmentId, { inUs: a.inSec == null ? undefined : a.inSec * US, outUs: a.outSec == null ? undefined : a.outSec * US }))));
+
+// ---- clip animations ----
+// Find the animation the caller named: first among the animations this project already uses (the full entry is reused), then in the
+// local catalogue. Returns the asset for CapCutDraft.setAnimation. Never downloads anything.
+async function resolveAnimation(content, query, kind, allowMissing) {
+  const type = kind === 'combo' ? 'group' : kind, q = String(query).trim().normalize('NFKC').toLowerCase();
+  if (!q) throw new Error('asset must be a name or an id');
+  const mine = new Map();
+  for (const a of usedAnimations(content)) if (a.type === type && [a.id, a.resource_id, a.name].some(x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q)) mine.set(a.resource_id || a.id, a);
+  let asset, source;
+  if (mine.size > 1) throw new Error(`"${query}" matches ${mine.size} ${kind} animations this project uses (${[...mine.values()].map(a => `${a.name} ${a.resource_id || a.id}`).join('; ')}); use the id`);
+  if (mine.size === 1) {
+    const [t] = mine.values();
+    asset = { id: t.id, resourceId: t.resource_id || t.id, name: t.name, template: t }; source = 'this project';
+  } else {
+    let r;
+    try { r = await findAnimation(query, kind); } catch (e) { throw new Error(`"${query}" is not an animation this project uses, and the catalogue could not be read: ${e.message}`); }
+    if (r.ambiguous) throw new Error(`"${query}" matches several ${kind} animations (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.category ? ' in ' + a.category : ''}`).join('; ')}); use the id`);
+    if (r.wrongKind) throw new Error(`"${query}" is ${/^[aeiou]/.test(r.wrongKind[0] || 'u') ? 'an' : 'a'} ${r.wrongKind.map(k => k || 'unknown').join('/')} animation, not ${kind}; ask for it with kind ${r.wrongKind.filter(Boolean).join(' or ') || '(unknown)'}`);
+    if (r.textAnimation) throw new Error(`"${query}" is a text animation; only video and image animations work on video and image clips`);
+    if (r.none) throw new Error(`no ${kind} animation "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type animation)`);
+    const f = r.found;
+    asset = { id: f.resourceId || f.id, resourceId: f.resourceId || f.id, name: f.name, categoryName: f.category || '', isPro: f.isPro }; source = 'catalogue';
+  }
+  const local = localAsset(asset.resourceId);
+  asset.downloaded = local.downloaded;
+  if (local.downloaded) { asset.path = local.path; if (local.defaultDurSec) asset.defaultDurUs = Math.round(local.defaultDurSec * US); }
+  else if (!asset.template && !allowMissing) throw new Error(`"${asset.name}" is not downloaded in CapCut on this computer (this tool does not download anything). Open it in CapCut's animation panel once, or pass allowMissing: true to write the entry anyway (CapCut may then show it blank until it is downloaded)`);
+  return { asset, source };
+}
+
+s.tool('capcut_set_animation', 'Set the in, out or combo animation of a video or image clip. asset: the animation\'s name or id; it is looked up among the animations this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type animation; a text animation is refused). durSec is on the timeline; omit it for the animation\'s own default length (cut down to fit). In plus out, or a combo, must fit inside the clip; longer is refused. A combo replaces any in/out, and setting an in or out removes a combo; the same kind is replaced. An animation CapCut has not downloaded is refused, unless allowMissing is true (nothing is downloaded either way). Text, audio and other clips are refused. Trimming, splitting or changing the speed later does not refit animations (capcut_validate warns). Session edit, one undo step; call capcut_save to persist.',
+  { draft: z.string(), ...tlArg, segmentId: z.string(), kind: z.enum(['in', 'out', 'combo']), asset: z.string().describe('animation name or id'),
+    durSec: z.number().positive().optional().describe('length in seconds on the timeline; default is the animation\'s own length'), allowMissing: z.boolean().optional().describe('write the animation even if CapCut has not downloaded it') },
+  wrap(async a => {
+    const { asset, source } = await resolveAnimation(view(a.draft, a.timeline).d.content, a.asset, a.kind, !!a.allowMissing);
+    return edit(a, 'set_animation', d => ({ draft: a.draft, ...d.setAnimation(a.segmentId, { kind: a.kind, asset, durUs: a.durSec == null ? undefined : a.durSec * US }),
+      from: source, downloaded: asset.downloaded, ...(asset.isPro && { isPro: true, note: 'a Pro animation: CapCut may ask for a subscription' }),
+      ...(!asset.downloaded && { warning: 'not downloaded in CapCut on this computer; CapCut may show nothing until it is' }) }));
+  }));
+
+s.tool('capcut_clear_animation', 'Remove the in, out or combo animation of a video or image clip (every animation when kind is left out). Like CapCut, the clip keeps its empty animation entry. A shared animation entry is copied first, so other clips keep theirs. Session edit, one undo step.',
+  { draft: z.string(), ...tlArg, segmentId: z.string(), kind: z.enum(['in', 'out', 'combo']).optional() },
+  wrap(async a => edit(a, 'clear_animation', d => ({ draft: a.draft, ...d.clearAnimation(a.segmentId, a.kind) }))));
 
 s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
   { draft: z.string(), ...tlArg, segmentId: z.string(), property: z.string().describe(`one of: ${KEYFRAME_PROPERTIES.join(', ')}`),
