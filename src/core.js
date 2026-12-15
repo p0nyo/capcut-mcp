@@ -633,7 +633,7 @@ function copyTextStyle(src, fromSeg, dst, toSeg) {
   delete st.effectStyle;
   if (effectFill(st)) st.fill = { content: { solid: { color: hexToRgb(typeof tm.text_color === 'string' && tm.text_color ? tm.text_color : '#ffffff') } } };   // a texture belongs to a text effect
   if (old.effectStyle) { st.effectStyle = clone(old.effectStyle); const f = effectFill(old); if (f) st.fill = f; }   // the target keeps its own text effect
-  st.range = [0, typeof tc.text === 'string' ? tc.text.length : 0];
+  st.range = [0, typeof tc.text === 'string' ? Array.from(tc.text).length : 0];
   tc.styles = [st];
   tm.content = JSON.stringify(tc);
 }
@@ -1073,12 +1073,12 @@ export class CapCutDraft {
       const content = JSON.parse(mat.content);
       content.text = text;
       if (content.styles && content.styles[0]) {
-        content.styles = [content.styles[0]]; content.styles[0].range = [0, text.length];
+        content.styles = [content.styles[0]]; content.styles[0].range = [0, Array.from(text).length];   // code points, like every other text tool
         if (opts.color) content.styles[0].fill = { content: { solid: { color: hexToRgb(opts.color) } } };
         if (opts.fontSize) content.styles[0].size = opts.fontSize;
       }
       mat.content = JSON.stringify(content);
-    } catch { mat.content = JSON.stringify({ text, styles: [{ range: [0, text.length], size: opts.fontSize || 15, fill: { content: { solid: { color: hexToRgb(opts.color || '#ffffff') } } } }] }); }
+    } catch { mat.content = JSON.stringify({ text, styles: [{ range: [0, Array.from(text).length], size: opts.fontSize || 15, fill: { content: { solid: { color: hexToRgb(opts.color || '#ffffff') } } } }] }); }
     if (opts.style !== undefined && !opts.preset) {   // the full style (see textstyle.js), after fontSize and color so that it wins; nothing is added when it is refused
       const st = normalizeStyle(opts.style), c = JSON.parse(mat.content);
       if (st.font !== undefined && !opts.font) throw new Error('style.font needs the font to be looked up first (use the capcut_add_text tool)');
@@ -1109,6 +1109,57 @@ export class CapCutDraft {
     }
     return { segmentId: seg.id, endUs: at + dur, ...(fontSkipped && { fontSkipped }) };
   }
+  // ---------- captions (SRT) ----------
+  // cues: [{ startUs, durUs, text }] (see captions.js). One text clip per cue through addText. Cues that overlap in time go on
+  // further new tracks (at most maxLanes), because clips on one track must not overlap; on an existing track (trackIndex) any
+  // overlap is refused. Everything or nothing: call inside edit().
+  importCaptions(cues, { trackIndex, trackName, maxLanes = 4, ...textOpts } = {}) {
+    if (!Array.isArray(cues) || !cues.length) throw new Error('no captions to add');
+    const sorted = cues.map((c, k) => ({ ...c, k })).sort((a, b) => a.startUs - b.startUs || a.k - b.k);
+    const lanes = [];   // end of the last cue of each lane
+    const laneOf = sorted.map(c => {
+      const at = `${+(c.startUs / US).toFixed(3)} s`;
+      if (trackIndex != null) {
+        if (lanes[0] > c.startUs) throw new Error(`captions overlap in time (one at ${at} starts before the previous one ends); an existing track cannot hold overlapping clips. Leave trackIndex out to put them on extra tracks`);
+        lanes[0] = c.startUs + c.durUs; return 0;
+      }
+      let l = lanes.findIndex(e => e <= c.startUs);
+      if (l < 0) { if (lanes.length >= maxLanes) throw new Error(`captions overlap so much that they would need more than ${maxLanes} tracks (around ${at})`); l = lanes.length; lanes.push(0); }
+      lanes[l] = c.startUs + c.durUs; return l;
+    });
+    let tracks;
+    if (trackIndex != null) {
+      const tr = this.content.tracks[trackIndex];
+      if (!tr) throw new Error(`no track at index ${trackIndex}`);
+      if (tr.type !== 'text') throw new Error(`track ${trackIndex} is a ${tr.type} track, not a text track`);
+      for (const o of tr.segments || []) {
+        const a = o.target_timerange.start, b = a + o.target_timerange.duration, hit = sorted.find(c => c.startUs < b && a < c.startUs + c.durUs);
+        if (hit) throw new Error(`a caption at ${+(hit.startUs / US).toFixed(3)} s overlaps a clip already on track ${trackIndex}; use a new track (leave trackIndex out)`);
+      }
+      tracks = [trackIndex];
+    } else tracks = lanes.map((_, l) => this.addTrack('text', (trackName || 'Captions') + (l ? ` ${l + 1}` : '')));
+    let fontSkipped;
+    const segmentIds = sorted.map((c, i) => {
+      const r = this.addText(c.text, { ...textOpts, atUs: c.startUs, durUs: c.durUs, trackIndex: tracks[laneOf[i]] });
+      if (r.fontSkipped) fontSkipped = r.fontSkipped;
+      return r.segmentId;
+    });
+    return { tracks, segmentIds, ...(fontSkipped && { fontSkipped }) };
+  }
+  // the text clips of one text track in time order: { clips: [{ segmentId, startUs, durUs, text }], unreadable }
+  captionsOf(trackIndex) {
+    const tr = this.content.tracks[trackIndex];
+    if (!tr) throw new Error(`no track at index ${trackIndex}`);
+    if (tr.type !== 'text') throw new Error(`track ${trackIndex} is a ${tr.type} track, not a text track`);
+    const clips = [], unreadable = [];
+    for (const seg of tr.segments || []) {
+      try { clips.push({ segmentId: seg.id, startUs: seg.target_timerange.start, durUs: seg.target_timerange.duration, text: textOf(this.content, seg).c.text }); }
+      catch (e) { unreadable.push({ segmentId: seg && seg.id, reason: e.message }); }
+    }
+    clips.sort((a, b) => a.startUs - b.startUs);
+    return { clips, unreadable };
+  }
+
   // give existing text clips a saved look (see applyPreset); every clip or none (the session edit rolls back)
   applyTextPreset(segmentIds, preset, opts = {}) {
     if (!Array.isArray(segmentIds) || !segmentIds.length || segmentIds.length > 500 || segmentIds.some(x => typeof x !== 'string')) throw new Error('segmentIds must be a list of 1 to 500 clip IDs');

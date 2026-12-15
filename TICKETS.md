@@ -426,11 +426,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Custom drawn paths.
   - Done when: Upward and downward bends match the samples.
 
-- [ ] **CC-088 · Import and export SRT** · Size M · Evidence A · Needs CC-083
+- [~] **CC-088 · Import and export SRT** · Size M · Evidence A · Needs CC-083
   - Tool: `import_captions(draft, file, stylePreset)`, `export_captions(draft, trackIndex, file)`
   - Scope: One text clip per caption, with an optional time shift and line-length limit.
   - Out of scope: Transcribing (CC-089); other caption formats.
   - Done when: Import then export gives the same text and times within one frame.
+  - Result: Built and reviewed (2 reviews, last one only test gaps, now closed). Overlapping cues go on extra tracks (up to 4); malformed times refuse the import unless skipInvalid; ranges counted in code points (also fixed for add_text with stylePreset). Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-089 · Auto captions** · Size L · Evidence – · Needs CC-088
   - Tool: `transcribe(file or draft, language)`, `auto_caption(draft, source, stylePreset)`

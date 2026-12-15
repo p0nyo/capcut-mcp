@@ -11,6 +11,7 @@ import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.
 import { resolveFont } from './fonts.js';
 import { normalizeStyle } from './textstyle.js';
 import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './textpresets.js';
+import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
 import { searchAssets, cleanupNow, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
@@ -192,6 +193,50 @@ s.tool('capcut_style_text', 'Set the look of whole text clips: font, size, bold,
     }
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.styleText(a.segmentIds, p.st, { font: p.font, dryRun: true }) };   // a read: no session is opened
     return edit(a, 'style_text', d => ({ draft: a.draft, ...d.styleText(a.segmentIds, p.st, { font: p.font }) }));
+  }));
+
+s.tool('capcut_import_captions', `Add the captions of an .srt file as text clips: one clip per caption, made the same way as capcut_add_text (so they look like your normal text; stylePreset, style, fontSize, color, posX, posY work as there). Absolute path ending in .srt, UTF-8 (a BOM is fine), at most ${MAX_SRT_BYTES / 1048576} MB and ${MAX_CUES} captions; only read, never run. Comma or dot before the milliseconds (exactly 3 digits), hours up to 99, LF or CRLF, numbering ignored (any order). Tags such as <i>, <b>, <font ..> and {\\an8} are removed; position text after the end time is ignored. Captions go on a NEW text track (trackName, default "Captions"); captions that overlap in time go on extra new tracks ("Captions 2" ...; refused beyond ${MAX_LANES} tracks). With trackIndex (an existing text track) any overlap with its clips or among the captions is refused. Captions with zero length, an end before the start, no text or over 2000 characters are skipped and listed with their line numbers. A badly formed time line refuses the whole import (up to ${MAX_PROBLEMS} problems listed with line numbers) unless skipInvalid is true. shiftSec moves every caption (negative = earlier); captions that would start before 0 are skipped and listed. maxLineChars (5-200) re-wraps long lines at spaces, never inside a visible character such as an emoji. All or nothing, one session edit (capcut_undo removes all of it); capcut_save keeps it.`,
+  { draft: z.string(), ...tlArg, file: z.string().describe('absolute path of the .srt file'),
+    shiftSec: z.number().min(-360000).max(360000).optional(), maxLineChars: z.number().int().min(5).max(200).optional(), skipInvalid: z.boolean().optional(),
+    trackIndex: z.number().int().optional().describe('an existing text track; default is a new track'), trackName: z.string().max(60).optional(),
+    fontSize: z.number().optional(), color: z.string().optional().describe('hex e.g. #ffffff'), style: styleArg.optional(), ...presetArgs,
+    posX: z.number().optional(), posY: z.number().optional() },
+  wrap(async a => {
+    const parsed = parseSrt(readSrtFile(a.file));
+    const skipped = [...parsed.skipped];
+    if (parsed.problems.length) {
+      if (!a.skipInvalid) throw new Error(`the file has ${parsed.problems.length} badly formed caption(s); nothing was changed. ` + parsed.problems.slice(0, MAX_PROBLEMS).map(p => `line ${p.line}: ${p.problem}`).join('; ') + (parsed.problems.length > MAX_PROBLEMS ? '; ...' : '') + '. Fix the file, or use skipInvalid: true to leave those out');
+      for (const p of parsed.problems) skipped.push({ line: p.line, reason: p.problem });
+    }
+    const shiftUs = a.shiftSec ? Math.round(a.shiftSec * US) : 0, cues = []; let wrapped = 0;
+    for (const c of parsed.cues) {
+      const startUs = c.startUs + shiftUs;
+      if (startUs < 0) { skipped.push({ cue: c.number, line: c.line, reason: `would start before 0 after the shift (${+(startUs / US).toFixed(3)} s)` }); continue; }
+      let text = c.text;
+      if (a.maxLineChars) { const w = wrapText(text, a.maxLineChars); if (w !== text) wrapped++; text = w; }
+      cues.push({ startUs, durUs: c.endUs - c.startUs, text });
+    }
+    if (!cues.length) throw new Error(`no usable captions in the file (${skipped.length} skipped${skipped[0] ? `, e.g. line ${skipped[0].line}: ${skipped[0].reason}` : ''}); nothing was changed`);
+    const p = a.style !== undefined ? await prepareStyle(a.style) : null;
+    const preset = a.stylePreset !== undefined ? loadPreset(a.stylePreset) : undefined;
+    const r = edit(a, 'import_captions', d => d.importCaptions(cues, { trackIndex: a.trackIndex, trackName: a.trackName, maxLanes: MAX_LANES, fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY,
+      ...(p && { style: p.st, font: p.font }), ...(preset && { preset, ignoreMissingFont: a.ignoreMissingFont }) }));
+    const last = Math.max(...cues.map(c => c.startUs + c.durUs));
+    return { draft: a.draft, imported: cues.length, tracks: r.tracks, firstSec: Math.min(...cues.map(c => c.startUs)) / US, lastEndSec: last / US, ...(a.shiftSec ? { shiftSec: a.shiftSec } : {}), ...(wrapped && { rewrapped: wrapped }),
+      skipped: skipped.length, ...(skipped.length && { skippedList: skipped.slice(0, MAX_REPORTED), ...(skipped.length > MAX_REPORTED && { skippedTruncated: true }) }),
+      segmentIds: r.segmentIds.slice(0, 20), ...(r.segmentIds.length > 20 && { segmentIdsTruncated: true }), ...(r.fontSkipped && { fontSkipped: r.fontSkipped }) };
+  }));
+
+s.tool('capcut_export_captions', 'Write the text clips of one text track as an .srt file (capcut_read_timeline lists the track indexes). Clips come in time order, numbered from 1, times rounded to the millisecond, line breaks kept (empty lines inside a clip are dropped; they would end the caption in SRT). Overlapping clips cannot be on one track, so one track gives a clean file. Reads the session if it has unsaved edits (unsavedEdits: true). The file must be an absolute path ending in .srt, outside CapCut\'s folders, in an existing folder; an existing file is refused unless overwrite is true; a link is never followed. Written as UTF-8 with LF line ends, in one step (a temporary file is renamed). Changes no project.',
+  { draft: z.string(), ...tlArg, trackIndex: z.number().int(), file: z.string().describe('absolute path ending in .srt'), overwrite: z.boolean().optional() },
+  wrap(async a => {
+    const { d, unsaved } = view(a.draft, a.timeline), { clips, unreadable } = d.captionsOf(a.trackIndex);
+    const skipped = [], out = [];
+    for (const c of clips) { const text = cleanForSrt(c.text); if (!text) skipped.push({ segmentId: c.segmentId, reason: 'no text' }); else out.push({ ...c, text }); }
+    skipped.push(...unreadable);
+    if (!out.length) throw new Error(`track ${a.trackIndex} has no text clips to write; nothing was written`);
+    const w = writeSrtFile(a.file, formatSrt(out), { overwrite: a.overwrite === true });
+    return { draft: a.draft, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), file: a.file, written: out.length, bytes: w.bytes, ...(skipped.length && { skipped }) };
   }));
 
 s.tool('capcut_add_track', 'Add a new track (video | audio | text | sticker).',
