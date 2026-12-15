@@ -21,3 +21,5 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
   1. `list_used_assets` on the source, then `copy_asset` the text effect onto a text clip and the blend mode onto a video clip in `mcp-check-assets`, then `save`.
   2. Open `mcp-check-assets` in CapCut. The text clip shows the effect (Text > Effects tab) and the video clip shows the blend mode (Video > Basic > Blend). If the effect looks wrong on a styled text clip, note it: bold, strokes and letter colour are kept from the target.
   3. The source project looks unchanged.
+
+- [ ] **CC-013 · Does CapCut fetch missing assets? (blocks CC-060)** Make a clone `mcp-check-fetch` with CapCut closed. Using `search_assets`, pick one free effect, one free transition and one free filter that show `downloaded: false`, and attach them by id to clips (use `raw_patch`, or CC-062/064 once built). Open the clone. Write down for each: does CapCut download it, show a placeholder, or drop it? Tell me the result and I will record it in TICKETS.md.

@@ -131,11 +131,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Downloading, or getting around Pro limits.
   - Done when: One downloaded, one missing and one Pro asset are each reported correctly.
 
-- [ ] **CC-013 · Does CapCut fetch missing assets?** · Size S · Evidence C · Needs CC-010
+- [!] **CC-013 · Does CapCut fetch missing assets?** · Size S · Evidence C · Needs CC-010
   - Tool: none (experiment)
   - Scope: In a test project, refer to a free asset that isn't downloaded, open it in CapCut, and record what happens. Try one effect, one transition and one filter.
   - Out of scope: Building a downloader.
   - Done when: The result is written here, and CC-060 to CC-064 say whether undownloaded assets are allowed.
+  - Blocked: This is an experiment that needs CapCut open, which only Treyson can run. Steps are in CHECKS.md. CC-060 and anything that needs it wait until it is answered.
 
 - [ ] **CC-014 · Relink missing media** · Size M · Evidence A · Needs CC-003
   - Tool: `find_missing_media(draft)`, `relink_media(draft, matches)`
