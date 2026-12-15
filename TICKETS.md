@@ -375,11 +375,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
 
 ## 5. Text, captions and stickers
 
-- [ ] **CC-080 · Edit existing text** · Size S · Evidence A · Needs CC-004
+- [~] **CC-080 · Edit existing text** · Size S · Evidence A · Needs CC-004
   - Tool: `edit_text(draft, segmentId, text)`, `replace_text(draft, find, replace)`
   - Scope: Reword text and keep its style. Handle emoji, line breaks and mixed styles.
   - Out of scope: Changing the style.
   - Done when: Text changes and the style doesn't. Mixed-style text stays valid.
+  - Result: Built and reviewed. Ranges counted in code points (checked on real data); matches cutting through one visible character are skipped; shared text gets its own copy for the edited clip. Awaiting Treyson's check in CapCut (see CHECKS.md).
 
 - [ ] **CC-081 · Text styling** · Size L · Evidence A · Needs CC-080
   - Tool: `style_text(draft, segmentIds, style)`; same `style` on `add_text`

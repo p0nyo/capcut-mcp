@@ -27,3 +27,10 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
 - [ ] **CC-014 · Relink media.** With CapCut closed, `clone_draft` a project and name it `mcp-check-media`. Move or rename one media file it uses.
   1. `find_missing_media` with `searchFolders` pointing at the new location, then `relink_media` with the match, then `save` the main timeline and every other timeline listed in `timelinesChanged`.
   2. Open `mcp-check-media` in CapCut. The relinked clips show video, audio or image with no "media missing" badge, and the media pool lists the new path. The pool may still list the old path from CapCut's own caches (deliberately not rewritten); tell me if so.
+
+- [ ] **CC-080 · Edit text.** With CapCut closed, `clone_draft` a project with captions and name it `mcp-check-text`.
+  1. `edit_text` on a plain caption, `save`, open in CapCut. Wording changed; font, colour, position and clip length the same.
+  2. Edit a caption to include an emoji and a line break. It renders correctly with the same style.
+  3. If you have a caption where one word has its own colour, edit it: the coloured part still covers the right word.
+  4. `replace_text` over the whole timeline with `dryRun` first, then for real. Undo before saving brings the old text back.
+  Note: the saved text content is rewritten compactly (same values, numbers like 1.0 may become 1); tell me if CapCut shows anything different.

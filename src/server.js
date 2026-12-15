@@ -158,6 +158,20 @@ s.tool('capcut_move_segment', 'Move a segment to a new start time and optionally
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number(), trackIndex: z.number().int().optional() },
   wrap(async (a) => edit(a, 'move_segment', d => d.moveSegment(a.segmentId, sec(a.atSec), a.trackIndex))));
 
+s.tool('capcut_edit_text', 'Reword one text clip and keep its style: font, size, colour, effects, animations, position and the clip length all stay. Style ranges follow the new text (emoji and other characters count as the editor counts them; line breaks are "\n"): the style at the start of what changed keeps covering it, text added at a style boundary takes the style before it, a style left with no text is dropped. A text material shared with another clip is copied, so only this clip changes. Word timings of karaoke captions are cleared (reported). Refuses empty text, text over 20000 characters, a clip that is not text; nothing changes then. Session edit: capcut_save keeps it, capcut_undo steps back.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the text clip (see capcut_read_timeline)'), text: z.string().describe('the new text in full; \\n for a line break') },
+  wrap(async a => edit(a, 'edit_text', d => ({ draft: a.draft, ...d.editText(a.segmentId, a.text) }))));
+
+s.tool('capcut_replace_text', 'Replace every occurrence of text in the text clips of a timeline (or only in segmentId), keeping each clip\'s style; the same rules as capcut_edit_text. find is literal (not a pattern), case-sensitive unless caseSensitive is false; a match that would cut through one visible character (part of an emoji sequence) is skipped and counted. Returns the number of replacements and which clips changed. dryRun: true lists the matches and changes nothing. No match, or a result with no text at all, changes nothing and says so. Session edit: capcut_save keeps it, capcut_undo steps back.',
+  { draft: z.string(), ...tlArg, find: z.string().describe('the text to look for (not empty)'), replace: z.string().describe('what to put there (may be empty to delete it)'),
+    segmentId: z.string().optional().describe('only this clip; default is every text clip of the timeline'), caseSensitive: z.boolean().optional().describe('default true'),
+    dryRun: z.boolean().optional().describe('only list the matches'), limit: z.number().int().min(1).max(10000).optional().describe('refuse if there are more matches than this; default 1000') },
+  wrap(async a => {
+    const o = { segmentId: a.segmentId, caseSensitive: a.caseSensitive ?? true, dryRun: !!a.dryRun, limit: a.limit };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.replaceText(a.find, a.replace, o) };   // a read: no session is opened
+    return edit(a, 'replace_text', d => ({ draft: a.draft, ...d.replaceText(a.find, a.replace, o) }));
+  }));
+
 s.tool('capcut_trim_segment', 'Change a segment start / duration / source in-point (seconds).',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number().optional(), durSec: z.number().optional(), srcStartSec: z.number().optional() },
   wrap(async (a) => edit(a, 'trim_segment', d => d.trimSegment(a.segmentId, { atUs: sec(a.atSec), durUs: sec(a.durSec), srcStartUs: sec(a.srcStartSec) }))));

@@ -740,6 +740,108 @@ function describeClip(content, { ti, seg }, mode) {
   return prune(o);
 }
 
+// ---- editing text ----
+// A text clip's words live in its text material's `content`, a JSON string { text, styles: [{ range: [start, end], ... }] }.
+// Format notes (from real projects): the ranges count CODE POINTS, not UTF-16 units (an emoji is one, a ZWJ family is
+// several), end is exclusive, and the styles tile the text. A line break is one "\n". `base_content`, `recognize_text` and
+// `translate_original_text` are empty in the projects seen; `words` / `current_words` ({ start_time, end_time, text } lists)
+// are empty except possibly for karaoke-style captions.
+// Rule for re-mapping the ranges when a stretch [p, oldEnd) of the old text becomes `newMid` code points (what the old and
+// new text share at the start and end is left out first, so "cat" -> "cats" is an insertion at the end):
+//  - a range boundary at or before p stays, one at or after oldEnd moves by the change in length,
+//  - a boundary strictly inside the replaced stretch moves proportionally (rounded) within the new stretch,
+//  - so the style that covered the start of the replaced text keeps covering it, text inserted at a boundary takes the style
+//    of the text before it (at the very start: the first style), and a style whose range becomes empty is dropped,
+//  - afterwards the first range starts at 0, the last ends at the new length and no gaps are left.
+// Everything else in a style (font, colour, size ...) is left as it is.
+export const MAX_EDIT_TEXT = 20000;   // characters (UTF-16 units) of text, find or replacement
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+function checkTextArg(v, what, { allowEmpty = false } = {}) {
+  if (typeof v !== 'string') throw new Error(`${what} must be a string`);
+  if (!allowEmpty && v === '') throw new Error(`${what} cannot be empty`);
+  if (v.length > MAX_EDIT_TEXT) throw new Error(`${what} is too long (${v.length} characters; the limit is ${MAX_EDIT_TEXT})`);
+  if (LONE_SURROGATE.test(v)) throw new Error(`${what} contains half of an emoji (a lone surrogate); send whole characters`);
+  if (v.includes('\0')) throw new Error(`${what} contains a NUL character`);
+  return v;
+}
+// the text material of a text clip and its parsed content, or throws; nothing is changed
+function textOf(content, seg) {
+  const [key, m] = findMat(content, seg.material_id);
+  if (key !== 'texts' || !m) throw new Error(`segment ${seg.id} is not a text clip`);
+  let c; try { c = JSON.parse(m.content); } catch { c = null; }
+  if (!isPlain(c) || typeof c.text !== 'string') throw new Error(`segment ${seg.id}: the text content is not JSON with a text field, so it was left alone`);
+  if (c.styles !== undefined && (!Array.isArray(c.styles) || c.styles.some(st => !isPlain(st)))) throw new Error(`segment ${seg.id}: the text styles are not a list of objects, so the text was left alone`);
+  for (const st of c.styles || []) {
+    const r = st.range;
+    if (!Array.isArray(r) || r.length !== 2 || !Number.isInteger(r[0]) || !Number.isInteger(r[1]) || r[0] < 0 || r[1] < r[0]) throw new Error(`segment ${seg.id}: a style range is not [start, end] with whole numbers, so the text was left alone`);
+  }
+  return { m, c };
+}
+// move range boundaries for one change; ranges are changed in place
+function mapRanges(styles, p, oldEnd, newMid) {
+  const delta = newMid - (oldEnd - p), oldMid = oldEnd - p;
+  const f = x => (x >= oldEnd ? x + delta : x <= p ? x : p + Math.round((x - p) * newMid / oldMid));
+  for (const st of styles) st.range = [f(st.range[0]), f(st.range[1])];
+}
+function fixRanges(styles, newLen) {
+  const keep = styles.filter(st => st.range[1] > st.range[0]);
+  if (!keep.length && styles.length) { keep.push(styles[0]); keep[0].range = [0, newLen]; return keep; }
+  if (!keep.length) return keep;
+  keep[0].range = [0, keep[0].range[1]];
+  const asc = keep.every((st, i) => !i || st.range[0] >= keep[i - 1].range[0]);
+  if (asc) for (let i = 1; i < keep.length; i++) if (keep[i].range[0] > keep[i - 1].range[1]) keep[i - 1].range = [keep[i - 1].range[0], keep[i].range[0]];
+  const last = keep.reduce((a, b) => (b.range[1] >= a.range[1] ? b : a));
+  last.range = [last.range[0], newLen];
+  return keep;
+}
+// the change from `a` to `b` (arrays of code points) as { p, oldEnd, newMid } with the shared start and end taken out
+function trimmed(a, b, at = 0) {
+  let pre = 0; while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  let suf = 0; while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  return { p: at + pre, oldEnd: at + a.length - suf, newMid: b.length - pre - suf };
+}
+// Rewrite one text: `splices` are [{ start, end, with }] in code points of the old text, not overlapping. Returns the new
+// { text, length, styles } (the old content is not touched); a range past the end of the old text is cut back to it first.
+function respliced(c, splices) {
+  const old = Array.from(c.text), styles = clone(c.styles || []);
+  for (const st of styles) st.range = [Math.min(st.range[0], old.length), Math.min(st.range[1], old.length)];
+  let out = old.slice();
+  for (const sp of [...splices].sort((x, y) => y.start - x.start)) {   // right to left: the positions of the ones still to do stay valid
+    const w = Array.from(sp.with), t = trimmed(old.slice(sp.start, sp.end), w, sp.start);
+    mapRanges(styles, t.p, t.oldEnd, t.newMid);
+    out = [...out.slice(0, sp.start), ...w, ...out.slice(sp.end)];
+  }
+  return { text: out.join(''), length: out.length, styles: c.styles ? fixRanges(styles, out.length) : undefined };
+}
+// The other places a material keeps its words, kept in step: fields that held the old text get the new one, and word
+// timings (which belong to the old words) are cleared. Returns what it did.
+function syncTextFields(m, oldText, newText) {
+  const out = { mirrored: [], wordTimingsCleared: false };
+  for (const k of ['recognize_text', 'translate_original_text']) if (typeof m[k] === 'string' && m[k] !== '' && m[k] === oldText) { m[k] = newText; out.mirrored.push(k); }
+  for (const k of ['words', 'current_words']) {
+    const w = m[k];
+    if (isPlain(w) && Array.isArray(w.text) && w.text.length) { for (const f of ['start_time', 'end_time', 'text']) if (Array.isArray(w[f])) w[f] = []; out.wordTimingsCleared = true; }
+  }
+  return out;
+}
+// Find `find` in a text: [{ start, end }] in code points, left to right, not overlapping. A match that begins or ends inside
+// one visible character (a combining mark, an emoji sequence, "\r\n") is not a match; those are counted in `partial`.
+function findMatches(text, find, caseSensitive) {
+  const re = new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
+  const hits = [...text.matchAll(re)];
+  if (!hits.length) return { matches: [], partial: 0 };
+  let edges = null;
+  if (/[^\x00-\x7f]|\r/.test(text) && typeof Intl?.Segmenter === 'function') { edges = new Set([text.length]); for (const g of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) edges.add(g.index); }
+  const matches = []; let partial = 0, at = 0, cp = 0;   // `at`: UTF-16 offset reached, `cp`: code points before it
+  for (const h of hits) {
+    if (edges && !(edges.has(h.index) && edges.has(h.index + h[0].length))) { partial++; continue; }
+    cp += Array.from(text.slice(at, h.index)).length; at = h.index;
+    const n = Array.from(h[0]).length;
+    matches.push({ start: cp, end: cp + n, found: h[0] }); cp += n; at = h.index + h[0].length;
+  }
+  return { matches, partial };
+}
+
 export class CapCutDraft {
   constructor(name, timeline) {
     this.name = checkName(name);
@@ -905,6 +1007,58 @@ export class CapCutDraft {
     track.segments.push(seg);
     this.content.duration = Math.max(this.content.duration || 0, at + dur);
     return { segmentId: seg.id, endUs: at + dur };
+  }
+
+  // ---------- edit the words of a text clip ----------
+  // Only the target clip changes: a text material shared with another clip is copied for this clip first (ownText). Length,
+  // timing and every style setting stay; see "editing text" above for how the style ranges follow the new text.
+  _setText(seg, c, next) {
+    const before = findMat(this.content, seg.material_id)[1], own = ownText(this.content, { seg });
+    const cc = JSON.parse(own.content); cc.text = next.text; if (next.styles) cc.styles = next.styles;
+    const wasBase = typeof own.base_content === 'string' && own.base_content !== '' && own.base_content === own.content;
+    own.content = JSON.stringify(cc);
+    if (wasBase) own.base_content = own.content;
+    return { copied: own !== before, ...syncTextFields(own, c.text, next.text) };
+  }
+  // all the text of a clip becomes `text`
+  editText(segId, text) {
+    if (typeof segId !== 'string') throw new Error('segmentId must be a string');
+    checkTextArg(text, 'text');
+    const { seg } = locate(this.content, segId), { c } = textOf(this.content, seg);
+    if (c.text === text) return { segmentId: segId, changed: false, text: cut(text, 200), message: 'the text is already exactly this; nothing changed' };
+    const next = respliced(c, [{ start: 0, end: Array.from(c.text).length, with: text }]);
+    const r = this._setText(seg, c, next);
+    return { segmentId: segId, changed: true, before: cut(c.text, 200), text: cut(text, 200), length: next.length, styles: next.styles ? next.styles.length : 0,
+      ...(r.copied && { ownCopyMade: true }), ...(r.mirrored.length && { mirroredFields: r.mirrored }), ...(r.wordTimingsCleared && { wordTimingsCleared: true }) };
+  }
+  // replace every `find` in the text clips of this timeline (or just `segmentId`); dryRun lists what would change and changes nothing
+  replaceText(find, replace, { segmentId, caseSensitive = true, dryRun = false, limit = 1000 } = {}) {
+    checkTextArg(find, 'find'); checkTextArg(replace, 'replace', { allowEmpty: true });
+    if (segmentId != null && typeof segmentId !== 'string') throw new Error('segmentId must be a string');
+    if (!Number.isInteger(limit) || limit < 1) throw new Error('limit must be a whole number of at least 1');
+    const targets = [];
+    if (segmentId != null) { const { ti, seg } = locate(this.content, segmentId); targets.push({ ti, seg }); }
+    else for (const [ti, tr] of this.content.tracks.entries()) for (const seg of isPlain(tr) && Array.isArray(tr.segments) ? tr.segments : []) if (isPlain(seg) && findMat(this.content, seg.material_id)[0] === 'texts') targets.push({ ti, seg });
+    const plan = []; let total = 0, partial = 0, unreadable = 0;
+    for (const { ti, seg } of targets) {
+      let c; try { c = textOf(this.content, seg).c; } catch (e) { if (segmentId != null) throw e; unreadable++; continue; }
+      const f = findMatches(c.text, find, caseSensitive); partial += f.partial;
+      f.matches = f.matches.filter(x => x.found !== replace);   // already says that: not a change
+      if (!f.matches.length) continue;
+      total += f.matches.length;
+      if (total > limit) throw new Error(`more than ${limit} matches; narrow it down (segmentId) or raise limit; nothing changed`);
+      const next = respliced(c, f.matches.map(x => ({ start: x.start, end: x.end, with: replace })));
+      if (!next.text) throw new Error(`replacing would leave segment ${seg.id} with no text at all; nothing changed. Delete the clip instead`);
+      if (next.text.length > MAX_EDIT_TEXT) throw new Error(`segment ${seg.id} would end up with more than ${MAX_EDIT_TEXT} characters; nothing changed`);
+      plan.push({ ti, seg, c, next, n: f.matches.length });
+    }
+    const info = { find, replace, caseSensitive, dryRun: !!dryRun, replacements: total, segmentsChanged: plan.length, ...(partial && { skippedPartialCharacter: partial }), ...(unreadable && { skippedUnreadableText: unreadable }),
+      segments: plan.slice(0, 50).map(x => ({ segmentId: x.seg.id, track: x.ti, matches: x.n, before: cut(x.c.text, 120), after: cut(x.next.text, 120) })), ...(plan.length > 50 && { segmentsListed: 50 }) };
+    if (!total) return { ...info, changed: false, message: `no match for ${JSON.stringify(cut(find, 60))} in ${segmentId != null ? 'that clip' : 'the text clips of this timeline'}; nothing changed${partial ? ` (${partial} match(es) skipped because they cut through one visible character)` : ''}` };
+    if (dryRun) return { ...info, changed: false };
+    let copies = 0; const cleared = [];
+    for (const x of plan) { const r = this._setText(x.seg, x.c, x.next); if (r.copied) copies++; if (r.wordTimingsCleared) cleared.push(x.seg.id); }
+    return { ...info, changed: true, ...(copies && { ownCopiesMade: copies }), ...(cleared.length && { wordTimingsCleared: cleared }) };
   }
 
   // ---------- edit existing segments ----------
