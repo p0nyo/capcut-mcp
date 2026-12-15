@@ -40,9 +40,9 @@ claude mcp add capcut --scope user -- node "/ABSOLUTE/PATH/TO/capcut-mcp/src/ser
 Leave the `env` values blank to auto-detect, or fill them in (see **Configure** above). Restart Claude Code; the tools then appear as `mcp__capcut__*`.
 
 ## Workflow (important)
-1. **Close CapCut** on the draft you want to edit. CapCut autosaves on a timer; writing while it's open gets clobbered. `capcut_save` refuses if CapCut is running or the draft's `.locked` file is present (override with `force: true` only if you know it's safe).
+1. **Close CapCut** on the draft you want to edit. CapCut autosaves on a timer; writing while it's open gets clobbered. `capcut_save` always refuses while CapCut is running. It also refuses if the draft's `.locked` file is present; `force: true` overrides only that.
 2. Edits are a **session**: `capcut_add_*` / `capcut_move_*` etc. accumulate in memory. Nothing hits disk until **`capcut_save`**.
-3. `capcut_save` writes `draft_content.json` (+ meta) **atomically** after making a `.mcpbak` backup, and runs `capcut_validate`.
+3. `capcut_save` writes the timeline (`draft_content.json` on Windows, `draft_info.json` on macOS), its synced copies and the meta file **atomically** after making a `.mcpbak` backup, and runs `capcut_validate`.
 4. Reopen the draft in CapCut.
 
 All times at the tool boundary are in **seconds** (converted to CapCut's microseconds internally).
@@ -82,6 +82,17 @@ A Claude **skill** ships in [`skills/capcut-reels/`](skills/capcut-reels/SKILL.m
 ## Architecture
 - `src/core.js` — pure engine (`CapCutDraft` class + `cloneDraft`/`listDrafts`). Testable without MCP.
 - `src/server.js` — thin MCP stdio server; declares the tools and calls the core.
+- `test/` — automated tests, see below.
+
+## Tests
+```bash
+npm test
+```
+Needs `ffmpeg`/`ffprobe` on PATH, and nothing else: no CapCut, and it doesn't matter whether CapCut is open. The tests start the real server on small made-up Mac and Windows style projects in a temporary folder. Your own projects are never touched.
+
+- `test/tools.test.js` — what each tool does to a project
+- `test/safety.test.js` — synced copies, running-app and stale-file guards, locks, project names
+- `test/helpers/` — the made-up projects and media, the harness (`w.save()` checks every file in the project after a save), and the stand-in for the "is CapCut running?" check, which is loaded only by the tests
 
 ## License & credits
 MIT © 2026 [James Aldrin Boncales](https://jmsldrn.com). Contributions and issues welcome. If this saves you time, a link back to [jmsldrn.com](https://jmsldrn.com) is appreciated — not required.

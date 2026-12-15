@@ -1,0 +1,92 @@
+// Small made-up CapCut projects, built at test time. Field names follow real projects; all values are invented.
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+export const US = 1e6;
+export const MAIN_ID = 'TIMELINE-MAIN';
+export const OTHER_ID = 'TIMELINE-OTHER';
+export const CONTENT_NAME = { mac: 'draft_info.json', windows: 'draft_content.json' };
+
+// 4 s video (320x180), 3 s audio, 64x48 image
+export function makeMedia(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const media = { video: path.join(dir, 'test clip.mp4'), audio: path.join(dir, 'tone.wav'), image: path.join(dir, 'card.png') };
+  const ffmpeg = (...args) => {
+    try { execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', ...args]); }
+    catch (e) { throw new Error(`ffmpeg is needed on PATH to run the tests: ${e.message}`); }
+  };
+  ffmpeg('testsrc=size=320x180:rate=30:duration=4', '-c:v', 'mpeg4', media.video);
+  ffmpeg('sine=frequency=440:duration=3', media.audio);
+  ffmpeg('color=c=red:size=64x48', '-frames:v', '1', media.image);
+  return media;
+}
+
+const range = (start, duration) => ({ start: start * US, duration: duration * US });
+const clip = () => ({ alpha: 1, flip: { horizontal: false, vertical: false }, rotation: 0, scale: { x: 1, y: 1 }, transform: { x: 0, y: 0 } });
+const segment = (id, material_id, extra_material_refs, over) => ({
+  id, material_id, extra_material_refs, speed: 1, volume: 1, visible: true, clip: clip(), common_keyframes: [], future_field: { keep: 'me' }, ...over,
+});
+const track = (id, type, segments) => ({ id, type, attribute: 0, flag: 0, is_default_name: true, name: '', segments });
+
+// tracks: 0 video (video 0-2 s, image 2-3 s) · 1 audio (0-3 s) · 2 text (0.5-1.5 s)
+export function sampleContent(media, id = MAIN_ID) {
+  return {
+    id, name: '', version: 360000, fps: 30, duration: 3 * US, canvas_config: { ratio: '9:16', width: 1080, height: 1920 },
+    future_setting: { nested: [1, 2, 3] },
+    materials: {
+      videos: [
+        { id: 'MAT-VIDEO', type: 'video', path: media.video, material_name: 'test clip.mp4', width: 320, height: 180, duration: 4 * US, local_material_id: 'local-1' },
+        { id: 'MAT-IMAGE', type: 'photo', path: media.image, material_name: 'card.png', width: 64, height: 48, duration: 10800 * US, local_material_id: 'local-2' },
+      ],
+      audios: [{ id: 'MAT-AUDIO', type: 'music', path: media.audio, name: 'Invented Song', duration: 3 * US, music_id: 'song-1', effect_id: '' }],
+      texts: [{ id: 'MAT-TEXT', type: 'text', content: JSON.stringify({ text: 'Hello', styles: [{ range: [0, 5], size: 12, bold: true, fill: { content: { solid: { color: [1, 1, 1] } } } }] }) }],
+      speeds: [{ id: 'SPEED-VIDEO', type: 'speed', speed: 1 }, { id: 'SPEED-IMAGE', type: 'speed', speed: 1 }, { id: 'SPEED-AUDIO', type: 'speed', speed: 1 }],
+      canvases: [{ id: 'CANVAS-VIDEO', type: 'canvas_color' }, { id: 'CANVAS-IMAGE', type: 'canvas_color' }],
+      beats: [{ id: 'BEATS-AUDIO', type: 'beats' }],
+      material_animations: [{ id: 'ANIM-TEXT', type: 'sticker_animation', animations: [] }],
+    },
+    tracks: [
+      track('TRACK-VIDEO', 'video', [
+        segment('SEG-VIDEO', 'MAT-VIDEO', ['SPEED-VIDEO', 'CANVAS-VIDEO'], { target_timerange: range(0, 2), source_timerange: range(0.5, 2), render_index: 0, track_render_index: 0 }),
+        segment('SEG-IMAGE', 'MAT-IMAGE', ['SPEED-IMAGE', 'CANVAS-IMAGE'], { target_timerange: range(2, 1), source_timerange: range(0, 1), render_index: 1, track_render_index: 0 }),
+      ]),
+      track('TRACK-AUDIO', 'audio', [
+        segment('SEG-AUDIO', 'MAT-AUDIO', ['SPEED-AUDIO', 'BEATS-AUDIO'], { clip: null, target_timerange: range(0, 3), source_timerange: range(0, 3), render_index: 2, track_render_index: 1 }),
+      ]),
+      track('TRACK-TEXT', 'text', [
+        segment('SEG-TEXT', 'MAT-TEXT', ['ANIM-TEXT'], { target_timerange: range(0.5, 1), source_timerange: null, render_index: 3, track_render_index: 2 }),
+      ]),
+    ],
+  };
+}
+
+// one empty video track and nothing to copy templates from
+export function blankContent(id = MAIN_ID) {
+  return { id, name: '', fps: 30, duration: 0, canvas_config: { ratio: '16:9', width: 1920, height: 1080 }, materials: { videos: [] }, tracks: [track('TRACK-BLANK', 'video', [])] };
+}
+
+// mac: draft_info.json with byte-identical copies, plus a second timeline. windows: draft_content.json alone,
+// or with the same copies when copies is true.
+export function writeProject(dir, content, { style, copies = style === 'mac', locked = false } = {}) {
+  const put = (name, data) => {
+    const file = path.join(dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data));
+  };
+  const main = CONTENT_NAME[style];
+  put(main, content);
+  put('draft_meta_info.json', { draft_id: 'DRAFT-ID', draft_name: path.basename(dir), draft_fold_path: dir, tm_duration: content.duration, future_meta: 'keep' });
+  if (locked) put('.locked', '');
+  if (!copies) return;
+  const other = { ...content, id: OTHER_ID, future_setting: 'other timeline' };
+  put('template-2.tmp', content);
+  for (const n of [main, 'template-2.tmp']) { put(`Timelines/${content.id}/${n}`, content); put(`Timelines/${OTHER_ID}/${n}`, other); }
+  put('Timelines/project.json', { id: 'PROJECT-ID', main_timeline_id: content.id, timelines: [{ id: content.id, name: 'Timeline 01', is_marked_delete: false }, { id: OTHER_ID, name: 'Timeline 02', is_marked_delete: false }] });
+}
+
+// files that must hold the main timeline, relative to the project folder
+export function timelineCopies(style, { copies = style === 'mac', id = MAIN_ID } = {}) {
+  const main = CONTENT_NAME[style];
+  return copies ? [main, 'template-2.tmp', `Timelines/${id}/${main}`, `Timelines/${id}/template-2.tmp`] : [main];
+}

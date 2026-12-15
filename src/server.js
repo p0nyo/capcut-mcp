@@ -13,7 +13,7 @@ const get = name => { if (!open.has(name)) open.set(name, new CapCutDraft(name))
 const ok = obj => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] });
 const err = e => ({ content: [{ type: 'text', text: 'ERROR: ' + (e && e.message || e) }], isError: true });
 const wrap = fn => async (a) => { try { return ok(await fn(a)); } catch (e) { return err(e); } };
-const sec = v => v == null ? undefined : Math.round(v * US);
+const sec = v => { if (v < 0) throw new Error('times cannot be negative'); return v == null ? undefined : Math.round(v * US); };
 
 // media-placement option shape shared by add_video/image/audio
 const placeOpts = {
@@ -81,7 +81,7 @@ s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibilit
   { draft: z.string(), segmentId: z.string(), scale: z.number().optional(), scaleX: z.number().optional(), scaleY: z.number().optional(),
     posX: z.number().optional(), posY: z.number().optional(), rotation: z.number().optional(), opacity: z.number().optional(),
     volume: z.number().optional(), speed: z.number().optional(), visible: z.boolean().optional() },
-  wrap(async (a) => get(a.draft).setProps(a.segmentId, a)));
+  wrap(async ({ draft, segmentId, ...props }) => get(draft).setProps(segmentId, props)));
 
 s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into draft_content (undocumented ops). Use with care.',
   { draft: z.string(), patch: z.record(z.string(), z.any()) }, wrap(async ({ draft, patch }) => get(draft).rawPatch(patch)));

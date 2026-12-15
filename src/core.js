@@ -149,7 +149,7 @@ export class CapCutDraft {
   addTrack(type = 'video', name) {
     const tpl = this.templates().tracks[type] || this.templates().tracks.video;
     if (!tpl) throw new Error(`no track template for type ${type}`);
-    const tk = clone(tpl); tk.id = uid(); tk.segments = []; tk.name = name || `${type} track`; tk.is_default_name = false;
+    const tk = clone(tpl); tk.id = uid(); tk.type = type; tk.segments = []; tk.name = name || `${type} track`; tk.is_default_name = false;
     this.content.tracks.push(tk);
     return this.content.tracks.length - 1;
   }
@@ -170,6 +170,7 @@ export class CapCutDraft {
     const speed = opts.speed || 1;
     const dur = opts.durUs != null ? opts.durUs : (kind === 'image' ? 5 * US : Math.round((probeDur(file) - (opts.srcStartUs || 0)) / speed));
     if (!(dur > 0)) throw new Error('clip duration must be positive');
+    const track = this._resolveTrack(opts, kind === 'audio' ? 'audio' : 'video');   // before adding anything, so a bad track leaves no trace
     const mat = clone(tpl.mat); mat.id = uid(); mat.path = file.replace(/\\/g, '/'); mat.material_name = path.basename(file); mat.type = type;
     if (kind !== 'audio') { const { w, h } = probeWH(file); mat.width = w; mat.height = h; }
     if (kind === 'audio') { mat.name = path.basename(file); for (const k of ['music_id', 'effect_id', 'resource_id', 'source_from']) if (typeof mat[k] === 'string') mat[k] = ''; }
@@ -185,7 +186,6 @@ export class CapCutDraft {
     this._applyProps(seg, { ...opts, speed });
     if (kind === 'audio') seg.clip = null;   // CapCut leaves clip empty on audio
     seg.render_index = this._nextRender();
-    const track = this._resolveTrack(opts, kind === 'audio' ? 'audio' : 'video');
     seg.track_render_index = opts.trackRenderIndex != null ? opts.trackRenderIndex : (this.content.tracks.indexOf(track));
     track.segments.push(seg);
     this.content.duration = Math.max(this.content.duration || 0, at + dur);
@@ -199,6 +199,7 @@ export class CapCutDraft {
   addText(text, opts = {}) {
     const tpl = this.templates().text;
     if (!tpl) throw new Error('no text template found. Set CAPCUT_TEMPLATE_DRAFT to a draft that contains a text layer.');
+    const track = this._resolveTrack(opts, 'text');
     const mat = clone(tpl.mat); mat.id = uid();
     try {
       const content = JSON.parse(mat.content);
@@ -218,7 +219,6 @@ export class CapCutDraft {
     seg.source_timerange = { start: 0, duration: dur };
     this._applyProps(seg, opts);
     seg.render_index = this._nextRender();
-    const track = this._resolveTrack(opts, 'text');
     seg.track_render_index = opts.trackRenderIndex != null ? opts.trackRenderIndex : this.content.tracks.indexOf(track);
     track.segments.push(seg);
     this.content.duration = Math.max(this.content.duration || 0, at + dur);
@@ -229,12 +229,14 @@ export class CapCutDraft {
   _find(segId) { for (const tr of this.content.tracks) { const s = (tr.segments || []).find(x => x.id === segId); if (s) return { tr, s }; } throw new Error(`segment not found: ${segId}`); }
   moveSegment(segId, atUs, newTrackIndex) {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;
+    if (newTrackIndex != null && !this.content.tracks[newTrackIndex]) throw new Error(`no track at index ${newTrackIndex}`);
     s.target_timerange.start = atUs;
-    if (newTrackIndex != null && this.content.tracks[newTrackIndex]) { tr.segments = tr.segments.filter(x => x.id !== segId); this.content.tracks[newTrackIndex].segments.push(s); }
+    if (newTrackIndex != null) { tr.segments = tr.segments.filter(x => x.id !== segId); this.content.tracks[newTrackIndex].segments.push(s); }
     this._recalcDuration(); return { segmentId: segId, atSec: atUs / US, durSec: dur / US };
   }
   trimSegment(segId, { atUs, durUs, srcStartUs } = {}) {
     const { s } = this._find(segId);
+    if (durUs != null && !(durUs > 0)) throw new Error('clip duration must be positive');
     if (atUs != null) s.target_timerange.start = atUs;
     if (durUs != null) { s.target_timerange.duration = durUs; if (s.source_timerange) s.source_timerange.duration = Math.round(durUs * (s.speed || 1)); }
     if (srcStartUs != null && s.source_timerange) s.source_timerange.start = srcStartUs;
