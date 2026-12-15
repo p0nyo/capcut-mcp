@@ -924,6 +924,87 @@ function looseEqual(a, b, key) {
   }
   return a === b;
 }
+
+// ---- keyframes ----
+// Format (from real projects, structure only): a clip's `common_keyframes` is a list of groups, one per animated
+// property: { id, material_id: '', property_type: 'KFTypeXxx', keyframe_list: [point] }, and a point is
+// { id, curveType: 'Line', time_offset, left_control: {x:0,y:0}, right_control: {x:0,y:0}, values: [v], string_value: '', graphID: '' }.
+// `time_offset` is microseconds from the start of the clip on the timeline; `values` holds one number in the same unit
+// as the clip's static setting (clip.transform.x/y, clip.scale.x). Evidence A (real examples): KFTypePositionX,
+// KFTypePositionY, KFTypeScaleX. A clip's uniform scale is stored as KFTypeScaleX alone (scale.x == scale.y, no ScaleY
+// group). `keyframe_refs` stays [] and no other material is involved. Evidence B (written from the documented
+// structure, never seen in a real project): rotation, alpha, volume. Brightness, contrast and saturation are refused (no storage evidence).
+const KF_PROPS = {
+  positionX: { type: 'KFTypePositionX', min: -10, max: 10, ev: 'A', on: 'visual', unit: 'same unit as posX in capcut_set_props; 0 is the centre' },
+  positionY: { type: 'KFTypePositionY', min: -10, max: 10, ev: 'A', on: 'visual', unit: 'same unit as posY in capcut_set_props; 0 is the centre' },
+  scale: { type: 'KFTypeScaleX', also: ['KFTypeScaleY'], min: 0.01, max: 10, ev: 'A', on: 'visual', unit: 'uniform scale, 1 = normal size' },
+  rotation: { type: 'KFTypeRotation', min: -3600, max: 3600, ev: 'B', on: 'visual', unit: 'degrees' },
+  opacity: { type: 'KFTypeAlpha', min: 0, max: 1, ev: 'B', on: 'visual', unit: '0 to 1' },
+  volume: { type: 'KFTypeVolume', min: 0, max: 10, ev: 'B', on: 'sound', unit: '1 = normal volume' },
+};
+export const KEYFRAME_PROPERTIES = Object.keys(KF_PROPS);
+export const MAX_KEYFRAMES = 100;
+const kfName = p => {
+  if (typeof p !== 'string' || !Object.hasOwn(KF_PROPS, p)) {
+    if (['brightness', 'contrast', 'saturation'].includes(p)) throw new Error(`${p} keyframes are not supported: no real example shows how CapCut stores them; needs a sample (CC-007)`);
+    const hint = p === 'scaleX' || p === 'scaleY' ? ' (separate X and Y scale keyframes have no real example; use "scale")' : '';
+    throw new Error(`unknown keyframe property ${JSON.stringify(p)}${hint}; use one of ${KEYFRAME_PROPERTIES.join(', ')}`);
+  }
+  return KF_PROPS[p];
+};
+const kfPoint = (timeOffset, v, curve = 'Line') => ({ id: uid(), curveType: curve, time_offset: timeOffset, left_control: { x: 0, y: 0 }, right_control: { x: 0, y: 0 }, values: [v], string_value: '', graphID: '' });
+const goodPt = p => isPlain(p) && typeof p.time_offset === 'number' && Number.isFinite(p.time_offset);
+// value of the curve `pts` (sorted, goodPt) at time t: straight lines between points, held flat before the first and after the last
+function kfValueAt(pts, t) {
+  const num = a => Array.isArray(a) && a.length > 0 && a.every(x => typeof x === 'number' && Number.isFinite(x));
+  const before = [...pts].reverse().find(p => p.time_offset <= t), after = pts.find(p => p.time_offset >= t);
+  const src = before || after;
+  if (!num(src.values)) return null;
+  if (!before || !after || before === after || before.time_offset === after.time_offset || !num(before.values) || !num(after.values) || before.values.length !== after.values.length) return { values: [...src.values], curve: src.curveType };
+  const f = (t - before.time_offset) / (after.time_offset - before.time_offset);
+  return { values: before.values.map((v, i) => v + (after.values[i] - v) * f), curve: before.curveType };
+}
+// Keep only the part of every keyframe group inside [from, to] (clip time, microseconds) and re-base it to `from`.
+// Where points were cut off on a side, a boundary point with the interpolated value is added there, so the clip
+// moves exactly as before. A group left with one point puts it at 0 (it was flat). Groups without points are left alone.
+function cutKeyframes(seg, from, to) {
+  if (!Array.isArray(seg.common_keyframes)) return;
+  for (const g of seg.common_keyframes) {
+    if (!isPlain(g) || !Array.isArray(g.keyframe_list) || !g.keyframe_list.length) continue;
+    const pts = g.keyframe_list.filter(goodPt).sort((a, b) => a.time_offset - b.time_offset);
+    if (!pts.length) { g.keyframe_list = []; continue; }
+    let out = pts.filter(p => p.time_offset >= from && p.time_offset <= to);
+    const edge = (t, side) => {
+      if (out.some(p => p.time_offset === t)) return;
+      if (!(side < 0 ? pts.some(p => p.time_offset < t) : pts.some(p => p.time_offset > t))) return;
+      const v = kfValueAt(pts, t);
+      if (v) { const b = kfPoint(t, 0, v.curve || 'Line'); b.values = v.values; out.push(b); }
+    };
+    edge(from, -1); edge(to, 1);
+    out.sort((a, b) => a.time_offset - b.time_offset);
+    out = out.map(p => ({ ...p, time_offset: p.time_offset - from }));
+    if (out.length === 1) out[0].time_offset = 0;
+    g.keyframe_list = out;
+  }
+}
+// a copied clip must not share keyframe ids with the original
+function freshKeyframeIds(seg) {
+  for (const g of seg.common_keyframes || []) if (isPlain(g)) { g.id = uid(); for (const p of g.keyframe_list || []) if (isPlain(p)) p.id = uid(); }
+}
+// the clip got longer or shorter by `ratio` (a speed change): keyframes keep their place relative to the picture
+function scaleKeyframes(seg, ratio, newDur) {
+  if (!Array.isArray(seg.common_keyframes) || ratio === 1) return;
+  for (const g of seg.common_keyframes) {
+    if (!isPlain(g) || !Array.isArray(g.keyframe_list)) continue;
+    const seen = new Set();
+    g.keyframe_list = g.keyframe_list.filter(p => {
+      if (!goodPt(p)) return true;
+      p.time_offset = Math.min(Math.round(p.time_offset * ratio), newDur);
+      if (seen.has(p.time_offset)) return false;   // two points that now share a moment: the first one wins
+      seen.add(p.time_offset); return true;
+    });
+  }
+}
 export class CapCutDraft {
   constructor(name, timeline) {
     this.name = checkName(name);
@@ -1333,6 +1414,56 @@ export class CapCutDraft {
     }
     return { segmentId: segId, fadeInSec: nin / US, fadeOutSec: nout / US, changed: true, fadeId: id };
   }
+  // ---------- keyframes ----------
+  // Replace every keyframe of one property of a clip with straight-line points. `points` is [{ timeUs, value }], times from
+  // the start of the clip (0 to its length), strictly increasing. The clip's own setting (capcut_set_props) is left as it is.
+  setKeyframes(segId, property, points) {
+    const { tr, s } = this._find(segId), def = kfName(property);
+    this._keyframeTarget(segId, tr, s, property, def);
+    if (!Array.isArray(points) || !points.length) throw new Error('give at least one point: [{ timeSec, value }]');
+    if (points.length > MAX_KEYFRAMES) throw new Error(`at most ${MAX_KEYFRAMES} points per property (got ${points.length})`);
+    const dur = s.target_timerange.duration; let last = -1;
+    const clean = points.map((p, i) => {
+      if (!isPlain(p)) throw new Error(`point ${i + 1} must be { timeSec, value }`);
+      const t = p.timeUs, v = p.value;
+      if (typeof t !== 'number' || !Number.isFinite(t)) throw new Error(`point ${i + 1}: timeSec must be a finite number`);
+      if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`point ${i + 1}: value must be a finite number`);
+      const us = Math.round(t);
+      if (us < 0 || us > dur) throw new Error(`point ${i + 1}: time ${us / US}s is outside the clip (0 to ${dur / US}s, measured from the clip's start)`);
+      if (us <= last) throw new Error(`point ${i + 1}: times must be strictly increasing (${us / US}s is not after ${last / US}s)`);
+      if (v < def.min || v > def.max) throw new Error(`point ${i + 1}: ${property} ${v} is outside ${def.min} to ${def.max} (${def.unit})`);
+      last = us; return { us, v };
+    });
+    const types = [def.type, ...(def.also || [])], list = (s.common_keyframes = Array.isArray(s.common_keyframes) ? s.common_keyframes : []);
+    const old = list.filter(g => isPlain(g) && types.includes(g.property_type)), group = { id: uid(), material_id: '', property_type: def.type, keyframe_list: clean.map(c => kfPoint(c.us, c.v)) };
+    const at = list.findIndex(g => isPlain(g) && types.includes(g.property_type));
+    s.common_keyframes = list.filter(g => !(isPlain(g) && types.includes(g.property_type)));
+    s.common_keyframes.splice(at < 0 ? s.common_keyframes.length : at, 0, group);
+    return { segmentId: segId, property, keyframeType: def.type, points: clean.length, replacedPoints: old.reduce((n, g) => n + (Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0), evidence: def.ev === 'A' ? 'seen in real CapCut projects' : 'unverified in CapCut: written from the documented structure, no real example' };
+  }
+  // Remove the keyframes of one property, or of every property when none is given. The clip's own setting stays.
+  clearKeyframes(segId, property) {
+    const { s } = this._find(segId), list = Array.isArray(s.common_keyframes) ? s.common_keyframes : [];
+    const types = property == null ? null : (d => [d.type, ...(d.also || [])])(kfName(property));
+    const gone = list.filter(g => !types || (isPlain(g) && types.includes(g.property_type)));
+    if (gone.length) s.common_keyframes = list.filter(g => !gone.includes(g));
+    const pts = gone.reduce((n, g) => n + (isPlain(g) && Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0);
+    return { segmentId: segId, ...(property != null && { property }), removedProperties: gone.length, removedPoints: pts, changed: gone.length > 0 };
+  }
+  _keyframeTarget(segId, tr, s, property, def) {
+    if (def.on === 'sound') {
+      const mat = (this.content.materials?.videos || []).find(m => m.id === s.material_id);
+      const ok = tr.type === 'audio' ? (this.content.materials?.audios || []).some(m => m.id === s.material_id) : tr.type === 'video' && mat && mat.type !== 'photo' && mat.has_audio !== false;
+      if (!ok) throw new Error(`segment ${segId} has no sound (it is ${tr.type === 'video' ? 'an image, a video without audio or a compound clip' : `a ${tr.type} clip`}), so it has no volume to animate`);
+      return;
+    }
+    if (tr.type !== 'video' || !isPlain(s.clip)) throw new Error(`${property} keyframes are supported on clips of a video track only; segment ${segId} is on a ${tr.type} track (no real example for other kinds)`);
+    if (property === 'scale') {
+      const sc = s.clip.scale;
+      if (!isPlain(sc) || Math.abs(sc.x - sc.y) > 1e-9 || (isPlain(s.uniform_scale) && s.uniform_scale.on === false)) throw new Error(`segment ${segId} has separate X and Y scale; keyframes for that have no real example, so only uniform scale is supported`);
+      if (objs(s.common_keyframes).some(g => g.property_type === 'KFTypeScaleY' && objs(g.keyframe_list).length)) throw new Error(`segment ${segId} already has separate ScaleY keyframes; clear them first (capcut_clear_keyframes)`);
+    }
+  }
   _find(segId) { for (const tr of this.content.tracks) { const s = (tr.segments || []).find(x => x.id === segId); if (s) return { tr, s }; } throw new Error(`segment not found: ${segId}`); }
   moveSegment(segId, atUs, newTrackIndex) {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;
@@ -1345,7 +1476,7 @@ export class CapCutDraft {
     const { s } = this._find(segId);
     if (durUs != null && !(durUs > 0)) throw new Error('clip duration must be positive');
     if (atUs != null) s.target_timerange.start = atUs;
-    if (durUs != null) { s.target_timerange.duration = durUs; if (s.source_timerange) s.source_timerange.duration = Math.round(durUs * (s.speed || 1)); }
+    if (durUs != null) { if (durUs < s.target_timerange.duration) cutKeyframes(s, 0, durUs); s.target_timerange.duration = durUs; if (s.source_timerange) s.source_timerange.duration = Math.round(durUs * (s.speed || 1)); }
     if (srcStartUs != null && s.source_timerange) s.source_timerange.start = srcStartUs;
     this._recalcDuration(); return { segmentId: segId };
   }
@@ -1362,12 +1493,20 @@ export class CapCutDraft {
     right.target_timerange = { start: atUs, duration: d - left };
     if (s.source_timerange) right.source_timerange = { start: (s.source_timerange.start || 0) + sl, duration: sd - sl };
     right.render_index = this._nextRender();
+    // keyframes: each half keeps the part of the curve inside its range, re-based to its own start
+    cutKeyframes(right, left, d); freshKeyframeIds(right); cutKeyframes(s, 0, left);
     tr.segments.push(right);
     return { left: segId, right: right.id };
   }
   deleteSegment(segId) { const { tr } = this._find(segId); tr.segments = tr.segments.filter(x => x.id !== segId); this._recalcDuration(); return { deleted: segId }; }
   setProps(segId, props = {}) { const { s } = this._find(segId);
-    if (props.speed != null) { if (!(props.speed > 0)) throw new Error('speed must be positive'); if (s.source_timerange) s.target_timerange.duration = Math.round(s.source_timerange.duration / props.speed); }
+    if (props.speed != null) {
+      if (!(props.speed > 0)) throw new Error('speed must be positive');
+      if (s.source_timerange) {
+        const was = s.target_timerange.duration; s.target_timerange.duration = Math.round(s.source_timerange.duration / props.speed);
+        if (was > 0) scaleKeyframes(s, s.target_timerange.duration / was, s.target_timerange.duration);
+      }
+    }
     this._applyProps(s, props); this._recalcDuration(); return { segmentId: segId, applied: Object.keys(props) }; }
   _applyProps(seg, p) {
     const isAudio = this.content.tracks.some(t => t.type === 'audio' && (t.segments || []).includes(seg));

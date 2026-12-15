@@ -275,11 +275,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Rolling-shutter repair.
   - Done when: A shaky clip is visibly steadier, and the method used is reported.
 
-- [ ] **CC-047 · Keyframes** · Size M · Evidence A/B · Needs CC-004
+- [~] **CC-047 · Keyframes** · Size M · Evidence A/B · Needs CC-004
   - Tool: `set_keyframes(draft, segmentId, property, points)`, `clear_keyframes`
   - Scope: Position and scale (A); rotation, opacity, volume, brightness, contrast and saturation (B). Straight-line movement. Keep keyframes right after trim, split and speed changes.
   - Out of scope: Curved easing (CC-048); effect settings.
   - Done when: A slow zoom and a volume change play correctly, and still do after a split.
+  - Result: Built and reviewed (1 review, approved). Position and scale (real format) plus rotation, opacity, volume (unverified in CapCut). Brightness, contrast, saturation refused until a sample exists (CC-007). Straight lines only; keyframes follow split, trim and speed; speed time base unproven. Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-048 · Keyframe easing** · Size M · Evidence C · Needs CC-007, CC-047
   - Tool: `easing` option on `set_keyframes`

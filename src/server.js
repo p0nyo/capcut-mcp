@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import path from 'path';
-import { CapCutDraft, ASSET_TYPES as USED_TYPES, usedAssets, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
+import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { resolveFont } from './fonts.js';
 import { normalizeStyle } from './textstyle.js';
@@ -281,6 +281,15 @@ s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibilit
 s.tool('capcut_set_fade', 'Set, change or remove the fade in and/or fade out of a clip that has sound (an audio clip, or a video clip with audio; images, text, stickers and silent videos are refused). Seconds, measured on the timeline (so a sped-up clip fades over the time you hear). Leave a side out to keep it, 0 to remove that side; both ending at 0 removes the fade completely. Each side and their sum must fit inside the clip. Values are rounded to a microsecond. Session edit, one undo step; call capcut_save to persist.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), inSec: z.number().optional().describe('fade in length, seconds (0 removes it, omit to keep)'), outSec: z.number().optional().describe('fade out length, seconds (0 removes it, omit to keep)') },
   wrap(async (a) => edit(a, 'set_fade', d => d.setFade(a.segmentId, { inUs: a.inSec == null ? undefined : a.inSec * US, outUs: a.outSec == null ? undefined : a.outSec * US }))));
+
+s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
+  { draft: z.string(), ...tlArg, segmentId: z.string(), property: z.string().describe(`one of: ${KEYFRAME_PROPERTIES.join(', ')}`),
+    points: z.array(z.object({ timeSec: z.number(), value: z.number() })).describe('[{ timeSec, value }], times increasing') },
+  wrap(async a => edit(a, 'set_keyframes', d => d.setKeyframes(a.segmentId, a.property, a.points.map(p => ({ timeUs: p.timeSec * US, value: p.value }))))));
+
+s.tool('capcut_clear_keyframes', 'Remove the keyframes of one property of a clip, or of every property when property is left out. The clip keeps its own setting (which may differ from where the animation ended). Session edit, one undo step.',
+  { draft: z.string(), ...tlArg, segmentId: z.string(), property: z.string().optional().describe(`one of: ${KEYFRAME_PROPERTIES.join(', ')}; omit to clear all`) },
+  wrap(async a => edit(a, 'clear_keyframes', d => d.clearKeyframes(a.segmentId, a.property))));
 
 s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into draft_content (undocumented ops). Use with care.',
   { draft: z.string(), ...tlArg, patch: z.record(z.string(), z.any()) }, wrap(async (a) => edit(a, 'raw_patch', d => d.rawPatch(a.patch))));

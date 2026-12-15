@@ -6,8 +6,8 @@ import { setup, media, findSegment, findMaterial, segmentsOf } from './helpers/h
 import { US, blankContent, sampleContent } from './helpers/fixtures.js';
 
 const draft = 'Sample';
-const TOOLS = ['add_audio', 'add_image', 'add_text', 'add_track', 'add_video', 'clone_draft', 'copy_asset', 'delete_segment', 'delete_text_style', 'discard', 'edit_text', 'export_captions', 'find_missing_media', 'import_captions', 'list_backups', 'list_drafts', 'list_text_styles', 'list_timelines', 'list_used_assets',
-  'move_segment', 'raw_patch', 'read_segment', 'read_timeline', 'relink_media', 'replace_text', 'restore_backup', 'save', 'save_text_style', 'search_assets', 'set_fade', 'set_props', 'split_segment', 'style_text', 'trim_segment', 'undo', 'validate'];
+const TOOLS = ['add_audio', 'add_image', 'add_text', 'add_track', 'add_video', 'clear_keyframes', 'clone_draft', 'copy_asset', 'delete_segment', 'delete_text_style', 'discard', 'edit_text', 'export_captions', 'find_missing_media', 'import_captions', 'list_backups', 'list_drafts', 'list_text_styles', 'list_timelines', 'list_used_assets',
+  'move_segment', 'raw_patch', 'read_segment', 'read_timeline', 'relink_media', 'replace_text', 'restore_backup', 'save', 'save_text_style', 'search_assets', 'set_fade', 'set_keyframes', 'set_props', 'split_segment', 'style_text', 'trim_segment', 'undo', 'validate'];
 
 // after adding clips: everything that was there before is still there, unchanged, and nothing unused was added
 function assertOnlyAdded(before, after) {
