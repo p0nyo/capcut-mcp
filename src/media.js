@@ -255,3 +255,33 @@ export function applyMetaSwaps(meta, swaps) {
   }
   return n;
 }
+
+// ---- replacing the file behind one clip (CC-022) ----
+// Checks a file named by a tool call and says what it is. Absolute path, no control characters (a newline in a name is
+// refused), a regular file (a symlink is judged by its target). Probed with ffprobe: no shell, an argument list, and
+// `-protocol_whitelist file` so the file can never make ffprobe open a network address or another protocol.
+// Returns { kind: 'video' | 'image' | 'audio', hasAudio, durationUs (null for an image), width, height }.
+// A video stream marked as attached picture (cover art in an mp3) is not video.
+export const inspectArgs = file => ['-v', 'error', '-protocol_whitelist', 'file', '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height:stream_disposition=attached_pic', '-of', 'json', '-i', file];
+const VIDEO_CODECS = new Set(['h264', 'mpeg4', 'mpeg2video', 'mpeg1video', 'vp8', 'vp9', 'prores', 'msmpeg4v3', 'wmv3', 'theora', 'dnxhd', 'cfhd']);
+export function inspectMedia(file) {
+  if (typeof file !== 'string' || file === '') throw new Error('file must be a path');
+  if (/[\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(file)) throw new Error('file name contains a control character or line break; rename the file first');
+  if (!path.isAbsolute(file)) throw new Error(`file must be an absolute path: ${file}`);
+  let st; try { st = fs.statSync(file); } catch { throw new Error(`file not found: ${file}`); }
+  if (!st.isFile()) throw new Error(`not a regular file: ${file}`);
+  if (!hasFfprobe()) throw new Error('ffprobe is not installed, so the new file cannot be checked (its kind and length are needed); install ffmpeg first');
+  let j;
+  try {
+    j = JSON.parse(execFileSync('ffprobe', inspectArgs(file), { timeout: 30000, maxBuffer: 1 << 20, stdio: ['ignore', 'pipe', 'ignore'] }).toString());
+  } catch { throw new Error(`not readable as a media file: ${file}`); }
+  const streams = Array.isArray(j.streams) ? j.streams : [];
+  const vid = streams.find(s => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1)), hasAudio = streams.some(s => s.codec_type === 'audio');
+  if (!vid && !hasAudio) throw new Error(`not readable as a media file: ${file}`);
+  const d = parseFloat(j.format?.duration), durationUs = Number.isFinite(d) && d > 0 ? Math.round(d * US) : null;
+  // an image extension alone is not trusted: a movie renamed .png is a video. Real video codecs mean video; hevc/av1 (also used for heic/avif stills) only when it runs longer than half a second.
+  const movie = vid && (VIDEO_CODECS.has(vid.codec_name) || ((vid.codec_name === 'hevc' || vid.codec_name === 'av1') && durationUs !== null && durationUs > 500000) || hasAudio);
+  if (vid && IMAGE_EXT.has(extOf(file)) && !movie) return { kind: 'image', hasAudio: false, durationUs: null, width: vid.width || null, height: vid.height || null };
+  if (vid) return { kind: 'video', hasAudio, durationUs, width: vid.width || null, height: vid.height || null };
+  return { kind: 'audio', hasAudio: true, durationUs, width: null, height: null };
+}

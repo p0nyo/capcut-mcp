@@ -5,7 +5,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { execFileSync } from 'child_process';
-import { applyMetaSwaps } from './media.js';
+import { applyMetaSwaps, inspectMedia } from './media.js';
 import { normalizeStyle, applyStyle } from './textstyle.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -1151,6 +1151,103 @@ export class CapCutDraft {
   addVideo(file, opts = {}) { return this._addMedia('video', file, opts); }
   addImage(file, opts = {}) { return this._addMedia('image', file, opts); }
   addAudio(file, opts = {}) { return this._addMedia('audio', file, opts); }
+
+  // ---------- replace the file behind one clip (CC-022) ----------
+  // Only this clip changes. A material can be shared (the halves of a split clip, a file used twice), so the clip gets a
+  // NEW material (a copy of its old one with a new id, the new file's path, length, size and sound flag) and the other
+  // clips keep the old one; the old material is deleted only when nothing refers to it any more. Timing, transform, speed,
+  // keyframes, animations, fades and every other extra stay as they are (they are the clip's, not the file's).
+  // Rules: the kind must fit the track (video -> video, photo -> photo, audio -> audio; a video clip and a photo differ in
+  // type and in what "length" means, so they are never swapped into each other), the file must cover the clip's source
+  // range (source start + source length, which is the target length times the speed; a photo has no length), and a clip with
+  // sound-dependent extras (fades, beats, volume keyframes ...) is refused a file without sound. The path is stored as
+  // add_video stores it. Like add_video, draft_meta_info.json (the project's media list) is not touched.
+  // Call inside edit(): a failure leaves nothing behind.
+  replaceMedia(segId, file, { srcStartUs } = {}) {
+    const c = this.content, { tr, s } = this._find(segId);
+    if (tr.type !== 'video' && tr.type !== 'audio') throw new Error(`segment ${segId} is on a ${tr.type} track; only video, image and audio clips have a file to replace`);
+    const [key, old] = findMat(c, s.material_id);
+    if (!old) throw new Error(`segment ${segId} has no media material (${s.material_id})`);
+    if (key !== (tr.type === 'audio' ? 'audios' : 'videos')) throw new Error(`segment ${segId} is not a plain ${tr.type === 'audio' ? 'audio' : 'video or image'} clip (its material is in materials.${key}; compound clips and other kinds are not supported)`);
+    const want = tr.type === 'audio' ? 'audio' : old.type === 'photo' ? 'image' : 'video';
+    const info = inspectMedia(file);
+    if (info.kind !== want) {
+      const why = want === 'image' ? 'a photo clip has no length and its type is "photo"; a video or audio file would need the clip rebuilt (add it as a new clip)'
+        : want === 'video' ? (info.kind === 'image' ? 'a video clip plays a source range and a photo has none, so swapping them would break speed and length (add the image as a new clip)' : 'a video clip needs a file with pictures')
+          : info.kind === 'video' ? 'an audio clip needs an audio-only file; to use the sound of a video, extract it first' : 'an audio clip needs an audio file';
+      throw new Error(`cannot replace a ${want} clip with ${info.kind === 'video' ? 'a video' : info.kind === 'image' ? 'an image' : 'an audio'} file: ${why}`);
+    }
+    const spd = typeof s.speed === 'number' && s.speed > 0 ? s.speed : 1, st = s.source_timerange;
+    const srcStart = srcStartUs === undefined || srcStartUs === null ? (st?.start || 0) : srcStartUs;
+    if (!Number.isSafeInteger(srcStart) || srcStart < 0) throw new Error('the source start must be a non-negative time');
+    const srcDur = typeof st?.duration === 'number' ? st.duration : Math.round(s.target_timerange.duration * spd);
+    if (want !== 'image') {
+      if (info.durationUs === null) throw new Error('the new file has no readable length');
+      const need = srcStart + srcDur, TOL = 50000;
+      if (info.durationUs + TOL < need) throw new Error(`the new file is too short: the clip uses ${(srcStart / US).toFixed(3)} s to ${(need / US).toFixed(3)} s of its source (${(srcDur / US).toFixed(3)} s at speed ${spd}), but the file is only ${(info.durationUs / US).toFixed(3)} s long`);
+    }
+    const warnings = [];
+    if (want === 'video' && !info.hasAudio) {
+      const blockers = [];
+      // only settings with real content count; CapCut gives nearly every clip default-valued ones (a vocal separation with choice 0, a disabled loudness ...), which are kept as they are
+      const used = { audio_fades: m => m.fade_in_duration > 0 || m.fade_out_duration > 0, audio_effects: () => true,
+        vocal_separations: m => (m.choice ?? 0) !== 0 || (Array.isArray(m.removed_sounds) && m.removed_sounds.length > 0) || !!m.production_path || !!m.final_algorithm,
+        loudnesses: m => m.enable === true, beats: m => objs(m.user_beats).length > 0 || (Array.isArray(m.user_beats) && m.user_beats.length > 0) || !!(m.ai_beats && (m.ai_beats.beats_url || m.ai_beats.beats_path || m.ai_beats.melody_url || m.ai_beats.melody_path || (Array.isArray(m.ai_beats.beat_speed_infos) && m.ai_beats.beat_speed_infos.length))) };
+      for (const x of clipExtras(c, s)) if (used[x.key] && used[x.key](x.material)) blockers.push(x.key === 'audio_fades' ? 'a fade' : x.key);
+      if (objs(s.common_keyframes).some(g => g.property_type === 'KFTypeVolume' && objs(g.keyframe_list).length)) blockers.push('volume keyframes');
+      if (blockers.length) throw new Error(`the new file has no sound but the clip has sound settings (${[...new Set(blockers)].join(', ')}); remove them first (e.g. capcut_set_fade with 0, capcut_clear_keyframes volume) or pick a file with sound`);
+      if (old.has_audio !== false) warnings.push('the new file has no sound, so the clip is now silent');
+    }
+    if (want === 'video' && info.hasAudio && old.has_audio === false) warnings.push('the new file has sound; the clip now plays it');
+    if (info.width && info.height && old.width && old.height && Math.abs(info.width / info.height - old.width / old.height) / (old.width / old.height) > 0.01)
+      warnings.push(`the picture shape changes (${old.width}x${old.height} to ${info.width}x${info.height}); the clip keeps its scale and position, so the framing will differ`);
+    // build the new material from the old one
+    const mk = idMaker(c), nm = clone(old), oldPath = old.path, stored = file.replace(/\\/g, '/');
+    const swap = o => { for (const k of Object.keys(o)) { if (o[k] === oldPath && typeof oldPath === 'string' && oldPath !== '') o[k] = stored; else if (o[k] && typeof o[k] === 'object') swap(o[k]); } };
+    swap(nm);
+    nm.id = mk(); nm.path = stored;
+    if (old.material_id === old.id) nm.material_id = nm.id;   // some video materials name themselves in material_id
+    if (want !== 'audio' || 'material_name' in nm) nm.material_name = path.basename(file);
+    if (want === 'audio') {
+      nm.name = path.basename(file); nm.type = 'extract_music';
+      for (const k of ['music_id', 'effect_id', 'resource_id', 'source_from', 'music_source', 'category_id']) if (typeof nm[k] === 'string') nm[k] = '';
+      if ('app_id' in nm) nm.app_id = 0;
+      if ('category_name' in nm) nm.category_name = 'local';   // what CapCut stores for a file from this computer
+    }
+    if (want !== 'image') nm.duration = info.durationUs;
+    if (want !== 'audio') { if (info.width && info.height) { nm.width = info.width; nm.height = info.height; } if ('has_audio' in nm || want === 'video') nm.has_audio = want === 'video' ? info.hasAudio : false; }
+    for (const k of ['local_material_id', 'origin_material_id', 'local_id', 'request_id', 'aigc_history_id', 'aigc_item_id']) if (k in nm) nm[k] = '';
+    if (typeof nm.unique_id === 'string' && nm.unique_id) nm.unique_id = mk().toLowerCase();
+    const derived = ['reverse_path', 'intensifies_path', 'reverse_intensifies_path', 'intensifies_audio_path', 'cartoon_path', 'live_photo_cover_path'].filter(k => typeof nm[k] === 'string' && nm[k] !== '');
+    for (const k of derived) nm[k] = '';
+    // work CapCut did on the old footage (cut-out, stabilization, freeze, separated sound) does not carry over to a new file
+    const reset = [];
+    if (isPlain(nm.matting) && (nm.matting.flag || nm.matting.path || nm.matting.custom_matting_id || nm.matting.mask_video_path || objs(nm.matting.strokes).length || (Array.isArray(nm.matting.strokes) && nm.matting.strokes.length))) {
+      Object.assign(nm.matting, { flag: 0, path: '', interactiveTime: [], strokes: [], custom_matting_id: '', mask_video_path: '', enable_matting_stroke: false }); reset.push('cut-out');
+    }
+    if (isPlain(nm.stable) && (nm.stable.stable_level || nm.stable.matrix_path)) { Object.assign(nm.stable, { stable_level: 0, matrix_path: '', time_range: { start: 0, duration: 0 } }); reset.push('stabilization'); }
+    if (nm.freeze !== undefined && nm.freeze !== null) { nm.freeze = null; reset.push('freeze'); }
+    if (nm.has_sound_separated === true) { nm.has_sound_separated = false; reset.push('separated sound'); }
+    if (typeof nm.sound_separate_type === 'string' && nm.sound_separate_type) { nm.sound_separate_type = ''; reset.push('separated sound'); }
+    if (reset.length) warnings.push(`processing done on the old file was reset on the new one: ${[...new Set(reset)].join(', ')}`);
+    if (derived.length) warnings.push('files CapCut had made from the old media (reverse, intensify, cartoon) are no longer linked; CapCut makes them again if needed');
+    // the clip's fade is copied into its video material (see setFade): the new material carries this clip's, the old one (if it stays) another user's
+    const mine = new Set(Array.isArray(s.extra_material_refs) ? s.extra_material_refs : []);
+    const fadeOf = seg => clipExtras(c, seg).find(x => x.key === 'audio_fades');
+    if (key === 'videos' && ('audio_fade' in nm)) { const f = fadeOf(s); nm.audio_fade = f ? clone(f.material) : null; }
+    const list = c.materials[key], at = list.indexOf(old);
+    list.splice(at + 1, 0, nm);
+    s.material_id = nm.id;
+    if (st && srcStart !== st.start) st.start = srcStart;
+    const others = [];
+    for (const t of c.tracks || []) for (const x of t.segments || []) if (x !== s && x.material_id === old.id) others.push(x);
+    if (others.length && key === 'videos' && old.audio_fade && mine.has(old.audio_fade.id)) { const f = fadeOf(others[0]); old.audio_fade = f ? clone(f.material) : null; }
+    const gone = others.length ? { deleted: false } : deleteMaterialIfUnreferenced(c, old.id, { owns: r => r.at[0] === 'materials' && r.at.length === 4 && r.at[3] === 'material_id' && c.materials[r.at[1]]?.[r.at[2]] === old });
+    if (!findMat(c, s.material_id)[1]) throw new Error('internal error: the clip lost its material');
+    return { segmentId: segId, kind: want, previousMaterialId: old.id, materialId: nm.id, oldMaterialRemoved: gone.deleted === true, sharedWith: others.map(x => x.id),
+      ...(gone.stillUsedBy?.length && { oldMaterialStillUsedBy: gone.stillUsedBy }),
+      srcStartSec: +(srcStart / US).toFixed(6), srcLengthSec: +(srcDur / US).toFixed(6), ...(info.durationUs !== null && { fileLengthSec: +(info.durationUs / US).toFixed(3) }), ...(warnings.length && { warnings }) };
+  }
 
   // ---------- text ----------
   addText(text, opts = {}) {

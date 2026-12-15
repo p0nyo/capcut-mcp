@@ -160,11 +160,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: The copy matches the original, and editing it does not affect the original.
   - Note from CC-004: `copyExtras` gives the copy new extra ids but does not update an embedded copy inside a duplicated main material (the audio fade case). Repoint those here; returning an id map from `copyExtras` would help.
 
-- [ ] **CC-022 · Replace media** · Size S · Evidence A · Needs CC-004
+- [~] **CC-022 · Replace media** · Size S · Evidence A · Needs CC-004
   - Tool: `replace_media(draft, segmentId, file, srcStartSec)`
   - Scope: Swap the file behind one clip, keeping timing, transforms and effects.
   - Out of scope: Replacing every use of a file at once.
   - Done when: Only the chosen clip changes, and a file that is too short gives an error.
+  - Result: Built and reviewed (2 reviews; the second found only test and README gaps, since fixed with mutation checks). New material cloned for the chosen clip only; old one removed only when unreferenced (self-references handled). No cross-type swaps (video, image, audio). File must cover source start + length x speed (50 ms leeway). Silent file refused only when real fades, effects or sound settings would break. Stale cut-out, stabilization, freeze and separated sound reset with a warning. Real sweep: 741 of 744 clips replaced, 0 orphans, undo exact. Not yet opened in CapCut. Awaiting Treyson's check.
 
 - [ ] **CC-023 · Track controls** · Size M · Evidence A · Needs CC-002
   - Tool: `set_track(draft, trackIndex, name, locked, hidden, muted)`, `move_track`, `delete_track`
