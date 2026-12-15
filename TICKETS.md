@@ -395,11 +395,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Timed highlighting (CC-090).
   - Done when: One highlighted word shows correctly, including after an emoji.
 
-- [ ] **CC-083 · Saved caption styles** · Size M · Evidence A · Needs CC-081
+- [~] **CC-083 · Saved caption styles** · Size M · Evidence A · Needs CC-081
   - Tool: `save_text_style(name, draft, segmentId)`, `list_text_styles`, `stylePreset` on `add_text`
   - Scope: Save a style from any project to a local file and reuse it. This replaces always copying the first text in `capycircle`.
   - Out of scope: Syncing with CapCut's own presets.
   - Done when: A saved style looks the same in a new project, even if the source project is gone.
+  - Result: Built and reviewed. One JSON per style in CAPCUT_STYLE_DIR (default ~/.capcut-mcp/text-styles, 0600 files in a 0700 folder); holds the look, first style range, text effect and font, not the text or ids. Clip effects (bloom), text animations and bubbles are not saved. Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-084 · Text effects and bubbles** · Size M · Evidence A/B · Needs CC-010, CC-081
   - Tool: `set_text_effect(draft, segmentId, asset)`, `set_text_bubble`

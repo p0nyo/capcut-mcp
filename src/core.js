@@ -554,6 +554,71 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg) {
   }
   return { ...result, newIds: tree.made, replaced };
 }
+// ---- saved text styles (the data side is in textpresets.js) ----
+// A preset is what it takes to give a text clip a look without the project it came from: { material (TEXT_STYLE_KEYS of the text
+// material), style (the first style range, without its range and text effect), effect (null, or the text effect: its materials with
+// local ids, how often the clip lists it, the effectStyle and texture fill of the style, use_effect_default_color), font }.
+// Capture only reads. Apply works through copyAsset on a small made-up source project, so a preset is applied exactly like a
+// copied text style plus a copied text effect, with fresh ids.
+const FONT_KEYS = ['font_name', 'font_title', 'font_path', 'font_id', 'font_resource_id', 'font_url', 'font_category_name', 'font_source_platform', 'font_third_resource_id', 'font_category_id', 'fonts'];
+export const PRESET_MATERIAL_KEYS = TEXT_STYLE_KEYS;
+const notTemplate = (m, seg) => { if (Array.isArray(m.combo_info?.text_templates) && m.combo_info.text_templates.length) throw new Error(`segment ${seg.id} is a text template; its look belongs to the template`); };
+export function capturePreset(content, segId) {
+  const { seg } = locate(content, segId), { m, c } = textOf(content, seg);
+  notTemplate(m, seg);
+  const first = objs(c.styles)[0];
+  if (!first) throw new Error(`segment ${seg.id} has no text style to save`);
+  const material = {};
+  for (const k of TEXT_STYLE_KEYS) if (k in m) material[k] = clone(m[k]);
+  const style = clone(first); delete style.range; delete style.effectStyle;
+  const fill = effectFill(first);
+  if (fill) style.fill = { content: { solid: { color: hexToRgb(typeof m.text_color === 'string' && m.text_color ? m.text_color : '#ffffff') } } };   // a texture belongs to the text effect
+  let effect = null;
+  const fx = clipExtras(content, seg, 'effects').find(x => x.material.type === 'text_effect');
+  if (fx) {
+    let n = 0; const scratch = { materials: {} }, tree = copyMaterialTree(content, fx.id, scratch, () => `fx-${++n}`);
+    effect = { rootId: tree.id, uses: Math.min(2, Math.max(1, refList(seg).filter(x => x === fx.id).length)), materials: scratch.materials,
+      effectStyle: first.effectStyle === undefined ? null : clone(first.effectStyle), fill: fill ? clone(fill) : null };
+    if (typeof m.use_effect_default_color === 'boolean') effect.useDefaultColor = m.use_effect_default_color;
+  }
+  return { material, style, effect, font: { path: typeof m.font_path === 'string' ? m.font_path : '', resourceId: typeof m.font_resource_id === 'string' ? m.font_resource_id : '', name: baseName(m.font_path) || '' } };
+}
+// the font of a preset that this computer does not have (or null); a preset with no font path uses CapCut's default font
+export function missingPresetFont(preset) { const p = preset.material.font_path; return typeof p === 'string' && p && !fs.existsSync(p) ? p : null; }
+export function applyPreset(content, segId, preset, { ignoreMissingFont = false } = {}) {
+  const { seg } = locate(content, segId), [key, tm0] = findMat(content, seg.material_id);
+  if (key !== 'texts' || !tm0) throw new Error(`segment ${seg.id} is not a text clip`);
+  notTemplate(tm0, seg);
+  const gone = missingPresetFont(preset);
+  if (gone && !ignoreMissingFont) throw new Error(`the font of this style is not on this computer: ${gone}. Install it (or let CapCut download it again), or use ignoreMissingFont: true to apply everything but the font`);
+  const material = clone(preset.material), style = clone(preset.style), fx = preset.effect;
+  if (gone) {   // keep the target's own font
+    for (const k of FONT_KEYS) delete material[k];
+    const old = objs(parseJson(tm0.content)?.styles)[0];
+    if (old?.font !== undefined) style.font = clone(old.font); else delete style.font;
+  }
+  const source = withEffect => {
+    const st = clone(style);
+    if (withEffect && fx) { if (fx.effectStyle) st.effectStyle = clone(fx.effectStyle); if (fx.fill) st.fill = clone(fx.fill); }
+    const tx = { id: 'P-TEXT', type: 'text', ...clone(material), content: JSON.stringify({ text: '', styles: [{ range: [0, 0], ...st }] }) };
+    if (withEffect && fx && typeof fx.useDefaultColor === 'boolean') tx.use_effect_default_color = fx.useDefaultColor;
+    return { tracks: [{ type: 'text', segments: [{ id: 'P-SEG', material_id: 'P-TEXT', extra_material_refs: fx ? Array(fx.uses).fill(fx.rootId) : [] }] }], materials: { ...(fx ? clone(fx.materials) : {}), texts: [tx] } };
+  };
+  copyAsset(source(false), 'P-SEG', 'P-TEXT', content, seg);
+  if (fx) copyAsset(source(true), 'P-SEG', fx.rootId, content, seg);
+  else {   // no text effect in the style: the clip loses its own
+    for (const x of clipExtras(content, seg, 'effects')) if (x.material.type === 'text_effect') removeExtra(content, seg, x.id);
+    const tm = ownText(content, locate(content, seg)), tc = parseJson(tm.content);
+    if (tc) {
+      for (const st of objs(tc.styles)) { delete st.effectStyle; if (effectFill(st)) st.fill = { content: { solid: { color: hexToRgb(typeof tm.text_color === 'string' && tm.text_color ? tm.text_color : '#ffffff') } } }; }
+      tm.content = JSON.stringify(tc);
+    }
+  }
+  const tm = findMat(content, seg.material_id)[1];
+  if (typeof tm.base_content === 'string' && tm.base_content !== '') tm.base_content = tm.content;
+  return { fontSkipped: gone || undefined };
+}
+
 // Give a text clip the look of another (font, colour, outline, shadow, background, alignment ...); its own words and its
 // own text effect stay. Several styles within the target's text are flattened to the source's first style.
 function copyTextStyle(src, fromSeg, dst, toSeg) {
@@ -1000,6 +1065,8 @@ export class CapCutDraft {
   addText(text, opts = {}) {
     const tpl = this.templates().text;
     if (!tpl) throw new Error('no text template found. Set CAPCUT_TEMPLATE_DRAFT to a draft that contains a text layer.');
+    if (opts.preset && opts.style !== undefined && normalizeStyle(opts.style).font !== undefined && !opts.font) throw new Error('style.font needs the font to be looked up first (use the capcut_add_text tool)');
+    if (opts.preset) { const gone = missingPresetFont(opts.preset); if (gone && !opts.ignoreMissingFont) throw new Error(`the font of this style is not on this computer: ${gone}. Install it (or let CapCut download it again), or use ignoreMissingFont: true to apply everything but the font`); }
     const track = this._resolveTrack(opts, 'text');
     const mat = clone(tpl.mat); mat.id = uid();
     try {
@@ -1012,7 +1079,7 @@ export class CapCutDraft {
       }
       mat.content = JSON.stringify(content);
     } catch { mat.content = JSON.stringify({ text, styles: [{ range: [0, text.length], size: opts.fontSize || 15, fill: { content: { solid: { color: hexToRgb(opts.color || '#ffffff') } } } }] }); }
-    if (opts.style !== undefined) {   // the full style (see textstyle.js), after fontSize and color so that it wins; nothing is added when it is refused
+    if (opts.style !== undefined && !opts.preset) {   // the full style (see textstyle.js), after fontSize and color so that it wins; nothing is added when it is refused
       const st = normalizeStyle(opts.style), c = JSON.parse(mat.content);
       if (st.font !== undefined && !opts.font) throw new Error('style.font needs the font to be looked up first (use the capcut_add_text tool)');
       applyStyle(mat, c, st, opts.font, 'new text'); mat.content = JSON.stringify(c);
@@ -1029,8 +1096,27 @@ export class CapCutDraft {
     seg.track_render_index = opts.trackRenderIndex != null ? opts.trackRenderIndex : this.content.tracks.indexOf(track);
     track.segments.push(seg);
     this.content.duration = Math.max(this.content.duration || 0, at + dur);
-    return { segmentId: seg.id, endUs: at + dur };
+    let fontSkipped;
+    if (opts.preset) {   // the saved look first, then what was asked for explicitly (fontSize, color, style win over it)
+      ({ fontSkipped } = applyPreset(this.content, seg.id, opts.preset, { ignoreMissingFont: opts.ignoreMissingFont }));
+      const over = {}; if (opts.fontSize) over.size = opts.fontSize; if (opts.color) over.color = opts.color;
+      const st = { ...(Object.keys(over).length ? normalizeStyle(over) : {}), ...(opts.style !== undefined ? normalizeStyle(opts.style) : {}) };
+      if (Object.keys(st).length) {
+        const m = findMat(this.content, seg.material_id)[1], c = JSON.parse(m.content);
+        applyStyle(m, c, st, opts.font, 'new text'); m.content = JSON.stringify(c);
+        if (typeof m.base_content === 'string' && m.base_content !== '') m.base_content = m.content;
+      }
+    }
+    return { segmentId: seg.id, endUs: at + dur, ...(fontSkipped && { fontSkipped }) };
   }
+  // give existing text clips a saved look (see applyPreset); every clip or none (the session edit rolls back)
+  applyTextPreset(segmentIds, preset, opts = {}) {
+    if (!Array.isArray(segmentIds) || !segmentIds.length || segmentIds.length > 500 || segmentIds.some(x => typeof x !== 'string')) throw new Error('segmentIds must be a list of 1 to 500 clip IDs');
+    if (new Set(segmentIds).size !== segmentIds.length) throw new Error('segmentIds lists a clip more than once');
+    const out = segmentIds.map(id => ({ segmentId: id, ...applyPreset(this.content, id, preset, opts) }));
+    return out;
+  }
+  captureTextPreset(segId) { return capturePreset(this.content, segId); }
 
   // ---------- style text ----------
   // The look of whole text clips (see textstyle.js for where each setting lives): `style` as checked by normalizeStyle, `font`
@@ -1347,4 +1433,5 @@ export function cloneDraft(base, newName, { empty = false } = {}) {
 function hexToRgb(hex) { const h = hex.replace('#', ''); return [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255]; }
 function deepMerge(t, s) { for (const k of Object.keys(s)) { if (s[k] && typeof s[k] === 'object' && !Array.isArray(s[k]) && t[k] && typeof t[k] === 'object') deepMerge(t[k], s[k]); else t[k] = s[k]; } return t; }
 
+export { TEXT_STYLE_KEYS };
 export const _us = US;

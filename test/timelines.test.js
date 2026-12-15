@@ -101,7 +101,7 @@ describe('choosing a timeline', () => {
     const props = Object.fromEntries((await client.listTools()).tools.map(x => [x.name, Object.keys(x.inputSchema.properties)]));
     for (const [name, p] of Object.entries(props)) {
       if (name === 'capcut_copy_asset') { assert.deepEqual(p.filter(k => /timeline/i.test(k)).sort(), ['fromTimeline', 'toTimeline'], name); continue; }   // two projects, so one timeline for each
-      const expected = !['capcut_list_drafts', 'capcut_clone_draft', 'capcut_list_timelines', 'capcut_search_assets', 'capcut_find_missing_media', 'capcut_relink_media'].includes(name);
+      const expected = !['capcut_list_drafts', 'capcut_clone_draft', 'capcut_list_timelines', 'capcut_search_assets', 'capcut_list_text_styles', 'capcut_delete_text_style', 'capcut_find_missing_media', 'capcut_relink_media'].includes(name);
       assert.equal(p.includes('timeline'), expected, name);
     }
   });

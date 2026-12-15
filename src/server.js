@@ -10,6 +10,7 @@ import { CapCutDraft, ASSET_TYPES as USED_TYPES, usedAssets, cloneDraft, listBac
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { resolveFont } from './fonts.js';
 import { normalizeStyle } from './textstyle.js';
+import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './textpresets.js';
 import { searchAssets, cleanupNow, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
@@ -151,19 +152,44 @@ const styleArg = z.record(z.string(), z.any()).describe(STYLE_DOC);
 // check the style and look the font up (async) before any session edit
 const prepareStyle = async style => { const st = normalizeStyle(style); return { st, font: st.font !== undefined ? await resolveFont(st.font) : undefined }; };
 
-s.tool('capcut_add_text', 'Add a text overlay. Requires a text template (a draft with a text layer; see CAPCUT_TEMPLATE_DRAFT). The optional style (same as capcut_style_text) sets the look in one go; it wins over fontSize and color.',
+const PRESET_DOC = 'stylePreset: the name of a style saved with capcut_save_text_style (see capcut_list_text_styles). It is applied first; an explicit style (and fontSize and color) wins over it. If the preset font is not on this computer the call is refused, unless ignoreMissingFont is true (then the font stays as it is and everything else is applied).';
+const presetArgs = { stylePreset: z.string().optional().describe('name of a saved text style'), ignoreMissingFont: z.boolean().optional().describe('apply the saved style even if its font is missing on this computer (the font is left as it is)') };
+
+s.tool('capcut_add_text', 'Add a text overlay. Requires a text template (a draft with a text layer; see CAPCUT_TEMPLATE_DRAFT). The optional style (same as capcut_style_text) sets the look in one go; it wins over fontSize and color. ' + PRESET_DOC,
   { draft: z.string(), ...tlArg, text: z.string(), atSec: z.number(), durSec: z.number().optional(),
     fontSize: z.number().optional(), color: z.string().optional().describe('hex e.g. #ffffff'), style: styleArg.optional(),
+    ...presetArgs,
     posX: z.number().optional(), posY: z.number().optional(), trackIndex: z.number().int().optional() },
   wrap(async (a) => {
     const p = a.style !== undefined ? await prepareStyle(a.style) : null;
-    return edit(a, 'add_text', d => d.addText(a.text, { atUs: sec(a.atSec), durUs: sec(a.durSec), fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY, trackIndex: a.trackIndex, ...(p && { style: p.st, font: p.font }) }));
+    const preset = a.stylePreset !== undefined ? loadPreset(a.stylePreset) : undefined;
+    return edit(a, 'add_text', d => d.addText(a.text, { atUs: sec(a.atSec), durUs: sec(a.durSec), fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY, trackIndex: a.trackIndex, ...(p && { style: p.st, font: p.font }), ...(preset && { preset, ignoreMissingFont: a.ignoreMissingFont }) }));
   }));
 
-s.tool('capcut_style_text', 'Set the look of whole text clips: font, size, bold, italic, colour, letter and line spacing, outline and background (not part of a text: that is a later tool). ' + STYLE_DOC + ' A missing font gives an error that lists what was searched. Only the named clips change: a text material shared with a clip that is not named is copied first. Settings are kept in step in the text material and in every style range of its content. Refuses a clip that is not text or is a text template, and a text effect when setting a colour; nothing changes then (several clips are all or nothing). dryRun: true shows what would change and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back.',
-  { draft: z.string(), ...tlArg, segmentIds: z.array(z.string()).min(1).max(500).describe('the text clips (see capcut_read_timeline)'), style: styleArg, dryRun: z.boolean().optional().describe('only report what would change') },
+s.tool('capcut_save_text_style', 'Save the look of one text clip as a named style in a local folder (CAPCUT_STYLE_DIR, default ~/.capcut-mcp/text-styles), to reuse with the stylePreset option of capcut_add_text and capcut_style_text. Reads the clip (including unsaved session edits) and changes no project. It keeps the clip\'s first style range (font, size, colour, outline, shadow, background ...) and its text effect if it has one; never the words, the project name or ids. The font file path (and the text effect\'s cache paths) are stored, with your home folder written as ~. Names: letters, digits, spaces, dash, underscore, up to 40; names that differ only in case are one name. An existing name is refused unless overwrite is true. Text animations are not part of a style.',
+  { name: z.string(), draft: z.string(), ...tlArg, segmentId: z.string().describe('the text clip to take the look from'), overwrite: z.boolean().optional() },
   wrap(async a => {
-    const p = await prepareStyle(a.style);
+    checkName(a.name);
+    const captured = view(a.draft, a.timeline).d.captureTextPreset(a.segmentId);
+    return savePreset(a.name, captured, { overwrite: a.overwrite === true });
+  }));
+
+s.tool('capcut_list_text_styles', 'List the saved text styles (name, font, size, colour, bold, italic, text effect). Read-only. A file in the folder that is damaged, too large, from a newer version or not a style is skipped, with the reason listed under skipped.',
+  {}, wrap(async () => listPresets()));
+
+s.tool('capcut_delete_text_style', 'Delete one saved text style by name. Only files made by this tool are removed; no project is touched.',
+  { name: z.string() }, wrap(async a => deletePreset(a.name)));
+
+s.tool('capcut_style_text', 'Set the look of whole text clips: font, size, bold, italic, colour, letter and line spacing, outline and background (not part of a text: that is a later tool). ' + STYLE_DOC + ' ' + PRESET_DOC + ' A missing font gives an error that lists what was searched. Only the named clips change: a text material shared with a clip that is not named is copied first. Settings are kept in step in the text material and in every style range of its content. Refuses a clip that is not text or is a text template, and a text effect when setting a colour; nothing changes then (several clips are all or nothing). dryRun: true shows what would change and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back.',
+  { draft: z.string(), ...tlArg, segmentIds: z.array(z.string()).min(1).max(500).describe('the text clips (see capcut_read_timeline)'), style: styleArg.optional().describe(STYLE_DOC + ' Give style, stylePreset or both.'), ...presetArgs, dryRun: z.boolean().optional().describe('only report what would change (not with stylePreset)') },
+  wrap(async a => {
+    if (a.style === undefined && a.stylePreset === undefined) throw new Error('give a style, a stylePreset, or both');
+    const p = a.style !== undefined ? await prepareStyle(a.style) : null;
+    if (a.stylePreset !== undefined) {   // the saved look first, then the explicit style on top of it (it wins); one session edit
+      if (a.dryRun) throw new Error('dryRun does not work with stylePreset');
+      const preset = loadPreset(a.stylePreset);
+      return edit(a, 'style_text', d => ({ draft: a.draft, stylePreset: a.stylePreset, preset: d.applyTextPreset(a.segmentIds, preset, { ignoreMissingFont: a.ignoreMissingFont }), ...(p && d.styleText(a.segmentIds, p.st, { font: p.font })) }));
+    }
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.styleText(a.segmentIds, p.st, { font: p.font, dryRun: true }) };   // a read: no session is opened
     return edit(a, 'style_text', d => ({ draft: a.draft, ...d.styleText(a.segmentIds, p.st, { font: p.font }) }));
   }));

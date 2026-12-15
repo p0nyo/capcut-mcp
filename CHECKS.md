@@ -40,3 +40,5 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
   2. `style_text` with `background: null` on a caption that has a background: it shows no background and the panel agrees. Recolour a background on a caption that has one.
   3. After `edit_text`, the look stays.
   4. Samples I need from you to build the rest: make one caption with underline, one with opacity under 100%, one aligned left and one right, one with a narrower line width, one with a shadow, one with a glow, and one where you switch a background on (save as `sample-text`), so I can see how CapCut stores them.
+
+- [ ] **CC-083 · Saved caption styles.** With CapCut closed, `save_text_style` from a real caption that has a font, an outline and a text effect, then `add_text` with `stylePreset` into a clone named `mcp-check-presets`, `save`, open it. The new text looks the same as the original including the effect, and the font loads. Then apply a plain saved style to a clip that had an effect: the effect is gone.
