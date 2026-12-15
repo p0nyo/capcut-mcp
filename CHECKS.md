@@ -16,3 +16,8 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
   1. Move a clip with `move_segment` and `save`, then `list_backups` and `restore_backup` with the listed name. Open the clone in CapCut: clips and positions are as before the edit, and the project length shown matches.
   2. Restore the newest backup (made by the restore). The edit is back.
   3. If the clone has several timelines, repeat on a non-main one. The main timeline did not change.
+
+- [ ] **CC-011 · Reuse assets.** With CapCut closed, `clone_draft` a project that has a text effect and a blend mode and name the clone `mcp-check-assets`.
+  1. `list_used_assets` on the source, then `copy_asset` the text effect onto a text clip and the blend mode onto a video clip in `mcp-check-assets`, then `save`.
+  2. Open `mcp-check-assets` in CapCut. The text clip shows the effect (Text > Effects tab) and the video clip shows the blend mode (Video > Basic > Blend). If the effect looks wrong on a styled text clip, note it: bold, strokes and letter colour are kept from the target.
+  3. The source project looks unchanged.

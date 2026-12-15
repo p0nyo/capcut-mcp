@@ -151,3 +151,41 @@ export function addThirdTimeline(dir, media, style, { name = 'Timeline 03' } = {
   writeTimeline(dir, style, THIRD_ID, { ...sampleContent(media, THIRD_ID), future_setting: 'third timeline' });
   writeIndex(dir, MAIN_ID, [{ id: MAIN_ID, name: 'Timeline 01' }, { id: OTHER_ID, name: 'Timeline 02' }, { id: THIRD_ID, name }]);
 }
+
+// ---- projects for asset reuse (CC-011) ----
+// sampleContent plus the asset kinds, with the layout real projects use (all values invented):
+//  - SEG-TEXT carries a text effect: two identical `text_effect` materials with one id, listed twice, and the effect
+//    also written into the text's styles (effectStyle and a texture fill);
+//  - SEG-VIDEO carries a blend mode (`mix_mode`) and a video effect;
+//  - SEG-SHAPE (sticker track) has a shape as its main material, SEG-SOUND (audio track) a 0.5 s sound,
+//    SEG-STICKER (sticker track) a sticker.
+// bare: true gives the same clips without the effects, with another shape, another (1 s) sound and no sticker, as a target.
+export const EFFECT_PATH = '/made/up/cache/effect/111';
+export function assetContent(media, id = MAIN_ID, { bare = false } = {}) {
+  const c = sampleContent(media, id), [video] = c.tracks[0].segments, text = c.tracks[2].segments[0];
+  const effect = { id: 'FX-TEXT', effect_id: '111', resource_id: '111', name: 'Invented Grain', type: 'text_effect', path: EFFECT_PATH, value: 1, category_name: 'Invented', adjust_params: [] };
+  const blend = { id: 'FX-BLEND', effect_id: '222', resource_id: '222', name: 'Invented Burn', type: 'mix_mode', sub_type: 'manual_stretch', path: '/made/up/MixMode/222', value: 0.23, adjust_params: [] };
+  c.materials.effects = bare ? [] : [effect, { ...effect }, blend];
+  c.materials.video_effects = bare ? [] : [{ id: 'FX-VFX', effect_id: '333', resource_id: '333', name: 'Invented Blur', type: 'video_effect', path: '/made/up/cache/effect/333', value: 1, adjust_params: [{ name: 'blur', value: 0.5, default_value: 0.5 }] }];
+  c.materials.texts[0] = {
+    id: 'MAT-TEXT', type: 'text', use_effect_default_color: !bare, text_color: '#FFFFFF', font_size: 15, border_width: bare ? 0 : 0.08, alignment: 1,
+    content: JSON.stringify({ text: bare ? 'Target words' : 'Hello', styles: [bare
+      ? { range: [0, 12], size: 15, fill: { content: { solid: { color: [1, 1, 1] } } }, font: { id: '', path: '/fonts/Plain.ttf' } }
+      : { range: [0, 5], size: 15, fill: { content: { texture: { range: 2, angle: 90, path: EFFECT_PATH + '/grain.png' }, render_type: 'texture' } }, effectStyle: { path: EFFECT_PATH, id: '111' }, font: { id: '', path: '/fonts/Fancy.ttf' }, bold: true }] }),
+  };
+  if (!bare) { text.extra_material_refs = ['ANIM-TEXT', 'FX-TEXT', 'FX-TEXT']; video.extra_material_refs.push('FX-BLEND', 'FX-VFX'); }
+  c.materials.shapes = [{ id: bare ? 'MAT-SHAPE-OLD' : 'MAT-SHAPE', type: 'shape', shape_type: bare ? 2 : 5, name: bare ? 'old_item' : 'arrow_item', border_width: 4, fill_render_style: { alpha: 1 }, constant_material_id: '' }];
+  c.materials.audios.push({ id: bare ? 'MAT-SOUND-OLD' : 'MAT-SOUND', type: 'sound', name: bare ? 'Invented Long Sound' : 'Invented Click', duration: (bare ? 1 : 0.5) * US, effect_id: bare ? '556' : '555', resource_id: '', path: '/made/up/cache/sound' });
+  c.materials.audios.at(-1).music_id = '';
+  c.materials.speeds.push({ id: 'SPEED-SOUND', type: 'speed', speed: 1 });
+  const base = { speed: 1, volume: 1, visible: true, clip: null, common_keyframes: [], future_field: { keep: 'me' } };
+  c.tracks.push(
+    track('TRACK-STICKER', 'sticker', [{ ...base, id: 'SEG-SHAPE', material_id: c.materials.shapes[0].id, extra_material_refs: [], clip: clip(), target_timerange: range(0, 2), source_timerange: null, render_index: 4, track_render_index: 3 }]),
+    track('TRACK-SOUND', 'audio', [{ ...base, id: 'SEG-SOUND', material_id: c.materials.audios.at(-1).id, extra_material_refs: ['SPEED-SOUND'], target_timerange: range(1, bare ? 1 : 0.5), source_timerange: range(0, bare ? 1 : 0.5), render_index: 5, track_render_index: 4 }]),
+  );
+  if (!bare) {
+    c.materials.stickers = [{ id: 'MAT-STICKER', type: 'sticker', name: 'Invented Sticker', sticker_id: '777' }];
+    c.tracks.push(track('TRACK-STICKER-2', 'sticker', [{ ...base, id: 'SEG-STICKER', material_id: 'MAT-STICKER', extra_material_refs: [], clip: clip(), target_timerange: range(2, 1), source_timerange: null, render_index: 6, track_render_index: 5 }]));
+  }
+  return c;
+}

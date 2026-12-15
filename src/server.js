@@ -5,7 +5,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { CapCutDraft, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
+import { CapCutDraft, ASSET_TYPES as USED_TYPES, usedAssets, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
 import { searchAssets, cleanupNow, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
@@ -58,6 +58,38 @@ s.tool('capcut_read_timeline', 'Read a draft: canvas, fps, tracks and every segm
 s.tool('capcut_read_segment', 'Read everything about one clip: times, track, media, speed, volume, transform, keyframes, text and style, and every extra (effects, animations, fades, masks ...; unknown kinds are listed by key and type). Read-only. Includes unsaved session edits (unsavedEdits: true).',
   { draft: z.string(), ...tlArg, segmentId: z.string() },
   wrap(async ({ draft, timeline, segmentId }) => { const { d, unsaved } = view(draft, timeline); const segment = d.segment(segmentId); return { draft, ...(d.tl.explicit && { timeline: { id: d.tl.id ?? d.content.id, name: d.tl.name ?? (d.content.name || draft), main: d.tl.main } }), ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), segment }; }));
+
+s.tool('capcut_list_used_assets', `List the assets a project already uses, on every timeline unless one is named: effects, text effects, blend modes, text styles, shapes, sounds (and stickers, which are listed but cannot be copied yet). Read-only; includes unsaved session edits. Types: ${USED_TYPES.join(', ')}; leave type out for all. The same asset used by several clips is listed once with a count (uses) and one place to copy it from (from: timeline, segmentId, asset). Pass those to capcut_copy_asset.`,
+  { draft: z.string(), ...tlArg, type: z.enum(USED_TYPES).optional().describe('only this kind of asset'), limit: z.number().int().min(1).max(500).optional().describe('how many, default 50, at most 500') },
+  wrap(async ({ draft, timeline, type, limit }) => {
+    const asked = timeline && timeline.trim() ? [{ id: timeline }] : listTimelines(draft).timelines.filter(t => t.present).map(t => ({ id: t.id, name: t.name }));
+    const groups = new Map(); let unsaved = false;
+    for (const tl of asked) {
+      const { d, unsaved: u } = view(draft, tl.id ?? undefined); unsaved ||= u;
+      const info = { id: d.tl.id ?? d.content.id, name: d.tl.name ?? (d.content.name || draft), main: d.tl.main };
+      for (const a of usedAssets(d.content)) {
+        if (type && a.type !== type) continue;
+        const { identity, id, segmentId, trackIndex, trackType, atSec, durSec, ...rest } = a;
+        const here = { timeline: info.id, segmentId, asset: id };
+        const g = groups.get(identity);
+        if (g) { g.uses++; if (g.alsoUsedIn.length < 5) g.alsoUsedIn.push(here); }
+        else groups.set(identity, { ...rest, uses: 1, from: { ...here, timelineName: info.name, track: trackIndex, trackType, atSec, durSec }, alsoUsedIn: [] });
+      }
+    }
+    const all = [...groups.values()], max = limit ?? 50;
+    return { draft, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), total: all.length, ...(all.length > max && { truncated: true }), assets: all.slice(0, max) };
+  }));
+
+s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_assets) onto a clip of another project, or of the same one, with fresh ids for the copied materials. Session edit on the target (call capcut_save for toDraft); the source is only read and never changed. A text effect or text style goes on a text clip, a blend mode on a video clip, a shape on a shape clip, a sound on an audio clip, another effect on a clip of the same track type; a clip already holding one of that kind has it replaced. A wrong match is refused. Stickers are not supported yet. The clip keeps its time and place; whole clips cannot be copied yet.',
+  { fromDraft: z.string(), fromTimeline: z.string().optional().describe('timeline name or ID of the source; default is the main timeline'), fromSegment: z.string().describe('the clip that uses the asset'), asset: z.string().describe('the asset id from capcut_list_used_assets (from.asset)'),
+    toDraft: z.string(), toTimeline: z.string().optional().describe('timeline name or ID of the target; default is the main timeline'), toSegment: z.string().describe('the clip that gets the asset') },
+  wrap(async a => {
+    const read = view(a.fromDraft, a.fromTimeline).d;
+    return edit({ draft: a.toDraft, timeline: a.toTimeline }, 'copy_asset', d => {
+      const source = keyOf(a.fromDraft, a.fromTimeline) === keyOf(a.toDraft, a.toTimeline) ? d : read;   // one timeline: the target session itself, so "same clip" is caught
+      return { draft: a.toDraft, ...d.copyAssetFrom(source, a.fromSegment, a.asset, a.toSegment) };
+    });
+  }));
 
 s.tool('capcut_list_timelines', 'List the timelines of a draft (id, name, which is main, length). Only the main timeline is mirrored at project level; others are edited in place.',
   { draft: z.string() }, wrap(async ({ draft }) => listTimelines(draft)));

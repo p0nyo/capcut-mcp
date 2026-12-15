@@ -118,11 +118,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Known assets are found by name, only asset fields are returned, and CapCut's files are unchanged.
   - Result: Done as `capcut_search_assets`; reads copies of the catalogue and WAL with the system sqlite3, only asset fields returned, temp copies removed on exit and signals. Tool name has the `capcut_` prefix like the other tools. Windows untested; type names are inferred from data. Nothing to check in CapCut.
 
-- [ ] **CC-011 · Reuse assets from own projects** · Size M · Evidence A · Needs CC-004
+- [~] **CC-011 · Reuse assets from own projects** · Size M · Evidence A · Needs CC-004
   - Tool: `list_used_assets(type)`, `copy_asset(fromDraft, fromSegment, asset, toDraft, toSegment)`
   - Scope: List effects, text styles, stickers, shapes and sounds already used, and copy one to a suitable clip with fresh IDs.
   - Out of scope: Copying whole clips (CC-021).
   - Done when: A copied text effect and blend mode both show in CapCut, and the source project is unchanged.
+  - Result: Built as `capcut_list_used_assets` and `capcut_copy_asset` (text effect, blend mode, effect, text style, shape, sound; stickers refused as not supported yet). `validate` now accepts CapCut's own pair of identical text-effect materials. Waiting for Treyson's check in CapCut (CHECKS.md).
 
 - [ ] **CC-012 · Asset availability check** · Size M · Evidence B · Needs CC-010
   - Tool: `check_asset(assetId)`; also runs in `validate`

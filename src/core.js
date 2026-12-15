@@ -366,6 +366,209 @@ export function removeExtra(content, clipOrId, id, { owns } = {}) {
   return { id, key, removed: true, deleted: d.deleted, stillUsedBy: [], ownedLeft };
 }
 
+// ---- reusing assets ----
+// "Assets" here are the things a clip can borrow from another one: text effects, blend modes (CapCut's `mix_mode`),
+// other clip effects, text styles, shapes and sounds. Stickers are recognised but cannot be copied (no real example was
+// available). All of this works on parsed content and never touches the disk; copyAsset changes nothing when it throws
+// (the session's edit() rolls the content back). Format notes, all from real projects:
+//  - a text effect is TWO identical materials in materials.effects (same id, side by side), listed twice in the clip's
+//    extra_material_refs; the text material also carries it in content.styles[].effectStyle (+ a texture fill) and
+//    use_effect_default_color. A clip has at most one.
+//  - a blend mode is one `mix_mode` material in materials.effects, listed once on a video clip. A clip has at most one.
+//  - a shape is the main material (materials.shapes) of a clip on a sticker track.
+//  - a sound is the main material (materials.audios, type sound or music) of a clip on an audio track.
+export const ASSET_TYPES = ['text_effect', 'blend_mode', 'effect', 'text_style', 'sticker', 'shape', 'sound'];
+const ASSET_LABEL = { text_effect: 'text effect', blend_mode: 'blend mode', effect: 'effect', text_style: 'text style', sticker: 'sticker', shape: 'shape', sound: 'sound' };
+const ASSET_NEEDS = { text_effect: 'text', text_style: 'text', blend_mode: 'video', shape: 'sticker', sound: 'audio' };   // track type of the target clip
+const STICKER_NOTE = 'not supported yet: no real sticker example was available, so the format is unknown';
+// the visual settings of a text material (never its text, its id, or anything about speech or captions)
+const TEXT_STYLE_KEYS = ['letter_spacing', 'line_spacing', 'has_shadow', 'shadow_color', 'shadow_alpha', 'shadow_smoothing', 'shadow_distance', 'shadow_point', 'shadow_angle',
+  'shadow_thickness_projection_enable', 'shadow_thickness_projection_angle', 'shadow_thickness_projection_distance', 'border_alpha', 'border_color', 'border_width', 'border_mode',
+  'text_color', 'text_alpha', 'font_name', 'font_title', 'font_size', 'text_size', 'font_path', 'font_id', 'font_resource_id', 'font_url', 'font_category_name', 'font_source_platform',
+  'font_third_resource_id', 'font_category_id', 'fonts', 'typesetting', 'alignment', 'bold_width', 'italic_degree', 'underline', 'underline_width', 'underline_offset', 'global_alpha',
+  'background_color', 'background_alpha', 'background_style', 'background_round_radius', 'background_width', 'background_height', 'background_vertical_offset', 'background_horizontal_offset',
+  'background_fill', 'single_char_bg_enable', 'single_char_bg_color', 'single_char_bg_alpha', 'single_char_bg_round_radius', 'single_char_bg_width', 'single_char_bg_height',
+  'single_char_bg_vertical_offset', 'single_char_bg_horizontal_offset'];
+const parseJson = s => { try { const v = JSON.parse(s); return isPlain(v) ? v : null; } catch { return null; } };
+
+// What kind of asset is material `id` for this clip? { type, material, key, main } or null (not an asset kind).
+function classifyAsset(content, seg, id) {
+  const [key, m] = findMat(content, id);
+  if (!m) return null;
+  const main = id === seg.material_id;
+  if (main) {
+    if (key === 'texts' && m.type === 'text') return { type: 'text_style', material: m, key, main };
+    if (key === 'shapes') return { type: 'shape', material: m, key, main };
+    if (key === 'stickers') return { type: 'sticker', material: m, key, main };
+    if (key === 'audios' && (m.type === 'sound' || m.type === 'music')) return { type: 'sound', material: m, key, main };
+    if (key === 'video_effects') return { type: 'effect', material: m, key, main, whole: true };   // an effect-track clip
+    return null;
+  }
+  if (key === 'effects') return { type: m.type === 'text_effect' ? 'text_effect' : m.type === 'mix_mode' ? 'blend_mode' : 'effect', material: m, key, main };
+  if (key === 'video_effects' || key === 'audio_effects') return { type: 'effect', material: m, key, main };
+  if (key === 'stickers') return { type: 'sticker', material: m, key, main };
+  return null;
+}
+const effectLabel = m => short(m.name, 80) || m.type || '?';
+// a short label and a few facts about an asset, for lists
+function assetFacts(a) {
+  const m = a.material;
+  switch (a.type) {
+    case 'text_style': {
+      const c = parseJson(m.content), st = objs(c?.styles)[0] || {};
+      return { name: `${cut(typeof c?.text === 'string' ? c.text.replace(/\s+/g, ' ') : '', 30)}`, details: prune({ font: baseName(st.font?.path) || baseName(m.font_path) || undefined, size: st.size ?? m.font_size, color: hex(st.fill?.content?.solid?.color) || (typeof m.text_color === 'string' && m.text_color) || undefined, bold: st.bold || undefined, italic: st.italic || undefined, textEffect: st.effectStyle ? true : undefined }) };
+    }
+    case 'shape': return { name: short(m.name, 80) || 'shape', details: prune({ shapeType: m.shape_type }) };
+    case 'sound': return { name: short(m.name, 80) || m.type, details: prune({ kind: m.type, durSec: sec3(m.duration) }) };
+    case 'sticker': return { name: short(m.name, 80) || 'sticker', details: {} };
+    default: return { name: effectLabel(m), details: prune({ kind: m.type, value: typeof m.value === 'number' ? m.value : undefined, ...(a.whole && { onEffectTrack: true }) }) };
+  }
+}
+// what makes two uses "the same asset" (several clips using one effect are listed once, with a count)
+function assetIdentity(a) {
+  const m = a.material;
+  switch (a.type) {
+    case 'text_style': { const c = parseJson(m.content) || {}; return JSON.stringify([TEXT_STYLE_KEYS.map(k => m[k]), objs(c.styles).map(({ range, ...r }) => r)]); }
+    case 'shape': return JSON.stringify([m.shape_type, m.name, m.fill_render_style, m.border_color, m.border_width]);
+    case 'sound': return JSON.stringify([m.type, m.music_id || m.effect_id || m.resource_id || m.name]);
+    default: return JSON.stringify([m.type, m.effect_id, m.resource_id, m.name]);
+  }
+}
+// Every asset use in the content: [{ type, kind, name, details, id (the material), identity, copyable, note?, segmentId, trackIndex, trackType, atSec, durSec }]
+export function usedAssets(content) {
+  const out = [];
+  for (const [ti, tr] of (content.tracks || []).entries()) {
+    if (!isPlain(tr)) continue;
+    for (const seg of objs(tr.segments)) {
+      const ids = [seg.material_id, ...(Array.isArray(seg.extra_material_refs) ? seg.extra_material_refs : [])].filter(x => typeof x === 'string');
+      for (const id of new Set(ids)) {
+        const a = classifyAsset(content, seg, id);
+        if (!a) continue;
+        const { name, details } = assetFacts(a), t = seg.target_timerange || {};
+        const note = a.type === 'sticker' ? STICKER_NOTE : a.whole ? 'a whole effect-track clip; copying clips is not supported yet' : undefined;
+        out.push(prune({ type: a.type, kind: a.material.type, name, details, id, identity: a.type + assetIdentity(a), copyable: !note, note, segmentId: seg.id, trackIndex: ti, trackType: tr.type, atSec: sec3(t.start), durSec: sec3(t.duration) }));
+      }
+    }
+  }
+  return out;
+}
+
+// Copy material `rootId` of `src` into `dst` with fresh ids, together with every material it names (found by looking
+// for other material ids inside it), and point the copies at each other. A material that is defined twice under one
+// id (a text effect) is copied twice, side by side. Returns { id, made } (made: ids of all new materials).
+function copyMaterialTree(src, rootId, dst, mk) {
+  const defs = materialDefs(src), order = [rootId], seen = new Set(order);
+  for (let i = 0; i < order.length; i++) for (const d of defs.get(order[i]) || []) walkStrings(d.material, [], s => { if (!seen.has(s) && defs.has(s)) { seen.add(s); order.push(s); } });
+  const map = new Map(order.map(id => [id, mk()]));
+  const swap = v => { for (const k of Object.keys(v)) { const x = v[k]; if (typeof x === 'string') { if (map.has(x)) v[k] = map.get(x); } else if (x && typeof x === 'object') swap(x); } };
+  const copies = order.flatMap(id => defs.get(id).map(d => { const m = clone(d.material); swap(m); return { key: d.key, m }; }));   // all read before anything is written (src may be dst)
+  dst.materials = dst.materials || {};
+  for (const { key, m } of copies) (dst.materials[key] = dst.materials[key] || []).push(m);
+  return { id: map.get(rootId), made: [...map.values()] };
+}
+// the clip's own copy of its text material, ready to edit (a text material shared with another clip is copied first)
+const an = w => (/^[aeiou]/i.test(w) ? 'an ' : 'a ') + w;
+function ownText(content, loc) {
+  const { seg } = loc, [, m] = findMat(content, seg.material_id);
+  if (!m) throw new Error(`segment ${seg.id} has no text material`);
+  if (!findReferences(content, m.id).some(r => !(r.kind === 'clip-main' && r.segmentId === seg.id))) return m;
+  const c = clone(m); c.id = idMaker(content)();
+  (content.materials.texts = content.materials.texts || []).push(c);
+  seg.material_id = c.id;
+  return c;
+}
+// can a texture fill / effect style of a text effect be read from this style?
+const effectFill = st => (st.fill?.content?.render_type === 'texture' ? clone(st.fill) : null);
+
+// Copy asset `assetId` (used by clip `fromSeg` of `src`) to clip `toSeg` of `dst`, with fresh ids. `src` and `dst` are parsed
+// contents (the same one is fine); `src` is only read. Returns what happened.
+export function copyAsset(src, fromSeg, assetId, dst, toSeg) {
+  const from = locate(src, fromSeg), to = locate(dst, toSeg);
+  if (src === dst && from.seg === to.seg) throw new Error('the source and the target are the same clip');
+  if (typeof assetId !== 'string' || ![from.seg.material_id, ...(Array.isArray(from.seg.extra_material_refs) ? from.seg.extra_material_refs : [])].includes(assetId)) throw new Error(`segment ${from.seg.id} does not use ${JSON.stringify(assetId)}`);
+  const a = classifyAsset(src, from.seg, assetId);
+  if (!a) throw new Error(`${JSON.stringify(assetId)} is not an asset that can be copied (text effect, blend mode, effect, text style, shape or sound)`);
+  if (a.type === 'sticker') throw new Error(`stickers are ${STICKER_NOTE}`);
+  if (a.whole) throw new Error('this is a whole effect-track clip; copying clips is not supported yet');
+  const label = ASSET_LABEL[a.type], srcTrack = src.tracks[from.ti].type, dstTrack = dst.tracks[to.ti].type, need = ASSET_NEEDS[a.type] || srcTrack;
+  if (dstTrack !== need) throw new Error(`cannot put ${an(label)} on ${an(dstTrack)} clip (${to.seg.id}): it needs ${an(need)} clip`);
+  const dstMain = findMat(dst, to.seg.material_id);
+  if ((a.type === 'text_effect' || a.type === 'text_style') && dstMain[0] !== 'texts') throw new Error(`cannot put a ${label} on ${to.seg.id}: it has no text material`);
+  if (a.type === 'shape' && dstMain[0] !== 'shapes') throw new Error(`cannot put a shape on ${to.seg.id}: its main material is not a shape`);
+  if (a.type === 'sound' && dstMain[0] !== 'audios') throw new Error(`cannot put a sound on ${to.seg.id}: its main material is not audio`);
+  const mk = idMaker(dst), srcM = a.material, replaced = [];
+  const result = { type: a.type, name: assetFacts(a).name, toSegment: to.seg.id };
+
+  if (a.type === 'text_style') { copyTextStyle(src, from.seg, dst, to.seg); return { ...result, newIds: [], replaced: [], note: 'the text keeps its words and its own text effect; only the look was copied' }; }
+  if (a.main) {   // shape, sound: the target clip's main material becomes a copy; the old one goes when nothing else uses it
+    const tree = copyMaterialTree(src, assetId, dst, mk), oldId = to.seg.material_id, was = dstMain[1];
+    to.seg.material_id = tree.id;
+    if (a.type === 'sound') {
+      const fresh = findMat(dst, tree.id)[1], tr = to.seg.source_timerange, speed = typeof to.seg.speed === 'number' && to.seg.speed > 0 ? to.seg.speed : 1;
+      if (tr && typeof fresh.duration === 'number' && fresh.duration > 0) {
+        const dur = Math.min(tr.duration, fresh.duration);
+        if (dur < tr.duration) result.trimmedToSec = sec3(Math.round(dur / speed));
+        to.seg.source_timerange = { ...tr, start: 0, duration: dur };
+        to.seg.target_timerange = { ...to.seg.target_timerange, duration: Math.round(dur / speed) };
+        const len = to.seg.target_timerange.duration;
+        for (const g of objs(to.seg.common_keyframes)) if (Array.isArray(g.keyframe_list)) g.keyframe_list = g.keyframe_list.filter(p => !(typeof p.time_offset === 'number' && p.time_offset > len));
+        to.seg.common_keyframes = objs(to.seg.common_keyframes).filter(g => !Array.isArray(g.keyframe_list) || g.keyframe_list.length);
+        for (const x of clipExtras(dst, to.seg)) if (x.key === 'audio_fades') for (const f of ['fade_in_duration', 'fade_out_duration']) if (typeof x.material[f] === 'number') x.material[f] = Math.min(x.material[f], len);
+      }
+      for (const x of clipExtras(dst, to.seg)) if (x.key === 'beats') removeExtra(dst, to.seg, x.id);   // beat marks belong to the old audio
+    }
+    if (was) replaced.push({ id: oldId, name: assetFacts({ type: a.type, material: was }).name, deleted: deleteMaterialIfUnreferenced(dst, oldId).deleted });
+    return { ...result, newIds: tree.made, replaced };
+  }
+
+  // an extra (text effect, blend mode, effect): replace the clip's one of the same slot, or add
+  const slot = m => m.type === srcM.type && (srcM.type === 'video_effect' || srcM.type === 'audio_effect' ? m.effect_id === srcM.effect_id : true);
+  const uses = (Array.isArray(from.seg.extra_material_refs) ? from.seg.extra_material_refs : []).filter(x => x === assetId).length || 1;
+  const list = refList(to.seg);
+  let at = -1;
+  for (const x of clipExtras(dst, to.seg, a.key)) if (slot(x.material)) {
+    const i = list.indexOf(x.id), r = removeExtra(dst, to.seg, x.id);
+    if (!r.removed) throw new Error(`the existing ${label} ${x.id} is used by something else and cannot be replaced`);
+    replaced.push({ id: x.id, name: effectLabel(x.material), deleted: r.deleted });
+    if (at < 0) at = i;
+  }
+  const tree = copyMaterialTree(src, assetId, dst, mk);
+  const target = refList(to.seg);
+  target.splice(at < 0 || at > target.length ? target.length : at, 0, ...Array(uses).fill(tree.id));
+  if (a.type === 'text_effect') {   // the text itself carries the effect too
+    const sm = findMat(src, from.seg.material_id)[1], tm = ownText(dst, to), tc = parseJson(tm.content);
+    if (!tc) throw new Error(`the text of ${to.seg.id} is not valid JSON; cannot apply a text effect`);
+    const sst = objs(parseJson(sm?.content)?.styles).find(s => s.effectStyle), fill = sst && effectFill(sst);
+    for (const st of objs(tc.styles)) {
+      delete st.effectStyle;
+      if (sst) st.effectStyle = clone(sst.effectStyle);
+      if (fill) st.fill = clone(fill); else if (effectFill(st)) st.fill = { content: { solid: { color: hexToRgb(typeof tm.text_color === 'string' && tm.text_color ? tm.text_color : '#ffffff') } } };
+    }
+    tm.content = JSON.stringify(tc);
+    if (sm && typeof sm.use_effect_default_color === 'boolean') tm.use_effect_default_color = sm.use_effect_default_color;
+    result.textUpdated = true;
+  }
+  return { ...result, newIds: tree.made, replaced };
+}
+// Give a text clip the look of another (font, colour, outline, shadow, background, alignment ...); its own words and its
+// own text effect stay. Several styles within the target's text are flattened to the source's first style.
+function copyTextStyle(src, fromSeg, dst, toSeg) {
+  const from = locate(src, fromSeg), to = locate(dst, toSeg);
+  const sm = findMat(src, from.seg.material_id)[1], sc = parseJson(sm.content), sst = objs(sc?.styles)[0];
+  if (!sst) throw new Error('the source text has no style to copy');
+  const tm = ownText(dst, to), tc = parseJson(tm.content);
+  if (!tc) throw new Error(`the text of ${to.seg.id} is not valid JSON; cannot restyle it`);
+  const old = objs(tc.styles).find(s => s.effectStyle) || {};
+  for (const k of TEXT_STYLE_KEYS) if (k in sm) tm[k] = clone(sm[k]);
+  const st = clone(sst);
+  delete st.effectStyle;
+  if (effectFill(st)) st.fill = { content: { solid: { color: hexToRgb(typeof tm.text_color === 'string' && tm.text_color ? tm.text_color : '#ffffff') } } };   // a texture belongs to a text effect
+  if (old.effectStyle) { st.effectStyle = clone(old.effectStyle); const f = effectFill(old); if (f) st.fill = f; }   // the target keeps its own text effect
+  st.range = [0, typeof tc.text === 'string' ? tc.text.length : 0];
+  tc.styles = [st];
+  tm.content = JSON.stringify(tc);
+}
+
 export function listDrafts() {
   let names = [];
   try { names = fs.readdirSync(DRAFTS_DIR).filter(n => { try { return fs.statSync(path.join(DRAFTS_DIR, n)).isDirectory() && !n.startsWith('.') && !!contentFile(path.join(DRAFTS_DIR, n)); } catch { return false; } }); } catch {}
@@ -707,6 +910,13 @@ export class CapCutDraft {
   danglingExtraRefs(segId) { return danglingExtraRefs(this.content, segId); }
   unreferencedMaterials() { return unreferencedMaterials(this.content); }
   deleteMaterialIfUnreferenced(id, opts) { return deleteMaterialIfUnreferenced(this.content, id, opts); }
+  usedAssets() { return usedAssets(this.content); }
+  // copy an asset of a clip in `source` (a CapCutDraft, only read) onto a clip of this one; fresh ids, see copyAsset
+  copyAssetFrom(source, fromSeg, assetId, toSeg) {
+    const r = copyAsset(source.content, fromSeg, assetId, this.content, toSeg);
+    if (r.trimmedToSec !== undefined) this._recalcDuration();   // a shorter sound shortens its clip
+    return r;
+  }
   _find(segId) { for (const tr of this.content.tracks) { const s = (tr.segments || []).find(x => x.id === segId); if (s) return { tr, s }; } throw new Error(`segment not found: ${segId}`); }
   moveSegment(segId, atUs, newTrackIndex) {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;
@@ -767,8 +977,17 @@ export class CapCutDraft {
   // ---------- validate ----------
   validate() {
     const c = this.content; const issues = [], warnings = [];
-    const ids = new Set(); let dupMat = 0;
-    for (const k of Object.keys(c.materials || {})) if (Array.isArray(c.materials[k])) for (const m of c.materials[k]) { if (ids.has(m.id)) dupMat++; ids.add(m.id); }
+    // CapCut itself stores a text effect as two identical materials with one id; that pair is fine, anything else is not
+    const byId = new Map(); let dupMat = 0;
+    for (const k of Object.keys(c.materials || {})) if (Array.isArray(c.materials[k])) for (const m of c.materials[k]) { if (!byId.has(m.id)) byId.set(m.id, []); byId.get(m.id).push({ k, m }); }
+    const refCount = new Map();
+    for (const tr of c.tracks || []) for (const sg of tr.segments || []) for (const r of Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []) refCount.set(r, (refCount.get(r) || 0) + 1);
+    for (const [id, list] of byId) {
+      if (list.length < 2) continue;
+      const pair = list.length === 2 && list[0].k === 'effects' && list[1].k === 'effects' && list[0].m.type === 'text_effect' && JSON.stringify(list[0].m) === JSON.stringify(list[1].m);
+      if (!pair) dupMat += list.length - 1;
+      else if (refCount.get(id) !== 2) warnings.push(`text effect ${id} is stored as a pair but ${refCount.get(id) ? 'listed by a clip ' + refCount.get(id) + ' time(s) (CapCut lists it twice)' : 'not used by any clip'}`);
+    }
     if (dupMat) issues.push(`${dupMat} duplicate material id(s)`);
     let overlaps = 0;
     const ris = new Map();                                   // render_index -> [ {start,end} ] across all tracks
