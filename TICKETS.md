@@ -382,11 +382,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Text changes and the style doesn't. Mixed-style text stays valid.
   - Result: Built and reviewed. Ranges counted in code points (checked on real data); matches cutting through one visible character are skipped; shared text gets its own copy for the edited clip. Awaiting Treyson's check in CapCut (see CHECKS.md).
 
-- [ ] **CC-081 · Text styling** · Size L · Evidence A · Needs CC-080
+- [~] **CC-081 · Text styling** · Size L · Evidence A · Needs CC-080
   - Tool: `style_text(draft, segmentIds, style)`; same `style` on `add_text`
   - Scope: Font, size, bold, italic, underline, colour, opacity, alignment, spacing, line width, outline, shadow, glow and background. Fonts from the app, the Mac, or the local catalogue.
   - Out of scope: Ready-made text effects (CC-084).
   - Done when: Each setting matches CapCut's text panel, and a missing font gives an error.
+  - Result: Partly done, built and reviewed (3 reviews). Done: font (path or name, installed or CapCut-downloaded), size, bold, italic, colour, outline, letter and line spacing, turning a background off or recolouring one that exists. Needs a sample from Treyson before building: underline, opacity, alignment, line width, shadow, glow, turning a background on. Whole-text only (ranges are CC-082). Size and spacing units are CapCut's stored units, not the panel numbers.
 
 - [ ] **CC-082 · Highlight words** · Size M · Evidence A · Needs CC-081
   - Tool: `style_text_range(draft, segmentId, match or range, style)`

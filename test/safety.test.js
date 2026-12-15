@@ -130,7 +130,7 @@ describe('project names', () => {
     const calls = {
       read_timeline: {}, read_segment: { segmentId }, add_video: { file: media.video, atSec }, add_image: { file: media.image, atSec }, add_audio: { file: media.audio, atSec },
       add_text: { text: 'x', atSec }, add_track: {}, move_segment: { segmentId, atSec }, trim_segment: { segmentId }, split_segment: { segmentId, atSec },
-      delete_segment: { segmentId }, set_props: { segmentId }, raw_patch: { patch: {} }, validate: {}, save: {},
+      delete_segment: { segmentId }, style_text: { segmentIds: [segmentId], style: { size: 5 } }, set_props: { segmentId }, raw_patch: { patch: {} }, validate: {}, save: {},
     };
     for (const [tool, args] of Object.entries(calls)) {
       for (const name of bad) await w.refuses(tool, { draft: name, ...args }, /invalid draft name/);

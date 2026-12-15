@@ -34,3 +34,9 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
   3. If you have a caption where one word has its own colour, edit it: the coloured part still covers the right word.
   4. `replace_text` over the whole timeline with `dryRun` first, then for real. Undo before saving brings the old text back.
   Note: the saved text content is rewritten compactly (same values, numbers like 1.0 may become 1); tell me if CapCut shows anything different.
+
+- [ ] **CC-081 · Text styling.** With CapCut closed, `clone_draft` a project with captions, name it `mcp-check-style`.
+  1. `style_text` with bold, italic and a colour; an outline of about 0.08; letterSpacing -0.05 and lineSpacing 0.27; a Mac font and a CapCut-downloaded font such as Montserrat. `save`, open in CapCut: text panel shows the settings and they render as set.
+  2. `style_text` with `background: null` on a caption that has a background: it shows no background and the panel agrees. Recolour a background on a caption that has one.
+  3. After `edit_text`, the look stays.
+  4. Samples I need from you to build the rest: make one caption with underline, one with opacity under 100%, one aligned left and one right, one with a narrower line width, one with a shadow, one with a glow, and one where you switch a background on (save as `sample-text`), so I can see how CapCut stores them.

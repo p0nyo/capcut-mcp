@@ -6,6 +6,7 @@ import os from 'os';
 import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import { applyMetaSwaps } from './media.js';
+import { normalizeStyle, applyStyle } from './textstyle.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
 const STD_WIN = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Projects/com.lveditor.draft');
@@ -842,6 +843,22 @@ function findMatches(text, find, caseSensitive) {
   return { matches, partial };
 }
 
+// equal for the purpose of "did this style change anything": numbers within 1e-6 (CapCut keeps some as float32), colours
+// ([r,g,b] under a `color` key, or "#rrggbb" in any case) by their 8-bit value, everything else exactly
+function looseEqual(a, b, key) {
+  if (typeof a === 'number' && typeof b === 'number') return Math.abs(a - b) <= 1e-6;
+  if (typeof a === 'string' && typeof b === 'string') return a === b || /^#[0-9a-f]{6}$/i.test(a) && a.toLowerCase() === b.toLowerCase();
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    if (key === 'color' && a.length === 3 && a.concat(b).every(x => typeof x === 'number')) return a.every((x, i) => Math.round(x * 255) === Math.round(b[i] * 255));
+    return a.every((x, i) => looseEqual(x, b[i], key));
+  }
+  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return ka.length === kb.length && ka.every(k => Object.hasOwn(b, k) && looseEqual(a[k], b[k], k));
+  }
+  return a === b;
+}
 export class CapCutDraft {
   constructor(name, timeline) {
     this.name = checkName(name);
@@ -995,6 +1012,12 @@ export class CapCutDraft {
       }
       mat.content = JSON.stringify(content);
     } catch { mat.content = JSON.stringify({ text, styles: [{ range: [0, text.length], size: opts.fontSize || 15, fill: { content: { solid: { color: hexToRgb(opts.color || '#ffffff') } } } }] }); }
+    if (opts.style !== undefined) {   // the full style (see textstyle.js), after fontSize and color so that it wins; nothing is added when it is refused
+      const st = normalizeStyle(opts.style), c = JSON.parse(mat.content);
+      if (st.font !== undefined && !opts.font) throw new Error('style.font needs the font to be looked up first (use the capcut_add_text tool)');
+      applyStyle(mat, c, st, opts.font, 'new text'); mat.content = JSON.stringify(c);
+      if (typeof mat.base_content === 'string' && mat.base_content !== '') mat.base_content = mat.content;
+    }
     this._mats('texts').push(mat);
     const mk = idMaker(this.content), refs = tpl.refs.map(({ k, m }) => addMaterial(this.content, k, m, mk).id);
     const seg = clone(tpl.seg); seg.id = uid(); seg.material_id = mat.id; seg.extra_material_refs = refs;
@@ -1007,6 +1030,46 @@ export class CapCutDraft {
     track.segments.push(seg);
     this.content.duration = Math.max(this.content.duration || 0, at + dur);
     return { segmentId: seg.id, endUs: at + dur };
+  }
+
+  // ---------- style text ----------
+  // The look of whole text clips (see textstyle.js for where each setting lives): `style` as checked by normalizeStyle, `font`
+  // already looked up (fonts.js). Only the named clips change: a text material they share with a clip that is not named is copied
+  // once for the named ones. dryRun changes nothing (it works on a copy). Several clips are all-or-nothing.
+  styleText(segmentIds, style, { font, dryRun = false } = {}) {
+    if (!Array.isArray(segmentIds) || !segmentIds.length) throw new Error('segmentIds must be a list with at least one clip');
+    if (segmentIds.length > 500 || segmentIds.some(x => typeof x !== 'string')) throw new Error('segmentIds must be at most 500 clip IDs (strings)');
+    if (new Set(segmentIds).size !== segmentIds.length) throw new Error('segmentIds lists a clip more than once');
+    const st = normalizeStyle(style);
+    if (st.font !== undefined && !font) throw new Error('style.font needs the font to be looked up first (use the capcut_style_text tool)');
+    const content = dryRun ? clone(this.content) : this.content;
+    const segs = segmentIds.map(id => locate(content, id).seg), sel = new Set(segmentIds);
+    const parsed = segs.map(seg => {
+      const { m, c } = textOf(content, seg);
+      if (Array.isArray(m.combo_info?.text_templates) && m.combo_info.text_templates.length) throw new Error(`segment ${seg.id} is a text template; its look belongs to the template`);
+      return { seg, m, c };
+    });
+    const byMat = new Map();
+    for (const p of parsed) (byMat.get(p.m.id) || byMat.set(p.m.id, []).get(p.m.id)).push(p);
+    const out = new Map();
+    for (const [id, group] of byMat) {
+      const orig = group[0].m, work = clone(orig), c = JSON.parse(work.content);
+      applyStyle(work, c, st, font, group[0].seg.id);
+      const changed = !looseEqual([{ ...orig, content: 0, base_content: 0 }, JSON.parse(orig.content)], [{ ...work, content: 0, base_content: 0 }, c]);
+      let copied = false;
+      if (changed) {
+        const wasBase = typeof orig.base_content === 'string' && orig.base_content !== '' && orig.base_content === orig.content;
+        work.content = JSON.stringify(c); if (wasBase) work.base_content = work.content;
+        if (findReferences(content, id).some(r => !(r.kind === 'clip-main' && sel.has(r.segmentId)))) {   // also used by a clip that was not named: the named ones get a copy
+          work.id = idMaker(content)(); copied = true;
+          (content.materials.texts = content.materials.texts || []).push(work);
+          for (const p of group) p.seg.material_id = work.id;
+        } else Object.assign(orig, work);
+      }
+      for (const p of group) out.set(p.seg.id, { segmentId: p.seg.id, changed, ...(copied && { ownCopyMade: true }), text: cut(p.c.text, 60) });
+    }
+    const segments = segmentIds.map(id => out.get(id));
+    return { dryRun: !!dryRun, changed: segments.some(x => x.changed), style: { ...st, ...(font && { font: font.name }) }, ...(font?.partial && { fontMatched: `"${font.asked}" was not an exact font name; matched "${font.partial}"` }), segments, ...(segments.some(x => x.ownCopyMade) && { note: 'a text shared with a clip that was not named was copied, so only the named clips changed' }) };
   }
 
   // ---------- edit the words of a text clip ----------

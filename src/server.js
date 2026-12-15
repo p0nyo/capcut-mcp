@@ -8,6 +8,8 @@ import { z } from 'zod';
 import path from 'path';
 import { CapCutDraft, ASSET_TYPES as USED_TYPES, usedAssets, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
+import { resolveFont } from './fonts.js';
+import { normalizeStyle } from './textstyle.js';
 import { searchAssets, cleanupNow, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
@@ -144,11 +146,27 @@ s.tool('capcut_add_audio', 'Add an audio clip at a time on a track.',
   { draft: z.string(), ...tlArg, file: z.string(), ...placeOpts },
   wrap(async (a) => edit(a, 'add_audio', d => d.addAudio(a.file, optsFrom(a)))));
 
-s.tool('capcut_add_text', 'Add a text overlay. Requires a text template (a draft with a text layer; see CAPCUT_TEMPLATE_DRAFT).',
+const STYLE_DOC = 'style: { font?, size?, bold?, italic?, color?, letterSpacing?, lineSpacing?, outline?, background? }. font: a name (an installed font, or a font CapCut downloaded: see capcut_search_assets type font) or an absolute .ttf/.otf/.ttc path; size 1-500; color "#rrggbb"; letterSpacing and lineSpacing -1..1 in the units CapCut stores; outline { color?, width? (0-0.5) } or null to switch it off; background { color?, alpha? (0-1) } or null to switch it off. Unknown keys, and underline, opacity, alignment, lineWidth, shadow and glow (no real example to copy the format from), are refused.';
+const styleArg = z.record(z.string(), z.any()).describe(STYLE_DOC);
+// check the style and look the font up (async) before any session edit
+const prepareStyle = async style => { const st = normalizeStyle(style); return { st, font: st.font !== undefined ? await resolveFont(st.font) : undefined }; };
+
+s.tool('capcut_add_text', 'Add a text overlay. Requires a text template (a draft with a text layer; see CAPCUT_TEMPLATE_DRAFT). The optional style (same as capcut_style_text) sets the look in one go; it wins over fontSize and color.',
   { draft: z.string(), ...tlArg, text: z.string(), atSec: z.number(), durSec: z.number().optional(),
-    fontSize: z.number().optional(), color: z.string().optional().describe('hex e.g. #ffffff'),
+    fontSize: z.number().optional(), color: z.string().optional().describe('hex e.g. #ffffff'), style: styleArg.optional(),
     posX: z.number().optional(), posY: z.number().optional(), trackIndex: z.number().int().optional() },
-  wrap(async (a) => edit(a, 'add_text', d => d.addText(a.text, { atUs: sec(a.atSec), durUs: sec(a.durSec), fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY, trackIndex: a.trackIndex }))));
+  wrap(async (a) => {
+    const p = a.style !== undefined ? await prepareStyle(a.style) : null;
+    return edit(a, 'add_text', d => d.addText(a.text, { atUs: sec(a.atSec), durUs: sec(a.durSec), fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY, trackIndex: a.trackIndex, ...(p && { style: p.st, font: p.font }) }));
+  }));
+
+s.tool('capcut_style_text', 'Set the look of whole text clips: font, size, bold, italic, colour, letter and line spacing, outline and background (not part of a text: that is a later tool). ' + STYLE_DOC + ' A missing font gives an error that lists what was searched. Only the named clips change: a text material shared with a clip that is not named is copied first. Settings are kept in step in the text material and in every style range of its content. Refuses a clip that is not text or is a text template, and a text effect when setting a colour; nothing changes then (several clips are all or nothing). dryRun: true shows what would change and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back.',
+  { draft: z.string(), ...tlArg, segmentIds: z.array(z.string()).min(1).max(500).describe('the text clips (see capcut_read_timeline)'), style: styleArg, dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const p = await prepareStyle(a.style);
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.styleText(a.segmentIds, p.st, { font: p.font, dryRun: true }) };   // a read: no session is opened
+    return edit(a, 'style_text', d => ({ draft: a.draft, ...d.styleText(a.segmentIds, p.st, { font: p.font }) }));
+  }));
 
 s.tool('capcut_add_track', 'Add a new track (video | audio | text | sticker).',
   { draft: z.string(), ...tlArg, type: z.enum(['video', 'audio', 'text', 'sticker']).optional(), name: z.string().optional() },
