@@ -7,7 +7,7 @@ import { US, blankContent, sampleContent } from './helpers/fixtures.js';
 
 const draft = 'Sample';
 const TOOLS = ['add_audio', 'add_image', 'add_text', 'add_track', 'add_video', 'clone_draft', 'delete_segment', 'discard', 'list_drafts', 'list_timelines',
-  'move_segment', 'raw_patch', 'read_timeline', 'save', 'set_props', 'split_segment', 'trim_segment', 'validate'];
+  'move_segment', 'raw_patch', 'read_segment', 'read_timeline', 'save', 'set_props', 'split_segment', 'trim_segment', 'validate'];
 
 // after adding clips: everything that was there before is still there, unchanged, and nothing unused was added
 function assertOnlyAdded(before, after) {

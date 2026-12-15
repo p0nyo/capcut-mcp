@@ -128,7 +128,7 @@ describe('project names', () => {
     const w = await setup(t);
     const disk = w.disk(), segmentId = 'SEG-VIDEO', atSec = 1;
     const calls = {
-      read_timeline: {}, add_video: { file: media.video, atSec }, add_image: { file: media.image, atSec }, add_audio: { file: media.audio, atSec },
+      read_timeline: {}, read_segment: { segmentId }, add_video: { file: media.video, atSec }, add_image: { file: media.image, atSec }, add_audio: { file: media.audio, atSec },
       add_text: { text: 'x', atSec }, add_track: {}, move_segment: { segmentId, atSec }, trim_segment: { segmentId }, split_segment: { segmentId, atSec },
       delete_segment: { segmentId }, set_props: { segmentId }, raw_patch: { patch: {} }, validate: {}, save: {},
     };

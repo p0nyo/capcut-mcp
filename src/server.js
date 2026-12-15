@@ -35,8 +35,21 @@ const s = new McpServer({ name: 'capcut', version: '0.1.0' });
 
 s.tool('capcut_list_drafts', `List CapCut drafts in ${DRAFTS_DIR} with duration and lock status.`, {}, wrap(async () => ({ draftsDir: DRAFTS_DIR, drafts: listDrafts() })));
 
-s.tool('capcut_read_timeline', 'Read a draft: canvas, fps, tracks and every segment (id, media, times, layer). Read-only.',
-  { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => new CapCutDraft(draft, timeline).timeline()));
+// Reading never opens a session or changes anything. If a session for this project and timeline holds unsaved edits,
+// the read comes from it and says so; otherwise it comes from disk, so it also sees changes made outside.
+const view = (draft, timeline) => {
+  const live = open.get(keyOf(draft, timeline));
+  return live && live.hasUnsavedEdits() ? { d: live, unsaved: true } : { d: new CapCutDraft(draft, timeline), unsaved: false };
+};
+const UNSAVED_NOTE = 'This shows unsaved edits from the current session; call capcut_save to keep them or capcut_discard to drop them.';
+
+s.tool('capcut_read_timeline', 'Read a draft: canvas, fps, tracks and every segment (id, media, times, layer). Read-only. Includes unsaved session edits (unsavedEdits: true). detail "summary" (default) adds only what is set: text, speed, volume, keyframe count, notable extras. detail "full" lists everything for every clip; use capcut_read_segment for one clip.',
+  { draft: z.string(), ...tlArg, detail: z.enum(['summary', 'full']).optional() },
+  wrap(async ({ draft, timeline, detail }) => { const { d, unsaved } = view(draft, timeline); const r = d.timeline({ detail }); return unsaved ? { ...r, unsavedEdits: true, unsavedNote: UNSAVED_NOTE } : r; }));
+
+s.tool('capcut_read_segment', 'Read everything about one clip: times, track, media, speed, volume, transform, keyframes, text and style, and every extra (effects, animations, fades, masks ...; unknown kinds are listed by key and type). Read-only. Includes unsaved session edits (unsavedEdits: true).',
+  { draft: z.string(), ...tlArg, segmentId: z.string() },
+  wrap(async ({ draft, timeline, segmentId }) => { const { d, unsaved } = view(draft, timeline); const segment = d.segment(segmentId); return { draft, ...(d.tl.explicit && { timeline: { id: d.tl.id ?? d.content.id, name: d.tl.name ?? (d.content.name || draft), main: d.tl.main } }), ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), segment }; }));
 
 s.tool('capcut_list_timelines', 'List the timelines of a draft (id, name, which is main, length). Only the main timeline is mirrored at project level; others are edited in place.',
   { draft: z.string() }, wrap(async ({ draft }) => listTimelines(draft)));

@@ -83,11 +83,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Changing a shared extra on one clip leaves the other clip alone, and removal leaves no orphaned data.
   - Result: 2026-12-16. Built, tested (129 tests) and reviewed twice. Helpers in `src/core.js`: `clipExtras`, `danglingExtraRefs`, `attachExtra`, `replaceExtra` (copies before changing anything another clip uses), `removeExtra`, `deleteMaterialIfUnreferenced`, `findReferences`, `unreferencedMaterials` and `copyExtras(source, ids, target, mk)`, with matching `CapCutDraft` methods except `copyExtras`. Checked against 13 real projects: no false orphans, and the embedded audio-fade copy CapCut keeps inside a video's own data is treated as the clip's own. Existing tools produce identical files, except a split of a clip that lists the same extra twice now makes one copy instead of two. Nothing for Treyson to check in CapCut.
 
-- [ ] **CC-005 · Full clip details** · Size M · Evidence A · Needs CC-002
+- [x] **CC-005 · Full clip details** · Size M · Evidence A · Needs CC-002
   - Tool: `read_timeline(draft, detail)`; new `read_segment(draft, segmentId)`
   - Scope: Show text content and style, effects, animations, fades, speed, volume, transforms and keyframes. Include unsaved edits and say so.
   - Out of scope: Editing. Summary output stays short by default.
   - Done when: Every kind of extra in the test projects is reported, and unknown kinds are listed by name, not hidden.
+  - Result: 2026-12-16. Built, tested (153 tests) and reviewed twice. `read_timeline` has `detail` (`summary` default, or `full`); new `read_segment`. Reads include unsaved edits and say so (`unsavedEdits`), never create a session or write anything. Default output for plain clips is unchanged except text clips now show their `text`. Dry run over all 35 timeline files in the real projects: 2108 clips, 0 errors; the only unknown extra kind is `drafts/combination` (compound clips), listed by name. Unverified against real data (none in the projects): speed `mode` and `curve_speed`, `reverse`, `common_mask`; the README says so. Nothing for Treyson to check in CapCut.
 
 - [ ] **CC-006 · Undo and backups** · Size M · Evidence A · Needs CC-002
   - Tool: `undo(draft)`, `list_backups(draft)`, `restore_backup(draft, backup)`

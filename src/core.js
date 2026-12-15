@@ -211,7 +211,7 @@ function idMaker(content) {
   return () => { let id; do id = uid(); while (used.has(id)); used.add(id); return id; };
 }
 function locate(content, clipOrId) {
-  for (const [ti, tr] of (content.tracks || []).entries()) for (const [si, seg] of (tr.segments || []).entries()) if (typeof clipOrId === 'string' ? seg.id === clipOrId : seg === clipOrId) return { ti, si, seg };
+  for (const [ti, tr] of (content.tracks || []).entries()) for (const [si, seg] of (tr?.segments || []).entries()) if (seg && (typeof clipOrId === 'string' ? seg.id === clipOrId : seg === clipOrId)) return { ti, si, seg };
   throw new Error(`segment not found: ${typeof clipOrId === 'string' ? clipOrId : clipOrId && clipOrId.id}`);
 }
 // the clip's extra_material_refs, or [] when it has none; anything else is refused
@@ -375,6 +375,152 @@ function capcutRunning() {
   catch { return false; }
 }
 
+// ---- reading a clip in detail ----
+// Used by read_timeline (detail "summary" or "full") and read_segment. Pure: reads parsed content, changes nothing.
+// Times are seconds (3 decimals); keyframe times are relative to the start of the clip.
+const sec3 = v => (typeof v === 'number' && isFinite(v) ? +(v / US).toFixed(3) : null);
+const cut = (s, n) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n)}... (${s.length} characters)` : s);
+const baseName = p => (typeof p === 'string' ? p.split(/[\\/]/).pop() : undefined);
+const hex = c => (Array.isArray(c) && c.length >= 3 && c.every(n => typeof n === 'number') ? '#' + c.slice(0, 3).map(n => Math.max(0, Math.min(255, Math.round(n * 255))).toString(16).padStart(2, '0')).join('') : undefined);
+const short = (s, n) => (typeof s === 'string' && s.length > n ? s.slice(0, n - 1) + '…' : s);   // names: cut with an ellipsis
+const objs = l => (Array.isArray(l) ? l.filter(isPlain) : []);   // list items that are objects; anything else is skipped
+const prune = o => { for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k]; return o; };
+// up to `max` plain values (numbers, booleans, short strings) of a material, so unfamiliar settings stay visible
+function scalars(m, skip = [], max = 8) {
+  const out = {};
+  for (const [k, v] of Object.entries(m || {})) {
+    if (Object.keys(out).length >= max) break;
+    if (['id', 'type', 'name', 'path', '__proto__', ...skip].includes(k)) continue;
+    if (typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v !== '' && v.length <= 40)) out[k] = v;
+  }
+  return out;
+}
+const mediaName = m => m && (m.material_name || m.name || baseName(m.path) || m.type);
+const TEXT_FIELDS = ['alignment', 'font_size', 'text_size', 'font_name', 'text_color', 'text_alpha', 'letter_spacing', 'line_spacing', 'line_max_width', 'bold_width', 'italic_degree', 'underline',
+  'has_shadow', 'shadow_color', 'shadow_alpha', 'border_color', 'border_width', 'background_color', 'background_alpha', 'background_style', 'typesetting'];
+
+function describeText(m, cap) {
+  const out = { type: m.type };
+  let c = null;
+  try { c = JSON.parse(m.content); } catch {}
+  if (c && typeof c === 'object') {
+    out.text = cut(typeof c.text === 'string' ? c.text : '', cap);
+    out.styles = objs(c.styles).slice(0, 20).map(s => prune({
+      range: Array.isArray(s.range) ? s.range : undefined, size: s.size, bold: s.bold || undefined, italic: s.italic || undefined, underline: s.underline || undefined,
+      color: hex(s.fill?.content?.solid?.color), font: baseName(s.font?.path) || s.font?.id || undefined,
+      stroke: objs(s.strokes).length ? prune({ color: hex(objs(s.strokes)[0].content?.solid?.color), width: objs(s.strokes)[0].width }) : undefined,
+    }));
+    if (objs(c.styles).length > 20) out.stylesTruncated = objs(c.styles).length;
+  } else out.text = null, out.note = 'text content is missing or not JSON';
+  const s = {};
+  for (const k of TEXT_FIELDS) if (m[k] !== undefined && m[k] !== '' && m[k] !== null && typeof m[k] !== 'object') s[k] = m[k];
+  const font = baseName(m.font_path); if (font) s.font = font;
+  if (Object.keys(s).length) out.settings = s;
+  return out;
+}
+
+// One extra as { kind, key, id, ... }. Kinds the code does not know get kind "unknown" with the materials key and type.
+const BORING = new Set(['speeds', 'canvases', 'beats', 'sound_channel_mappings', 'vocal_separations', 'loudnesses', 'material_colors', 'placeholder_infos']);
+const GENERIC = { hsl: 'hsl', audio_effects: 'audio_effect', beats: 'beats', sound_channel_mappings: 'sound_channel_mapping', vocal_separations: 'vocal_separation', loudnesses: 'loudness', material_colors: 'material_color', placeholder_infos: 'placeholder' };
+// `cap` is the longest name kept (summary 60, full 200); longer names end in an ellipsis
+const own = (o, k) => Object.hasOwn(o, k);
+function describeExtra({ id, key, material: m }, cap = 200) {
+  const base = prune({ id, key, type: m.type }), nm = short(m.name, cap);
+  switch (key) {
+    case 'speeds': {
+      const cs = m.curve_speed, e = { kind: 'speed', ...base, speed: m.speed };
+      if (m.mode !== undefined) e.mode = m.mode;
+      if (cs !== undefined && cs !== null && cs !== false) e.curveSpeed = isPlain(cs) ? prune({ name: short(cs.name, cap), points: Array.isArray(cs.speed_points) ? cs.speed_points.length : Array.isArray(cs.points) ? cs.points.length : undefined }) : cs;
+      return e;
+    }
+    case 'canvases': return { kind: 'canvas', ...base, settings: scalars(m) };
+    case 'material_animations': return { kind: 'animation', ...base, animations: objs(m.animations).slice(0, 10).map(a => prune({ type: short(a.type, cap), name: short(a.name, cap), durSec: sec3(a.duration) })) };
+    case 'audio_fades': return { kind: 'audio_fade', ...base, fadeInSec: sec3(m.fade_in_duration) ?? 0, fadeOutSec: sec3(m.fade_out_duration) ?? 0 };
+    case 'effects': case 'video_effects': return { kind: 'effect', ...base, name: nm, ...(m.value !== undefined && { value: m.value }),
+      ...(objs(m.adjust_params).length && { params: objs(m.adjust_params).slice(0, 10).map(p => prune({ name: short(p.name, cap), value: p.value })) }) };
+    case 'masks': case 'common_mask': return { kind: 'mask', ...base, name: nm, settings: { ...(m.resource_type && { resource_type: m.resource_type }), ...scalars(isPlain(m.config) ? m.config : {}, [], 8) } };
+    default:
+      if (own(GENERIC, key)) return { kind: GENERIC[key], ...base, ...(m.name && { name: nm }), settings: scalars(m) };
+      return prune({ kind: 'unknown', key, id, type: m.type, name: typeof m.name === 'string' ? short(m.name, cap) : undefined });
+  }
+}
+// short one-line form for the summary; undefined = not interesting enough for a short read
+function briefExtra(e, x) {
+  const k = x.key;
+  if (k === 'material_animations' && !e.animations.length) return undefined;
+  if (k === 'speeds') return e.curveSpeed !== undefined || e.mode ? `speed: ${e.curveSpeed !== undefined ? 'curve' : 'mode ' + e.mode}, ${e.speed}x` : undefined;
+  if (BORING.has(k)) return undefined;
+  switch (e.kind) {
+    case 'animation': return `animation: ${e.animations.map(a => `${a.type || '?'} ${a.name || ''}`.trim()).join(', ')}`;
+    case 'audio_fade': return `audio_fade: in ${e.fadeInSec}s, out ${e.fadeOutSec}s`;
+    case 'effect': return `effect: ${e.name || e.type || '?'}`;
+    case 'mask': return `mask: ${e.name || e.type || '?'}`;
+    case 'unknown': return `unknown: ${short(k, 60)}/${short(typeof e.type === 'string' ? e.type : '?', 60)}`;
+    default: return `${e.kind}${e.name ? ': ' + e.name : ''}`;
+  }
+}
+
+// every keyframe of a clip, grouped by property: [{ property, points: [{ atSec, value, curve? }] }]
+function describeKeyframes(seg) {
+  return objs(seg.common_keyframes).map(g => {
+    const pts = objs(g.keyframe_list).map(p => prune({
+      atSec: sec3(p.time_offset), value: Array.isArray(p.values) && p.values.length === 1 ? p.values[0] : p.values, curve: p.curveType || undefined,
+    })).sort((a, b) => (a.atSec ?? 0) - (b.atSec ?? 0));
+    const out = { property: String(g.property_type ?? 'unknown').replace(/^KFType/, ''), points: pts.slice(0, 100) };
+    if (pts.length > 100) out.pointsTotal = pts.length;
+    return out;
+  });
+}
+
+// What a clip is, in one object. mode "summary" is short (the old fields plus a few that matter only when set);
+// "full" lists everything for one clip. `loc` is { ti, seg } from locate().
+function describeClip(content, { ti, seg }, mode) {
+  const full = mode === 'full', tr = content.tracks[ti];
+  const [matKey, m] = findMat(content, seg.material_id);
+  const tr0 = seg.target_timerange || { start: 0, duration: 0 }, src = seg.source_timerange;
+  let extras = [], dangling = [], extrasError;
+  try { extras = clipExtras(content, seg); dangling = danglingExtraRefs(content, seg); } catch { extrasError = 'extra_material_refs is not a list'; }   // a damaged list must not stop a read
+  extras = extras.map(x => ({ x, e: describeExtra(x, full ? 200 : 60) }));
+  const spd = extras.find(o => o.x.key === 'speeds');
+  const speed = typeof seg.speed === 'number' ? seg.speed : (typeof spd?.x.material.speed === 'number' ? spd.x.material.speed : 1);
+  const isText = matKey === 'texts' || m?.type === 'text';
+  const kfs = describeKeyframes(seg);
+  const o = {
+    id: seg.id, material: m ? mediaName(m) : null,
+    atSec: sec3(tr0.start), durSec: sec3(tr0.duration), srcStartSec: sec3(src?.start || 0), renderIndex: seg.render_index, trackRenderIndex: seg.track_render_index,
+  };
+  if (!full) {
+    if (isText && m) o.text = describeText(m, 60).text;
+    if (speed !== 1) o.speed = speed;
+    if (typeof seg.volume === 'number' && seg.volume !== 1) o.volume = seg.volume;
+    if (seg.visible === false) o.visible = false;
+    if (seg.reverse === true) o.reverse = true;
+    if (extrasError) o.extrasError = extrasError;
+    if (kfs.length) o.keyframes = kfs.reduce((n, g) => n + (g.pointsTotal || g.points.length), 0);
+    const brief = extras.map(({ x, e }) => briefExtra(e, x)).filter(Boolean);
+    if (brief.length) o.extras = brief;
+    if (dangling.length) o.missingExtras = dangling;
+    return o;
+  }
+  o.track = { index: ti, type: tr.type, name: tr.name };
+  o.endSec = sec3(tr0.start + tr0.duration);
+  if (src) o.srcDurSec = sec3(src.duration);
+  o.material = m ? prune({ key: matKey, id: m.id, type: m.type, name: mediaName(m), path: m.path, width: m.width, height: m.height, durSec: sec3(m.duration) }) : null;
+  o.materialMissing = m ? undefined : seg.material_id;
+  o.speed = speed;
+  o.volume = typeof seg.volume === 'number' ? seg.volume : null;
+  o.visible = seg.visible !== false;
+  if (seg.reverse === true) o.reverse = true;
+  if (extrasError) o.extrasError = extrasError;
+  const c = seg.clip;
+  o.clip = c && typeof c === 'object' ? { posX: c.transform?.x, posY: c.transform?.y, scaleX: c.scale?.x, scaleY: c.scale?.y, rotation: c.rotation, opacity: c.alpha, flipH: !!c.flip?.horizontal, flipV: !!c.flip?.vertical } : null;
+  if (isText && m) o.text = describeText(m, 500);
+  o.keyframes = kfs;
+  o.extras = extras.map(({ e }) => e);
+  if (dangling.length) o.missingExtras = dangling;
+  return prune(o);
+}
+
 export class CapCutDraft {
   constructor(name, timeline) {
     this.name = checkName(name);
@@ -416,24 +562,23 @@ export class CapCutDraft {
   _nextRender() { let m = -1; for (const tr of this.content.tracks) for (const s of (tr.segments || [])) if ((s.render_index || 0) > m) m = s.render_index; return m + 1; }
 
   // ---------- read ----------
-  timeline() {
+  // true when the session holds changes that are not on disk yet
+  hasUnsavedEdits() { return JSON.stringify(this.content) !== JSON.stringify(JSON.parse(this.raw)); }
+  // detail: "summary" (short, the default) or "full" (everything describeClip knows about every clip)
+  timeline({ detail = 'summary' } = {}) {
+    if (detail !== 'summary' && detail !== 'full') throw new Error(`detail must be "summary" or "full", not ${JSON.stringify(detail)}`);
     const c = this.content;
     return {
       name: this.name, ...(this.tl.explicit && { timeline: { id: this.tl.id ?? c.id, name: this.tl.name ?? (c.name || this.name), main: this.tl.main } }), durationSec: +(c.duration / US).toFixed(3), fps: c.fps,
       canvas: c.canvas_config && { w: c.canvas_config.width, h: c.canvas_config.height, ratio: c.canvas_config.ratio },
       locked: fs.existsSync(path.join(this.dir, '.locked')), capcutRunning: capcutRunning(),
-      tracks: (c.tracks || []).map((tr, ti) => ({
-        index: ti, type: tr.type, name: tr.name, segments: (tr.segments || []).map(s => {
-          const [, m] = findMat(c, s.material_id);
-          return {
-            id: s.id, material: m ? (m.material_name || m.name || (m.path || '').split(/[\\/]/).pop() || m.type) : null,
-            atSec: +(s.target_timerange.start / US).toFixed(3), durSec: +(s.target_timerange.duration / US).toFixed(3),
-            srcStartSec: +((s.source_timerange?.start || 0) / US).toFixed(3), renderIndex: s.render_index, trackRenderIndex: s.track_render_index,
-          };
-        }),
-      })),
+      tracks: (c.tracks || []).flatMap((tr, ti) => !isPlain(tr) ? [] : [{
+        index: ti, type: tr.type, name: tr.name, segments: (Array.isArray(tr.segments) ? tr.segments : []).filter(isPlain).map(seg => describeClip(c, { ti, seg }, detail)),
+      }]),
     };
   }
+  // everything about one clip
+  segment(segId) { const { ti, seg } = locate(this.content, segId); return describeClip(this.content, { ti, seg }, 'full'); }
 
   // ---------- tracks ----------
   addTrack(type = 'video', name) {

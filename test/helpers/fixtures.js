@@ -61,6 +61,45 @@ export function sampleContent(media, id = MAIN_ID) {
   };
 }
 
+// sampleContent with the kinds of detail a real clip can carry, all invented: a moved, keyframed, sped-up video with an
+// effect, an animation, a mask and a kind of extra the code has never heard of; faded audio; styled text; a dangling reference.
+export function richContent(media, id = MAIN_ID) {
+  const c = sampleContent(media, id);
+  Object.assign(c.materials, {
+    effects: [{ id: 'FX-SHARP', type: 'sharpen', name: 'Invented Sharpen', value: 0.4, adjust_params: [{ name: 'strength', value: 0.4, default_value: 0.5 }] }],
+    masks: [{ id: 'MASK-1', type: 'mask', name: 'Invented Circle', resource_type: 'circle', config: { feather: 10, invert: false, rotation: 15, long_text: 'x'.repeat(200) } }],
+    audio_fades: [{ id: 'FADE-1', type: 'audio_fade', fade_in_duration: 0.5 * US, fade_out_duration: 1.25 * US }],
+    mystery_things: [{ id: 'MYST-1', type: 'sparkle_dust', name: 'Invented Dust', secret: { deep: 1 } }],
+    mystery_untyped: [{ id: 'MYST-2' }],
+  });
+  c.materials.material_animations = [
+    { id: 'ANIM-TEXT', type: 'sticker_animation', animations: [] },
+    { id: 'ANIM-VIDEO', type: 'sticker_animation', animations: [{ type: 'in', name: 'Invented Fade In', duration: 0.5 * US }, { type: 'out', name: 'Invented Zoom Out', duration: 0.3 * US }] },
+  ];
+  c.materials.speeds[0].speed = 2;
+  c.materials.texts[0] = {
+    id: 'MAT-TEXT', type: 'text', alignment: 1, font_size: 12, font_path: 'C:\\Fonts\\Invented Sans.ttf', border_width: 0.08, border_color: '#112233', has_shadow: true, background_alpha: 0,
+    content: JSON.stringify({ text: 'Hello there, this line is made up to be longer than sixty characters in total', styles: [
+      { range: [0, 5], size: 12, bold: true, italic: false, fill: { content: { solid: { color: [1, 0, 0.5] } } }, font: { id: 'F1', path: '/fonts/Invented Sans.ttf' }, strokes: [{ width: 0.1, content: { solid: { color: [0, 0, 0] } } }] },
+      { range: [5, 80], size: 9, fill: { content: { solid: { color: [1, 1, 1] } } } },
+    ] }),
+  };
+  const [video, image] = c.tracks[0].segments, audio = c.tracks[1].segments[0], text = c.tracks[2].segments[0];
+  Object.assign(video, {
+    speed: 2, volume: 0.5, clip: { alpha: 0.75, flip: { horizontal: true, vertical: false }, rotation: 15, scale: { x: 1.5, y: 1.25 }, transform: { x: 0.1, y: -0.2 } },
+    extra_material_refs: ['SPEED-VIDEO', 'CANVAS-VIDEO', 'FX-SHARP', 'ANIM-VIDEO', 'MASK-1', 'MYST-1', 'MYST-2', 'GONE-1'],
+    common_keyframes: [
+      { property_type: 'KFTypePositionX', keyframe_list: [{ time_offset: 1.5 * US, values: [0.3], curveType: 'Line' }, { time_offset: 0, values: [0], curveType: 'Line' }] },
+      { property_type: 'KFTypeScaleX', keyframe_list: [{ time_offset: 0, values: [1] }, { time_offset: 1 * US, values: [2] }] },
+      { property_type: 'KFTypeAlpha', keyframe_list: [] },
+    ],
+  });
+  image.clip = null; image.visible = false;
+  audio.extra_material_refs = ['SPEED-AUDIO', 'BEATS-AUDIO', 'FADE-1'];
+  text.extra_material_refs = ['ANIM-TEXT'];
+  return c;
+}
+
 // one empty video track and nothing to copy templates from
 export function blankContent(id = MAIN_ID) {
   return { id, name: '', fps: 30, duration: 0, canvas_config: { ratio: '16:9', width: 1920, height: 1080 }, materials: { videos: [] }, tracks: [track('TRACK-BLANK', 'video', [])] };
