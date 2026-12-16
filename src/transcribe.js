@@ -8,6 +8,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { SAFE_INPUT } from './ffsafe.js';
 import { resolveStored } from './media.js';
+import { graphemeEdges } from './textstyle.js';
 
 const US = 1e6;
 export const MAX_AUDIO_SEC = 3600, MAX_WORDS = 20000, MAX_JSON_BYTES = 20 * 1024 * 1024, MAX_WORD_CHARS = 100, MAX_STDERR = 4000;
@@ -132,6 +133,89 @@ export async function extractAudio(file, startUs, durUs, dir) {
   return { wav, durUs: Math.round((size - 44) / 32000 * US) };
 }
 
+// ---- silence ----
+// whisper places the first word at 0 when the audio starts with silence (and the words after it 1-2 s early), and times the word
+// after a long pause badly. So long silent stretches are cut out of the audio before whisper hears it, and the times are put back.
+export const SILENCE = { frameMs: 20, leadSec: 0.5, pauseSec: 1, leadPadSec: 0, padSec: 0.3, slackSec: 0.1, tailSec: 0.25, tailWordSec: 0.2, maxNoiseDb: -40 };
+export const NO_SILENCE_NOTE = 'the background sound is too loud to find silent stretches; if speech starts late or has long pauses, the word times may be early or late: check them';
+// 16-bit mono 16 kHz samples -> { keep: [{ from, to, at, on, off }] | null, loud }. All in samples: [from, to) is kept and lands at
+// `at` in the shortened audio; [on, off) is the part of it that is not silence. keep is null when nothing is worth cutting.
+export function findSilence(pcm, rate = 16000) {
+  const size = rate * SILENCE.frameMs / 1000, n = Math.floor(pcm.length / size);
+  const db = Array.from({ length: n }, (_, i) => {
+    let sum = 0; for (let k = i * size; k < (i + 1) * size; k++) sum += pcm[k] * pcm[k];
+    return sum ? 10 * Math.log10(sum / size / (32768 * 32768)) : -120;
+  });
+  if (!n) return { keep: null, loud: false };
+  const sorted = [...db].sort((a, b) => a - b), floor = sorted[Math.floor(n * 0.05)];
+  // The peak is the loudest frame: speech can be a tiny share of the file (a louder click only leaves the other caps in charge).
+  const peak = sorted[n - 1];
+  if (floor > SILENCE.maxNoiseDb) return { keep: null, loud: true };
+  const limit = Math.min(Math.max(floor + 10, -55), peak - 20, -35), pad = Math.round(SILENCE.padSec * rate);
+  const cuts = [];
+  for (let i = 0; i < n;) {
+    if (db[i] > limit) { i++; continue; }
+    let j = i; while (j < n && db[j] <= limit) j++;
+    const a = i * size, b = j === n ? pcm.length : j * size, lead = i === 0, tail = j === n;
+    if (lead && tail) return { keep: null, loud: false };   // nothing but quiet: leave it to whisper
+    if (b - a >= (lead ? SILENCE.leadSec : SILENCE.pauseSec) * rate) cuts.push({ a, b, from: lead ? 0 : a + pad, to: tail ? pcm.length : b - (lead ? Math.round(SILENCE.leadPadSec * rate) : pad) });
+    i = j;
+  }
+  if (!cuts.length) return { keep: null, loud: false };
+  const keep = []; let from = 0, on = 0, at = 0;
+  for (const c of [...cuts, { a: pcm.length, from: pcm.length }]) {
+    if (c.from > from) { keep.push({ from, to: c.from, at, on: Math.max(from, on), off: Math.min(c.from, c.a) }); at += c.from - from; }
+    from = c.to; on = c.b;
+  }
+  return { keep, loud: false };
+}
+// words timed on the shortened audio -> times on the audio as it was (both µs). A word belongs to the piece it starts in (one that
+// starts in the quiet tail of a piece belongs to the next), never starts long before that piece's sound and never runs past its end.
+export function restoreTimes(words, keep, rate = 16000) {
+  const us = x => x / rate * US, slack = SILENCE.slackSec * US;
+  const out = [];
+  let prev = -1; // the piece the previous word was put in
+  for (const [i, w] of words.entries()) {
+    let k = keep.findIndex(p => w.startUs < us(p.at + p.to - p.from));
+    if (k < 0) k = keep.length - 1;
+    const moved = !!keep[k + 1] && us(keep[k].from) + Math.max(0, w.startUs - us(keep[k].at)) >= us(keep[k].off); // timed past the sound
+    if (moved) k++;
+    // The recogniser often times the last word before a pause after it. It goes back unless it is clearly
+    // the first word after the pause: the previous word is punctuated, it runs well into the next sound,
+    // or (when it has no punctuation itself) the word after it starts and ends right there too.
+    const limit = k > 0 && us(keep[k].at + keep[k].on - keep[k].from) + SILENCE.tailSec * US;
+    if (k > 0 && prev === k - 1 && w.endUs <= limit && !/\p{P}$/u.test(words[i - 1].text)
+        && (/\p{P}$/u.test(w.text) || words[i + 1]?.endUs > limit)) {
+      const off = us(keep[k - 1].off), last = out[i - 1];
+      const start = Math.round(Math.max(last.startUs + 1000, off - SILENCE.tailWordSec * US));
+      last.endUs = Math.max(last.startUs + 1000, Math.min(last.endUs, start));
+      out.push({ ...w, startUs: start, endUs: Math.round(Math.max(off + slack, start + 1000)) });
+      continue;
+    }
+    const p = keep[k];
+    const start = moved ? us(p.on) : Math.max(us(p.from) + Math.max(0, w.startUs - us(p.at)), us(p.on) - slack);
+    const end = Math.min(us(p.from) + (w.endUs - us(p.at)), keep[k + 1] ? us(p.off) + slack : us(p.to));
+    out.push({ ...w, startUs: Math.round(start), endUs: Math.round(Math.max(end, start + 1000)) });
+    prev = k;
+  }
+  return out;
+}
+// cut the silent stretches out of the wav, in place (it is our temporary file). -> { keep, loud, durUs }
+function cutSilence(wav, rate = 16000) {
+  const b = fs.readFileSync(wav);
+  let at = 12; while (at + 8 <= b.length && b.toString('latin1', at, at + 4) !== 'data') at += 8 + b.readUInt32LE(at + 4) + (b.readUInt32LE(at + 4) & 1);
+  if (at + 8 > b.length) return { keep: null, loud: false };
+  const data = b.subarray(at + 8), pcm = new Int16Array(data.buffer.slice(data.byteOffset, data.byteOffset + (data.length & ~1)));
+  const r = findSilence(pcm, rate);
+  if (!r.keep) return r;
+  const body = Buffer.concat(r.keep.map(p => data.subarray(p.from * 2, p.to * 2)));
+  const head = Buffer.alloc(44);
+  head.write('RIFF', 0); head.writeUInt32LE(36 + body.length, 4); head.write('WAVEfmt ', 8); head.writeUInt32LE(16, 16); head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22);
+  head.writeUInt32LE(rate, 24); head.writeUInt32LE(rate * 2, 28); head.writeUInt16LE(2, 32); head.writeUInt16LE(16, 34); head.write('data', 36); head.writeUInt32LE(body.length, 40);
+  fs.writeFileSync(wav, Buffer.concat([head, body]));
+  return { ...r, durUs: Math.round(body.length / 2 / rate * US) };
+}
+
 // ---- whisper ----
 const CTRL = /[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁠-⁤⁦-⁯﻿￹-￻]/g;
 const capChars = (s, n) => (s.length <= n ? s : Array.from(s).slice(0, n).join(''));
@@ -180,9 +264,10 @@ export async function transcribeRange(file, startUs, durUs, { language, model } 
   try {
     const { wav, durUs: audioUs } = await extractAudio(file, startUs, durUs, dir);
     if (!wav) return { words: [], dropped: 0, model: m.name, language: lang, audioUs: 0 };
+    const quiet = cutSilence(wav), heardUs = quiet.keep ? quiet.durUs : audioUs;
     const base = path.join(dir, 'out');
     const args = ['-m', m.file, '-f', wav, '-l', lang, '-ml', '1', '-sow', '-oj', '-of', base, '-np', '-t', String(Math.max(1, Math.min(8, os.cpus().length - 1)))];
-    const over = Number(process.env.CAPCUT_WHISPER_TIMEOUT_SEC), timeoutMs = over > 0 ? over * 1000 : Math.min(30 * 60e3, 120e3 + 3 * (audioUs / 1000));
+    const over = Number(process.env.CAPCUT_WHISPER_TIMEOUT_SEC), timeoutMs = over > 0 ? over * 1000 : Math.min(30 * 60e3, 120e3 + 3 * (heardUs / 1000));
     let r; try { r = await run(cli, args, { timeoutMs }); } catch (e) { throw new Error(`speech recognition failed: ${e.message}`); }
     if (r.code !== 0) throw new Error(`whisper-cli failed (exit ${r.code ?? r.signal}): ${tail(r.stderr || r.stdout) || 'no message'}`);
     const out = `${base}.json`;
@@ -196,7 +281,9 @@ export async function transcribeRange(file, startUs, durUs, { language, model } 
         text = fs.readFileSync(fd, 'utf8');
       } finally { fs.closeSync(fd); }
     } catch (e) { throw new Error(e.code === 'ENOENT' ? 'whisper-cli finished but wrote no result (an unsupported whisper-cli version?)' : `cannot read the whisper-cli result: ${e.message}`); }
-    return { ...parseWhisperJson(text, { audioUs }), model: m.name, language: lang, audioUs };
+    const heard = parseWhisperJson(text, { audioUs: heardUs });
+    if (quiet.keep) heard.words = restoreTimes(heard.words, quiet.keep);
+    return { ...heard, model: m.name, language: lang, audioUs, ...(quiet.loud && { timingNote: NO_SILENCE_NOTE }) };
   } finally { dropTemp(dir); }
 }
 
@@ -250,20 +337,20 @@ const clen = s => Array.from(s).length;
 // words (timeline µs) -> [{ startUs, durUs, text }]. A caption ends when the next word would make it longer than maxChars or maxSec,
 // after a pause of pauseSec or more, after a sentence end, and after a comma once the caption is half full. No two captions overlap;
 // a very short caption is held up to minSec when the next one allows.
-export function groupWords(words, { maxChars = GROUP_DEFAULTS.maxChars, maxSec = GROUP_DEFAULTS.maxSec, pauseSec = GROUP_DEFAULTS.pauseSec, minSec = GROUP_DEFAULTS.minSec } = {}) {
+export function groupWords(words, { maxChars = GROUP_DEFAULTS.maxChars, maxSec = GROUP_DEFAULTS.maxSec, pauseSec = GROUP_DEFAULTS.pauseSec, minSec = GROUP_DEFAULTS.minSec, join = a => a.join(' '), withWords = false } = {}) {
   if (!Number.isInteger(maxChars) || maxChars < 5 || maxChars > 200) throw new Error('maxChars must be a whole number from 5 to 200');
   if (!(maxSec >= 0.5 && maxSec <= 30)) throw new Error('maxSec must be from 0.5 to 30 seconds');
   const maxUs = maxSec * US, pauseUs = pauseSec * US, caps = [];
   let cur = null;
-  const flush = () => { if (cur) { caps.push({ startUs: cur.startUs, endUs: cur.endUs, text: cur.words.join(' ') }); cur = null; } };
+  const flush = () => { if (cur) { caps.push({ startUs: cur.startUs, endUs: cur.endUs, text: join(cur.words), ...(withWords && { items: cur.items }) }); cur = null; } };
   for (const w of words) {
     if (cur) {
-      const joined = clen(cur.words.join(' ')) + 1 + clen(w.text);
+      const joined = clen(join([...cur.words, w.text]));
       if (w.startUs - cur.endUs >= pauseUs || joined > maxChars || w.endUs - cur.startUs > maxUs) flush();
     }
-    if (!cur) cur = { startUs: w.startUs, endUs: w.endUs, words: [w.text] };
-    else { cur.words.push(w.text); cur.endUs = Math.max(cur.endUs, w.endUs); }
-    const len = clen(cur.words.join(' '));
+    if (!cur) cur = { startUs: w.startUs, endUs: w.endUs, words: [w.text], items: [w] };
+    else { cur.words.push(w.text); cur.items.push(w); cur.endUs = Math.max(cur.endUs, w.endUs); }
+    const len = clen(join(cur.words));
     if (SENTENCE_END.test(w.text) || (SOFT_END.test(w.text) && len >= maxChars / 2)) flush();
   }
   flush();
@@ -272,8 +359,56 @@ export function groupWords(words, { maxChars = GROUP_DEFAULTS.maxChars, maxSec =
     let end = c.endUs;
     if (end - c.startUs < minSec * US) end = Math.min(c.startUs + minSec * US, next ? next.startUs : Infinity);
     if (next && end > next.startUs) end = next.startUs;
-    return { startUs: c.startUs, durUs: Math.max(1, Math.round(end - c.startUs)), text: c.text };
+    return { startUs: c.startUs, durUs: Math.max(1, Math.round(end - c.startUs)), text: c.text, ...(withWords && { items: c.items }) };
   });
+}
+
+// ---- word by word (CC-090) ----
+// Scripts written without spaces between words: no space is put between two of their characters.
+const NO_SPACE = '[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}\\p{sc=Lao}\\p{sc=Khmer}\\p{sc=Myanmar}\\u3000-\\u303f\\uff01-\\uff60ー]';
+const ENDS_NO_SPACE = new RegExp(`${NO_SPACE}\\p{M}*$`, 'u'), STARTS_NO_SPACE = new RegExp(`^${NO_SPACE}`, 'u');
+const gapBetween = (a, b) => (ENDS_NO_SPACE.test(a) && STARTS_NO_SPACE.test(b) ? '' : ' ');
+export const joinWords = list => list.reduce((s, w, i) => (i ? s + gapBetween(list[i - 1], w) + w : w), '');
+export const WORD_MIN_US = 100000, LINE_GAP_US = 200000;
+
+// words (timeline µs, one clip) -> one caption per word. mode "word": the text is the word; mode "highlight": the text is the whole
+// line and `range` ([start, end) in code points, on grapheme edges) is the current word. Lines are those of groupWords. Within a line
+// each caption ends exactly where the next begins, and a gap under LINE_GAP_US between lines is closed, so nothing flickers. A word
+// lasts at least one frame and WORD_MIN_US (less only when the clip has no room), so a later word can start a little after it was heard.
+// -> { cues: [{ startUs, durUs, text, range? }], lines }
+export function wordCues(words, { mode, fps = 30, endUs = Infinity, maxChars, maxSec } = {}) {
+  const list = [];
+  for (const w of words) {
+    const prev = list[list.length - 1];
+    if (prev && /^\p{M}/u.test(w.text)) { prev.text += w.text; prev.endUs = Math.max(prev.endUs, w.endUs); }   // a split-off accent or vowel mark
+    else list.push({ ...w });
+  }
+  const n = list.length, first = n ? list.reduce((a, w) => Math.min(a, w.startUs), Infinity) : 0;   // the earliest, should they come out of order
+  const step = Math.max(1, Math.min(Math.max(Math.ceil(US / (fps > 0 ? fps : 30)), WORD_MIN_US), Math.floor((endUs - first) / n)));
+  for (let i = 1; i < n; i++) list[i].startUs = Math.max(list[i].startUs, list[i - 1].startUs + step);
+  for (let i = n - 1, limit = endUs; i >= 0; i--) limit = list[i].startUs = Math.max(first + i * step, Math.min(list[i].startUs, limit - step));
+  for (const w of list) w.endUs = Math.max(w.startUs + step, Math.min(w.endUs, endUs));
+  const lines = groupWords(list, { maxChars, maxSec, join: joinWords, withWords: true });
+  const cues = [];
+  lines.forEach((line, li) => {
+    const next = lines[li + 1];
+    let lineEnd = line.startUs + line.durUs;
+    if (next && next.startUs - lineEnd < LINE_GAP_US) lineEnd = next.startUs;
+    lineEnd = Math.max(line.items.at(-1).startUs + step, Math.min(lineEnd, endUs));   // the hold of a short line never passes the end of the clip
+    const edges = mode === 'highlight' ? [...graphemeEdges(line.text)] : null;
+    let at = 0;
+    line.items.forEach((w, i) => {
+      const startUs = w.startUs, stop = i + 1 < line.items.length ? line.items[i + 1].startUs : lineEnd;
+      const cue = { startUs, durUs: Math.max(1, stop - startUs), text: mode === 'highlight' ? line.text : w.text };
+      if (edges) {
+        if (i) at += clen(gapBetween(line.items[i - 1].text, w.text));
+        const a = at, b = at += clen(w.text);
+        cue.range = [edges.findLast(x => x <= a), edges.find(x => x >= b)];
+      }
+      cues.push(cue);
+    });
+  });
+  return { cues, lines: lines.length };
 }
 
 // ---- the whole job for one clip ----
@@ -281,5 +416,5 @@ export function groupWords(words, { maxChars = GROUP_DEFAULTS.maxChars, maxSec =
 export async function transcribeClip(clip, { language, model } = {}) {
   const r = await transcribeRange(clip.file, clip.srcStartUs, clip.srcDurUs, { language, model });
   const m = mapWords(r.words, clip);
-  return { words: m.words, model: r.model, language: r.language, dropped: r.dropped, outside: m.outside };
+  return { words: m.words, model: r.model, language: r.language, dropped: r.dropped, outside: m.outside, timingNote: r.timingNote };
 }

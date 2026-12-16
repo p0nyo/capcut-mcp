@@ -14,7 +14,7 @@ import { findMaskShape, MASK_SHAPE_NAMES } from './mask.js';
 import { normalizeStyle, normalizeRangeStyle } from './textstyle.js';
 import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './textpresets.js';
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
-import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
+import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, wordCues, LINE_GAP_US, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
 import { installModel, MODELS } from './modelinstall.js';
 import { restrictedReason, paramsOfMaterial } from './effects.js';
 import { projectAssets, projectFill, folderFill, textEffectMaterial } from './textfx.js';
@@ -269,7 +269,7 @@ const sec3 = us => +(us / US).toFixed(3);
 const LOCAL_NOTE = 'The speech is recognised on this Mac by the installed whisper-cli (whisper.cpp); no audio is sent anywhere and nothing is downloaded by this tool.';
 const speechArgs = { language: z.string().max(8).optional().describe('"en", "de", ... or "auto"; default "en" for an English-only model, otherwise auto-detect'), model: z.string().max(40).optional().describe('speech model name such as "base.en" (default: the best one already on disk)') };
 
-s.tool('capcut_transcribe', `Turn speech into words with times. Give either a media file (absolute path; startSec/durSec pick a part, at most ${MAX_AUDIO_SEC / 60} minutes) or a clip of a draft (draft + segmentId). For a clip the times are TIMELINE seconds: the clip's source in-point (trim) and its speed are taken into account (timeline = clip start + (time in the source - source in-point) / speed), and speech outside the trimmed part is dropped. For a file the times are seconds in that file. Returns the words, short caption-sized segments (maxChars, maxSec as in capcut_auto_caption) and the plain text. Silent audio gives zero words, not an error. Changes nothing (no project, no media). ${LOCAL_NOTE} Without a speech model on disk it says so and points at capcut_install_whisper_model.`,
+s.tool('capcut_transcribe', `Turn speech into words with times. Give either a media file (absolute path; startSec/durSec pick a part, at most ${MAX_AUDIO_SEC / 60} minutes) or a clip of a draft (draft + segmentId). For a clip the times are TIMELINE seconds: the clip's source in-point (trim) and its speed are taken into account (timeline = clip start + (time in the source - source in-point) / speed), and speech outside the trimmed part is dropped. For a file the times are seconds in that file. Returns the words, short caption-sized segments (maxChars, maxSec as in capcut_auto_caption) and the plain text. Long silent stretches are skipped before recognition so that they do not shift the times; timingNote says when the background is too loud for that. Word times are approximate (usually within a few tenths of a second, now and then about 1 s; a word next to a long pause can land on the wrong side of it). Silent audio gives zero words, not an error. Changes nothing (no project, no media). ${LOCAL_NOTE} Without a speech model on disk it says so and points at capcut_install_whisper_model.`,
   { file: z.string().optional().describe('absolute path of an audio or video file'), startSec: z.number().min(0).optional(), durSec: z.number().positive().optional(),
     draft: z.string().optional(), ...tlArg, segmentId: z.string().optional(), ...speechArgs,
     maxChars: z.number().int().min(5).max(200).optional(), maxSec: z.number().min(0.5).max(30).optional() },
@@ -291,20 +291,24 @@ s.tool('capcut_transcribe', `Turn speech into words with times. Give either a me
     }
     const segs = groupWords(words, { maxChars: a.maxChars, maxSec: a.maxSec });
     const LIMIT = 3000;
-    return { ...scope, model: r.model, language: r.language, words: words.length, ...(r.dropped && { badEntriesDropped: r.dropped }),
+    return { ...scope, model: r.model, language: r.language, ...(r.timingNote && { timingNote: r.timingNote }), words: words.length, ...(r.dropped && { badEntriesDropped: r.dropped }),
       text: words.map(w => w.text).join(' '),
       segments: segs.slice(0, 500).map(c => ({ startSec: sec3(c.startUs), endSec: sec3(c.startUs + c.durUs), text: c.text })), ...(segs.length > 500 && { segmentsTruncated: true }),
       wordList: words.slice(0, LIMIT).map(w => ({ text: w.text, startSec: sec3(w.startUs), endSec: sec3(w.endUs) })), ...(words.length > LIMIT && { wordListTruncated: true }),
       ...(words.length === 0 && { message: 'no speech was found (the audio is silent or has no recognisable words)' }) };
   }));
 
-s.tool('capcut_auto_caption', `Make captions from the speech of a clip (segmentId) or of every video/audio clip on a track (trackIndex), and add them as text clips the same way capcut_import_captions does (same text track, style options, overlap and track rules, one undo step). The clip's audio is read from its media from the source in-point on, at the clip's own speed: words are placed at timeline = clip start + (time in the source - source in-point) / speed, and words outside the trimmed part are dropped. Words are grouped into short captions: a caption ends at maxChars (default ${GROUP_DEFAULTS.maxChars}), maxSec (default ${GROUP_DEFAULTS.maxSec}), a pause of ${GROUP_DEFAULTS.pauseSec} s or more, a sentence end, or a comma when half full. No speech gives zero captions and no change (not an error). dryRun: true lists the captions and changes nothing. Refuses a still image, a clip without audio, a speed curve, a reversed clip, missing or damaged media. ${LOCAL_NOTE} Without a speech model it says so and points at capcut_install_whisper_model. All or nothing; capcut_undo removes all of it; capcut_save keeps it.`,
+s.tool('capcut_auto_caption', `Make captions from the speech of a clip (segmentId) or of every video/audio clip on a track (trackIndex), and add them as text clips the same way capcut_import_captions does (same text track, style options, overlap and track rules, one undo step). The clip's audio is read from its media from the source in-point on, at the clip's own speed: words are placed at timeline = clip start + (time in the source - source in-point) / speed, and words outside the trimmed part are dropped. Words are grouped into short captions: a caption ends at maxChars (default ${GROUP_DEFAULTS.maxChars}), maxSec (default ${GROUP_DEFAULTS.maxSec}), a pause of ${GROUP_DEFAULTS.pauseSec} s or more, a sentence end, or a comma when half full. Long silent stretches are skipped before recognition so that they do not shift the times; timingNote says when the background is too loud for that. No speech gives zero captions and no change (not an error). mode "word" shows one word at a time, mode "highlight" shows the whole line with the current word highlighted (one caption per word in both; lines are grouped as above, captions within a line follow each other with no gap, each lasts at least 0.1 s; at most ${MAX_CUES} captions; word times come from the speech recogniser: usually within a few tenths of a second, now and then about 1 s off, and a word next to a long pause can land on the wrong side of it, so play it to check). The highlight is UNVERIFIED in CapCut. dryRun: true lists the captions and changes nothing. Refuses a still image, a clip without audio, a speed curve, a reversed clip, missing or damaged media. ${LOCAL_NOTE} Without a speech model it says so and points at capcut_install_whisper_model. All or nothing; capcut_undo removes all of it; capcut_save keeps it.`,
   { draft: z.string(), ...tlArg, segmentId: z.string().optional(), trackIndex: z.number().int().min(0).optional().describe('a video or audio track: every clip on it is captioned'), ...speechArgs,
     maxChars: z.number().int().min(5).max(200).optional(), maxSec: z.number().min(0.5).max(30).optional(), dryRun: z.boolean().optional(),
+    mode: z.enum(['line', 'word', 'highlight']).optional().describe('default "line": short captions; "word": one word at a time; "highlight": the line with the current word highlighted'),
+    highlight: styleArg.optional().describe('mode "highlight" only: the look of the current word, any of font, size, bold, italic, color, outline; default { "color": "#ffde00" }'),
     captionTrackIndex: z.number().int().optional().describe('an existing text track to put the captions on; default is a new track'), trackName: z.string().max(60).optional(),
     fontSize: z.number().optional(), color: z.string().optional().describe('hex e.g. #ffffff'), style: styleArg.optional(), ...presetArgs, posX: z.number().optional(), posY: z.number().optional() },
   wrap(async a => {
     if ((a.segmentId === undefined) === (a.trackIndex === undefined)) throw new Error('give either segmentId or trackIndex');
+    const mode = a.mode || 'line';
+    if (a.highlight !== undefined && mode !== 'highlight') throw new Error('highlight goes with mode "highlight"');
     const d0 = get(a.draft, a.timeline);
     let clips;
     if (a.segmentId !== undefined) clips = [clipAudioSource(d0.content, d0.dir, a.segmentId)];
@@ -318,27 +322,46 @@ s.tool('capcut_auto_caption', `Make captions from the speech of a clip (segmentI
     }
     const p = a.style !== undefined ? await prepareStyle(a.style) : null;
     const preset = a.stylePreset !== undefined ? loadPreset(a.stylePreset) : undefined;
-    const cues = [], per = [], skippedClips = []; let model, language, dropped = 0;
+    const hl = mode === 'highlight' ? await prepareStyle(a.highlight ?? { color: '#ffde00' }, normalizeRangeStyle) : null;
+    const cues = [], per = [], skippedClips = []; let model, language, timingNote, dropped = 0, lines = 0;
     for (const clip of clips) {
       if (clip.skip) { skippedClips.push({ segmentId: clip.skip, reason: clip.reason }); continue; }
       let r;
       try { r = await transcribeClip(clip, a); }
       catch (e) { if (a.trackIndex !== undefined && /no audio track|still image/.test(e.message)) { skippedClips.push({ segmentId: clip.segmentId, reason: e.message }); continue; } throw e; }
-      model = r.model; language = r.language; dropped += r.dropped;
-      const caps = groupWords(r.words, { maxChars: a.maxChars, maxSec: a.maxSec });
+      model = r.model; language = r.language; dropped += r.dropped; timingNote ||= r.timingNote;
+      let caps;
+      if (mode === 'line') caps = groupWords(r.words, { maxChars: a.maxChars, maxSec: a.maxSec });
+      else {
+        const w = wordCues(r.words, { mode, fps: d0.content.fps, endUs: clip.targetStartUs + clip.targetDurUs, maxChars: a.maxChars, maxSec: a.maxSec });
+        caps = w.cues; lines += w.lines;
+      }
       cues.push(...caps); per.push({ segmentId: clip.segmentId, words: r.words.length, captions: caps.length });
+      if (mode !== 'line' && cues.length > MAX_CUES) throw new Error(`that would be more than ${MAX_CUES} captions (one per word); nothing was changed. Caption fewer or shorter clips`);
     }
     if (a.segmentId === undefined && !per.length) throw new Error(`no clip on the track could be transcribed: ${skippedClips.slice(0, 3).map(x => x.reason).join('; ') || 'the track is empty'}`);
-    const base = { draft: a.draft, ...(model && { model, language }), clips: per, ...(skippedClips.length && { skippedClips: skippedClips.slice(0, 20) }), ...(dropped && { badEntriesDropped: dropped }) };
+    const base = { draft: a.draft, ...(mode !== 'line' && { mode, lines }), ...(model && { model, language }), ...(timingNote && { timingNote }), clips: per, ...(skippedClips.length && { skippedClips: skippedClips.slice(0, 20) }), ...(dropped && { badEntriesDropped: dropped }) };
     if (!cues.length) return { ...base, captions: 0, message: 'no speech was found, so no captions were added and nothing changed' };
     cues.sort((x, y) => x.startUs - y.startUs);
-    const preview = cues.slice(0, MAX_REPORTED).map(c => ({ startSec: sec3(c.startUs), endSec: sec3(c.startUs + c.durUs), text: c.text }));
-    if (a.dryRun) return { ...base, dryRun: true, captions: cues.length, list: preview, ...(cues.length > MAX_REPORTED && { listTruncated: true }) };
-    const r = edit(a, 'auto_caption', d => d.importCaptions(cues, { trackIndex: a.captionTrackIndex, trackName: a.trackName, maxLanes: MAX_LANES, fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY,
-      ...(p && { style: p.st, font: p.font }), ...(preset && { preset, ignoreMissingFont: a.ignoreMissingFont }) }));
+    if (mode !== 'line') cues.forEach((c, i) => { const gap = i + 1 < cues.length ? cues[i + 1].startUs - c.startUs - c.durUs : 0; if (gap > 0 && gap < LINE_GAP_US) c.durUs += gap; });   // neighbouring clips too
+    const preview = cues.slice(0, MAX_REPORTED).map(c => ({ startSec: sec3(c.startUs), endSec: sec3(c.startUs + c.durUs), text: c.text, ...(c.range && { highlighted: Array.from(c.text).slice(...c.range).join('') }) }));
+    const warnings = [];
+    if (hl) {
+      warnings.push('UNVERIFIED in CapCut: no real project holds a text with differently styled parts; check the highlight there');
+      if (cues.some(c => Array.from(c.text).slice(0, c.range[1]).join('').length !== c.range[1])) warnings.push('UNVERIFIED in CapCut: there is an emoji (or another character outside the basic plane) before the end of a highlighted word. Positions are written counting it as 1; if CapCut counts it as 2, the highlight sits a place off');
+    }
+    if (mode !== 'line' && cues.some(c => c.text.includes('\ufffd'))) warnings.push('some words hold a broken character (\ufffd): the speech recogniser split a character between two words; check the captions');
+    const add = d => d.importCaptions(cues, { trackIndex: a.captionTrackIndex, trackName: a.trackName, maxLanes: MAX_LANES, fontSize: a.fontSize, color: a.color, posX: a.posX, posY: a.posY,
+      ...(p && { style: p.st, font: p.font }), ...(preset && { preset, ignoreMissingFont: a.ignoreMissingFont }), ...(hl && { highlight: { style: hl.st, font: hl.font } }) });
+    const notes = r => { if (hl && r && !r.highlighted) warnings.push('the highlight looks the same as the rest of the text, so no word stands out; choose another highlight'); return warnings.length ? { warnings } : {}; };
+    if (a.dryRun) {
+      const tried = mode === 'line' ? null : d0._dry(true, () => add(d0));   // on a copy, so a refusal shows now
+      return { ...base, dryRun: true, captions: cues.length, list: preview, ...(cues.length > MAX_REPORTED && { listTruncated: true }), ...notes(tried) };
+    }
+    const r = edit(a, 'auto_caption', add);
     const last = Math.max(...cues.map(c => c.startUs + c.durUs));
     return { ...base, captions: cues.length, tracks: r.tracks, firstSec: sec3(cues[0].startUs), lastEndSec: sec3(last), list: preview, ...(cues.length > MAX_REPORTED && { listTruncated: true }),
-      segmentIds: r.segmentIds.slice(0, 20), ...(r.segmentIds.length > 20 && { segmentIdsTruncated: true }), ...(r.fontSkipped && { fontSkipped: r.fontSkipped }) };
+      segmentIds: r.segmentIds.slice(0, 20), ...(r.segmentIds.length > 20 && { segmentIdsTruncated: true }), ...(r.fontSkipped && { fontSkipped: r.fontSkipped }), ...notes(r) };
   }));
 
 s.tool('capcut_install_whisper_model', `Download ONE speech model for capcut_transcribe / capcut_auto_caption. Only call this after the user agrees: it downloads a file (${Object.entries(MODELS).map(([n, [b]]) => `${n} ${Math.round(b / 1048576)} MB`).join(', ')}). Source: the official whisper.cpp repository on Hugging Face (ggerganov/whisper.cpp), HTTPS only, redirects only to Hugging Face's own servers. The size and the SHA-256 are pinned in this tool and checked before the file is kept; it is saved to ~/.capcut-mcp/models/ggml-<name>.bin (via a temporary file, never replacing a file) and at least 8 GB of disk stay free. "base.en" (English) is a good start; use "base" or "small" for other languages. Already installed and correct: nothing is downloaded. Nothing in any project changes.`,
