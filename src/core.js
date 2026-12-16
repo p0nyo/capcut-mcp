@@ -665,10 +665,11 @@ export function copySegments(src, ids, dst, { atUs, toTrackIndex } = {}) {
 
 // the clip's own copy of its text material, ready to edit (a text material shared with another clip is copied first)
 const an = w => (/^[aeiou]/i.test(w) ? 'an ' : 'a ') + w;
-function ownText(content, loc) {
+// fresh: the clip was made just now, so nothing else can use its material (finding that out reads the whole project)
+function ownText(content, loc, fresh) {
   const { seg } = loc, [, m] = findMat(content, seg.material_id);
   if (!m) throw new Error(`segment ${seg.id} has no text material`);
-  if (!findReferences(content, m.id).some(r => !(r.kind === 'clip-main' && r.segmentId === seg.id))) return m;
+  if (fresh || !findReferences(content, m.id).some(r => !(r.kind === 'clip-main' && r.segmentId === seg.id))) return m;
   const c = clone(m); c.id = idMaker(content)();
   (content.materials.texts = content.materials.texts || []).push(c);
   seg.material_id = c.id;
@@ -679,7 +680,7 @@ const effectFill = st => (st.fill?.content?.render_type === 'texture' ? clone(st
 
 // Copy asset `assetId` (used by clip `fromSeg` of `src`) to clip `toSeg` of `dst`, with fresh ids. `src` and `dst` are parsed
 // contents (the same one is fine); `src` is only read. Returns what happened.
-export function copyAsset(src, fromSeg, assetId, dst, toSeg) {
+export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared } = {}) {
   const from = locate(src, fromSeg), to = locate(dst, toSeg);
   if (src === dst && from.seg === to.seg) throw new Error('the source and the target are the same clip');
   if (typeof assetId !== 'string' || ![from.seg.material_id, ...(Array.isArray(from.seg.extra_material_refs) ? from.seg.extra_material_refs : [])].includes(assetId)) throw new Error(`segment ${from.seg.id} does not use ${JSON.stringify(assetId)}`);
@@ -693,12 +694,12 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg) {
   if ((a.type === 'text_effect' || a.type === 'text_style') && dstMain[0] !== 'texts') throw new Error(`cannot put a ${label} on ${to.seg.id}: it has no text material`);
   if (a.type === 'shape' && dstMain[0] !== 'shapes') throw new Error(`cannot put a shape on ${to.seg.id}: its main material is not a shape`);
   if (a.type === 'sound' && dstMain[0] !== 'audios') throw new Error(`cannot put a sound on ${to.seg.id}: its main material is not audio`);
-  const mk = idMaker(dst), srcM = a.material, replaced = [];
+  let ids = shared; const mk = () => (ids ||= idMaker(dst))(), srcM = a.material, replaced = [];   // lazy: it reads the whole project, and a text style needs no new id (a preset on 1000s of captions)
   const result = { type: a.type, name: assetFacts(a).name, toSegment: to.seg.id };
 
   if (a.type === 'text_style') {
     const parts = hasParts(findMat(dst, locate(dst, to.seg).seg.material_id)[1]);
-    copyTextStyle(src, from.seg, dst, to.seg);
+    copyTextStyle(src, from.seg, dst, to.seg, fresh);
     return { ...result, newIds: [], replaced: [], note: `the text keeps its words and its own text effect; only the look was copied${parts ? '; its differently styled parts were replaced by one style' : ''}` };
   }
   if (a.main) {   // shape, sound: the target clip's main material becomes a copy; the old one goes when nothing else uses it
@@ -737,7 +738,7 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg) {
   const target = refList(to.seg);
   target.splice(at < 0 || at > target.length ? target.length : at, 0, ...Array(uses).fill(tree.id));
   if (a.type === 'text_effect') {   // the text itself carries the effect too
-    const sm = findMat(src, from.seg.material_id)[1], tm = ownText(dst, to), tc = parseJson(tm.content);
+    const sm = findMat(src, from.seg.material_id)[1], tm = ownText(dst, to, fresh), tc = parseJson(tm.content);
     if (!tc) throw new Error(`the text of ${to.seg.id} is not valid JSON; cannot apply a text effect`);
     const sst = objs(parseJson(sm?.content)?.styles).find(s => s.effectStyle), fill = sst && effectFill(sst);
     for (const st of objs(tc.styles)) {
@@ -782,7 +783,7 @@ export function capturePreset(content, segId) {
 }
 // the font of a preset that this computer does not have (or null); a preset with no font path uses CapCut's default font
 export function missingPresetFont(preset) { const p = preset.material.font_path; return typeof p === 'string' && p && !fs.existsSync(p) ? p : null; }
-export function applyPreset(content, segId, preset, { ignoreMissingFont = false } = {}) {
+export function applyPreset(content, segId, preset, { ignoreMissingFont = false, fresh = false, mk } = {}) {
   const { seg } = locate(content, segId), [key, tm0] = findMat(content, seg.material_id);
   if (key !== 'texts' || !tm0) throw new Error(`segment ${seg.id} is not a text clip`);
   notTemplate(tm0, seg);
@@ -801,11 +802,11 @@ export function applyPreset(content, segId, preset, { ignoreMissingFont = false 
     if (withEffect && fx && typeof fx.useDefaultColor === 'boolean') tx.use_effect_default_color = fx.useDefaultColor;
     return { tracks: [{ type: 'text', segments: [{ id: 'P-SEG', material_id: 'P-TEXT', extra_material_refs: fx ? Array(fx.uses).fill(fx.rootId) : [] }] }], materials: { ...(fx ? clone(fx.materials) : {}), texts: [tx] } };
   };
-  copyAsset(source(false), 'P-SEG', 'P-TEXT', content, seg);
-  if (fx) copyAsset(source(true), 'P-SEG', fx.rootId, content, seg);
+  copyAsset(source(false), 'P-SEG', 'P-TEXT', content, seg, { fresh });
+  if (fx) copyAsset(source(true), 'P-SEG', fx.rootId, content, seg, { fresh, mk });
   else {   // no text effect in the style: the clip loses its own
     for (const x of clipExtras(content, seg, 'effects')) if (x.material.type === 'text_effect') removeExtra(content, seg, x.id);
-    const tm = ownText(content, locate(content, seg)), tc = parseJson(tm.content);
+    const tm = ownText(content, locate(content, seg), fresh), tc = parseJson(tm.content);
     if (tc) {
       for (const st of objs(tc.styles)) { delete st.effectStyle; if (effectFill(st)) st.fill = { content: { solid: { color: hexToRgb(typeof tm.text_color === 'string' && tm.text_color ? tm.text_color : '#ffffff') } } }; }
       tm.content = JSON.stringify(tc);
@@ -821,11 +822,11 @@ const hasParts = m => new Set(objs(parseJson(m?.content)?.styles).map(({ range, 
 
 // Give a text clip the look of another (font, colour, outline, shadow, background, alignment ...); its own words and its
 // own text effect stay. Several styles within the target's text are flattened to the source's first style.
-function copyTextStyle(src, fromSeg, dst, toSeg) {
+function copyTextStyle(src, fromSeg, dst, toSeg, fresh) {
   const from = locate(src, fromSeg), to = locate(dst, toSeg);
   const sm = findMat(src, from.seg.material_id)[1], sc = parseJson(sm.content), sst = dominantStyle(objs(sc?.styles));
   if (!sst) throw new Error('the source text has no style to copy');
-  const tm = ownText(dst, to), tc = parseJson(tm.content);
+  const tm = ownText(dst, to, fresh), tc = parseJson(tm.content);
   if (!tc) throw new Error(`the text of ${to.seg.id} is not valid JSON; cannot restyle it`);
   const old = objs(tc.styles).find(s => s.effectStyle) || {};
   for (const k of TEXT_STYLE_KEYS) if (k in sm) tm[k] = clone(sm[k]);
@@ -1775,7 +1776,7 @@ export class CapCutDraft {
       if (typeof mat.base_content === 'string' && mat.base_content !== '') mat.base_content = mat.content;
     }
     this._mats('texts').push(mat);
-    const mk = idMaker(this.content), refs = templateExtras(this.content, tpl.refs, mk);
+    const mk = opts.mk || idMaker(this.content), refs = templateExtras(this.content, tpl.refs, mk);   // mk: one id source for a whole batch of clips
     const seg = clone(tpl.seg); seg.id = uid(); seg.material_id = mat.id; seg.extra_material_refs = refs;
     const at = opts.atUs || 0, dur = opts.durUs || 3 * US;
     seg.target_timerange = { start: at, duration: dur };
@@ -1789,7 +1790,7 @@ export class CapCutDraft {
     for (const x of clipExtras(this.content, seg, 'material_animations')) x.material.animations = [];
     let fontSkipped;
     if (opts.preset) {   // the saved look first, then what was asked for explicitly (fontSize, color, style win over it)
-      ({ fontSkipped } = applyPreset(this.content, seg.id, opts.preset, { ignoreMissingFont: opts.ignoreMissingFont }));
+      ({ fontSkipped } = applyPreset(this.content, seg.id, opts.preset, { ignoreMissingFont: opts.ignoreMissingFont, fresh: true, mk }));
       const over = {}; if (opts.fontSize) over.size = opts.fontSize; if (opts.color) over.color = opts.color;
       const st = { ...(Object.keys(over).length ? normalizeStyle(over) : {}), ...(opts.style !== undefined ? normalizeStyle(opts.style) : {}) };
       if (Object.keys(st).length) {
@@ -1798,13 +1799,31 @@ export class CapCutDraft {
         if (typeof m.base_content === 'string' && m.base_content !== '') m.base_content = m.content;
       }
     }
-    return { segmentId: seg.id, endUs: at + dur, ...(fontSkipped && { fontSkipped }) };
+    const marked = opts.highlight && this._highlightNew(mat.id, opts.highlight);
+    return { segmentId: seg.id, endUs: at + dur, ...(fontSkipped && { fontSkipped }), ...(opts.highlight && { highlighted: marked }) };
+  }
+  // give the characters `range` (code points) of a text just made their own look, split as capcut_style_text_range does
+  // (CC-090). The material is new and used by nothing else, so it is changed in place. Returns false when nothing looks different.
+  _highlightNew(materialId, { range, style, font }) {
+    const m = this.content.materials.texts.findLast(x => x.id === materialId), c = JSON.parse(m.content), len = Array.from(c.text).length;
+    const styles = c.styles?.length ? c.styles : [{ range: [0, len] }];
+    const covers = range[0] === 0 && range[1] === len;
+    try {
+      // only when the part is the whole text do the material's own fields follow; otherwise a throwaway copy takes them
+      c.styles = splitStyles(styles, [range], targets => applyStyle(covers ? m : clone(m), { text: c.text, styles: targets }, style, font, 'new caption'));
+    } catch (e) { throw new Error(`the highlight cannot be applied to this caption style: ${e.message.replace('segment new caption', 'the caption')}. Use a highlight without a colour (for example { "size": 18 }) or another stylePreset`); }
+    const wasBase = typeof m.base_content === 'string' && m.base_content !== '' && m.base_content === m.content;
+    m.content = JSON.stringify(c); if (wasBase) m.base_content = m.content;
+    // a fill that only gained its render_type looks the same
+    const looks = list => list.map(x => JSON.stringify(x, (k, v) => (k === 'range' || (k === 'render_type' && v === 'solid') ? undefined : v)));
+    const before = new Set(looks(styles));
+    return looks(c.styles).some(x => !before.has(x));
   }
   // ---------- captions (SRT) ----------
-  // cues: [{ startUs, durUs, text }] (see captions.js). One text clip per cue through addText. Cues that overlap in time go on
+  // cues: [{ startUs, durUs, text, range? }] (see captions.js; range + opts.highlight mark part of a text). One text clip per cue through addText. Cues that overlap in time go on
   // further new tracks (at most maxLanes), because clips on one track must not overlap; on an existing track (trackIndex) any
   // overlap is refused. Everything or nothing: call inside edit().
-  importCaptions(cues, { trackIndex, trackName, maxLanes = 4, ...textOpts } = {}) {
+  importCaptions(cues, { trackIndex, trackName, maxLanes = 4, highlight, ...textOpts } = {}) {
     if (!Array.isArray(cues) || !cues.length) throw new Error('no captions to add');
     const sorted = cues.map((c, k) => ({ ...c, k })).sort((a, b) => a.startUs - b.startUs || a.k - b.k);
     const lanes = [];   // end of the last cue of each lane
@@ -1829,13 +1848,15 @@ export class CapCutDraft {
       }
       tracks = [trackIndex];
     } else tracks = lanes.map((_, l) => this.addTrack('text', (trackName || 'Captions') + (l ? ` ${l + 1}` : '')));
-    let fontSkipped;
+    let fontSkipped, highlighted = false;
+    const mk = idMaker(this.content);
     const segmentIds = sorted.map((c, i) => {
-      const r = this.addText(c.text, { ...textOpts, atUs: c.startUs, durUs: c.durUs, trackIndex: tracks[laneOf[i]] });
+      const r = this.addText(c.text, { ...textOpts, mk, atUs: c.startUs, durUs: c.durUs, trackIndex: tracks[laneOf[i]], ...(highlight && c.range && { highlight: { ...highlight, range: c.range } }) });
       if (r.fontSkipped) fontSkipped = r.fontSkipped;
+      if (r.highlighted) highlighted = true;
       return r.segmentId;
     });
-    return { tracks, segmentIds, ...(fontSkipped && { fontSkipped }) };
+    return { tracks, segmentIds, ...(fontSkipped && { fontSkipped }), ...(highlight && { highlighted }) };
   }
   // the text clips of one text track in time order: { clips: [{ segmentId, startUs, durUs, text }], unreadable }
   captionsOf(trackIndex) {

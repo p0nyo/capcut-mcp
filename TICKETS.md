@@ -464,11 +464,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Captions on a trimmed, sped-up voice clip line up with the speech. No audio leaves the Mac.
   - Result: Built and reviewed (1 review; the only blocker was missing download-path tests, since added with mutation checks). Local whisper-cli, speech mapped through trim and speed (timeline = start + (t - source start)/speed), words grouped (32 chars, 4 s, 0.6 s pause). Model install is a separate explicit tool (official whisper.cpp repo, pinned SHA-256, redirects only to huggingface.co/hf.co hosts); base.en was downloaded once for testing into ~/.capcut-mcp/models. Real test: captions within about 0.1 s at 1.5x and 2x. Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-090 · Word-by-word captions** · Size M · Evidence B · Needs CC-082, CC-089
+- [~] **CC-090 · Word-by-word captions** · Size M · Evidence B · Needs CC-082, CC-089
   - Tool: `mode: "word"` or `"highlight"` on `auto_caption`
   - Scope: One word at a time, or a full line with the current word highlighted.
   - Out of scope: CapCut's caption templates.
   - Done when: Highlights follow the speech with no flicker between words.
+  - Result: Built and reviewed (2 reviews, fixes tested). `capcut_auto_caption` mode "word" or "highlight", with a `highlight` colour/style option (default yellow). One text clip per word, no gaps within a line. Silence at the start and long pauses are now cut before speech recognition, for every caption mode and `transcribe`. Word timing comes from whisper and can still be off (up to about 1 s in halting speech). Only English tried. UNVERIFIED in CapCut: how the highlight renders. Awaiting Treyson's check.
 
 - [ ] **CC-091 · Stickers** · Size M · Evidence B · Needs CC-010
   - Tool: `add_sticker(draft, asset, atSec, durSec, x, y, scale)`
