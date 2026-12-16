@@ -356,11 +356,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: A filter at 50 and 100 looks different, and covers only the chosen range.
   - Result: Built and reviewed (1 review, fixes tested). `capcut_set_filter` (own filter track by atSec/durSec, or one clip by segmentId, or change strength/time in place) and `capcut_remove_filter`. Strength 0..100 stored as `adjust_params[effects_adjust_filter].value` = strength/100 with range/default from the asset's extra.json (this follows the app's own filter assets and real effects; no real project holds a filter). One filter per clip; same-track overlap refused; must end within clips; delete/ripple_delete/delete_track drop filter materials only the removed clip used. UNVERIFIED in CapCut: the whole layout (materials.filters, filter track, apply_target_type, render indexes). Awaiting Treyson's check.
 
-- [ ] **CC-065 · Basic adjustments** · Size M · Evidence A · Needs CC-004
+- [~] **CC-065 · Basic adjustments** · Size M · Evidence A · Needs CC-004
   - Tool: `adjust(draft, segmentId, settings)`
   - Scope: Brightness, contrast, saturation, temperature, tint, highlights, shadows, sharpen, clarity, grain, fade and vignette, as supported by the app's adjustment files. Reset too.
   - Out of scope: HSL, curves, wheels and LUTs.
   - Done when: Each value matches the slider shown in CapCut.
+  - Result: Built and reviewed (1 review, test gaps fixed). `capcut_adjust(draft, segmentId, settings | reset)`: brightness, contrast, saturation, temperature, tint, highlights, shadows, exposure, sharpen, clarity, fade, vignette, grain; one `materials.effects` entry per slider, partial update, reset all or named, cleaned up on delete. Layout matches real entries for sharpen, clarity, grain, fade, vignette. UNVERIFIED in CapCut: scale stored = slider/100 (every real value is 0), type names of the other eight sliders, 0..100 limit for sharpen/clarity/grain. Awaiting Treyson's check.
 
 - [ ] **CC-066 · Adjustment layers** · Size M · Evidence B · Needs CC-065
   - Tool: `add_adjustment_layer(draft, atSec, durSec, settings)`

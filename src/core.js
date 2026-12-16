@@ -13,6 +13,7 @@ import { MASK_RANGES, MASK_SHAPES } from './mask.js';
 import { SPEED_MIN, SPEED_MAX, SPEED_PRESETS, readCurvePoints, checkPoints, outputDuration, timeAt, sourceAt } from './speedcurve.js';
 import { chromaPath, CHROMA_RANGES, CHROMA_DEFAULTS, CHROMA_NAME, parseHexColor, toStored, fromStored, readFrame, dominantColor } from './chroma.js';
 import { strengthToValue, valueToStrength, filterValue, filterStrength, withStrength, buildFilterMaterial } from './filters.js';
+import { isAdjustMaterial, byType, adjustValue, parseSettings, parseReset, showAdjust, buildAdjust, findSource, insertIndex, toStored as adjToStored, inRange } from './adjust.js';
 import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMaterial, buildTrack, buildSegment } from './effects.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
@@ -882,7 +883,9 @@ function describeExtra({ id, key, material: m }, cap = 200) {
     case 'canvases': return { kind: 'canvas', ...base, settings: scalars(m) };
     case 'material_animations': return { kind: 'animation', ...base, animations: objs(m.animations).slice(0, 10).map(a => prune({ type: short(a.type, cap), name: short(a.name, cap), startSec: typeof a.start === 'number' ? sec3(a.start) : undefined, durSec: sec3(a.duration) })) };
     case 'audio_fades': return { kind: 'audio_fade', ...base, fadeInSec: sec3(m.fade_in_duration) ?? 0, fadeOutSec: sec3(m.fade_out_duration) ?? 0 };
-    case 'effects': case 'video_effects': return { kind: 'effect', ...base, name: nm, ...(m.value !== undefined && { value: m.value }),
+    case 'effects': if (isAdjustMaterial(m)) return { kind: 'adjust', ...base, name: byType(m.type).name, value: adjustValue(m) };
+    // falls through
+    case 'video_effects': return { kind: 'effect', ...base, name: nm, ...(m.value !== undefined && { value: m.value }),
       ...(objs(m.adjust_params).length && { params: objs(m.adjust_params).slice(0, 10).map(p => prune({ name: short(p.name, cap), value: p.value })) }) };
     case 'filters': return { kind: 'filter', ...base, name: nm, strength: filterStrength(m) };
     case 'chromas': return { kind: 'chroma_key', ...base, name: nm, settings: scalars(m, [], 12) };
@@ -902,6 +905,7 @@ function briefExtra(e, x) {
     case 'animation': return `animation: ${e.animations.map(a => `${a.type || '?'} ${a.name || ''}`.trim()).join(', ')}`;
     case 'audio_fade': return `audio_fade: in ${e.fadeInSec}s, out ${e.fadeOutSec}s`;
     case 'effect': return `effect: ${e.name || e.type || '?'}`;
+    case 'adjust': return `adjust: ${e.name} ${e.value}`;
     case 'filter': return `filter: ${e.name || '?'}${e.strength !== null && e.strength !== undefined ? ' ' + e.strength : ''}`;
     case 'mask': return `mask: ${e.name || e.type || '?'}`;
     case 'unknown': return `unknown: ${short(k, 60)}/${short(typeof e.type === 'string' ? e.type : '?', 60)}`;
@@ -951,6 +955,7 @@ function describeClip(content, { ti, seg }, mode) {
     if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
     if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
     if (kfs.length) o.keyframes = kfs.reduce((n, g) => n + (g.pointsTotal || g.points.length), 0);
+    const adj = extras.filter(o => o.e.kind === 'adjust'); if (adj.length) o.adjust = Object.fromEntries(adj.map(o2 => [o2.e.name, o2.e.value]));
     const brief = extras.map(({ x, e }) => briefExtra(e, x)).filter(Boolean);
     if (brief.length) o.extras = brief;
     if (dangling.length) o.missingExtras = dangling;
@@ -977,6 +982,7 @@ function describeClip(content, { ti, seg }, mode) {
   }
   if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
   if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
+  { const adj = extras.filter(o2 => o2.e.kind === 'adjust'); if (adj.length) o.adjust = Object.fromEntries(adj.map(o2 => [o2.e.name, o2.e.value])); }
   o.keyframes = kfs;
   o.extras = extras.map(({ e }) => e);
   if (dangling.length) o.missingExtras = dangling;
@@ -2079,6 +2085,64 @@ export class CapCutDraft {
     refs.splice(at, 0, r.id);
     return { ...result(), changed: true, blendId: r.id };
   }
+  // ---------- basic adjustments (CC-065) ----------
+  // One `materials.effects` entry per touched slider (see src/adjust.js for the layout and what is UNVERIFIED), listed once in the clip's
+  // extra_material_refs. settings: { brightness: 20, ... } in the sliders' units; reset: true (every slider of the clip) or names. Only the named
+  // sliders change; an entry shared with another clip is copied first (replaceExtra); a reset takes the entry off and deletes it when nothing else uses it.
+  // source: where a new entry's resource comes from (findSource), null = look in this project only.
+  adjust({ segmentId, settings, reset, source = null, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, { tr, s } = this._find(segmentId), warnings = [];
+      if (tr.type !== 'video') throw new Error(`segment ${segmentId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips can be adjusted`);
+      if (!(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segmentId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; adjust the clips inside it' : 'not a video or image clip'}`);
+      const sets = parseSettings(settings), resets = parseReset(reset);
+      if (!sets.length && !resets) throw new Error('nothing to do: give settings ({ "brightness": 20 }) or reset (true, or a list of names)');
+      if (sets.length && resets) throw new Error('give settings or reset, not both (reset first, then set)');
+      const mine = () => this.clipExtras(segmentId, 'effects').filter(x => isAdjustMaterial(x.material));
+      for (const adj of [...sets.map(x => x.adj), ...(resets || [])]) {
+        const n = mine().filter(x => x.material.type === adj.type).length;
+        if (n > 1) throw new Error(`clip ${segmentId} lists ${n} "${adj.name}" entries; this tool handles one per slider, so nothing changed`);
+      }
+      const before = showAdjust(mine());
+      let changed = false;
+      const setNow = [], resetNow = [];
+      if (resets) {
+        for (const adj of resets) {
+          const cur = mine().find(x => x.material.type === adj.type);
+          if (!cur) continue;
+          const r = removeExtra(c, s, cur.id);
+          if (!r.removed) throw new Error(`the "${adj.name}" entry ${cur.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
+          resetNow.push(adj.name); changed = true;
+        }
+      }
+      for (const { adj, ui } of sets) {
+        const value = adjToStored(ui), cur = mine().find(x => x.material.type === adj.type);
+        if (cur) {
+          const listed = refList(s).filter(x => x === cur.id).length;
+          if (cur.material.value === value && listed === 1) continue;
+          const rep = replaceExtra(c, s, cur.id, x => { x.value = value; });
+          const l = refList(s); for (let i = l.length - 1; i >= 0; i--) if (l[i] === rep.id && l.indexOf(rep.id) !== i) l.splice(i, 1);
+          if (rep.copied) warnings.push(`the "${adj.name}" entry was shared with another clip, so this clip got its own copy`);
+          setNow.push(adj.name); changed = true; continue;
+        }
+        const src = source || findSource(c, null);
+        if (!src) throw new Error('this project has no adjustment yet and CapCut\'s adjust bundle was not found in its effect cache on this computer, so its folder cannot be named (this tool does not invent paths); adjust one clip in CapCut once, then try again');
+        const r = attachExtra(c, s, 'effects', buildAdjust(adj, ui, src));
+        const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+        refs.splice(insertIndex(refs, id => findMat(c, id)[0], id => findMat(c, id)[1]?.type, adj.type), 0, r.id);
+        setNow.push(adj.name); changed = true;
+      }
+      if (sets.length && s.enable_adjust !== true) { s.enable_adjust = true; changed = true; }
+      const now = showAdjust(mine());
+      if (sets.length && changed) {
+        warnings.push('UNVERIFIED in CapCut: no real project holds a slider that was moved (every real adjustment entry has value 0). The stored value is the slider / 100 (the app\'s adjust scripts clamp most to -1..1, fade to 0..1), the entry layout is copied from real untouched entries');
+        const fresh = sets.filter(x => !byType(x.adj.type)?.seen && setNow.includes(x.adj.name)).map(x => x.adj.name);
+        if (fresh.length) warnings.push(`UNVERIFIED: ${fresh.join(', ')} - no real project holds an entry of this type, so its type name and version string come from the app's bundle folder names`);
+        if (sets.some(x => ['sharpen', 'clarity', 'grain'].includes(x.adj.name))) warnings.push('UNVERIFIED: sharpen, clarity and grain are limited to 0..100 (their scripts take 0..1); negative clarity may exist in CapCut');
+      }
+      return { segmentId, adjust: now, was: before, changed, ...(setNow.length && { set: setNow }), ...(resetNow.length && { reset: resetNow }), ...(warnings.length && { warnings }) };
+    });
+  }
   // ---------- basic masks (CC-043) ----------
   // A mask is one `common_mask` material (materials.common_mask), listed once in a video / image clip's extra_material_refs (before the
   // canvas, like the blend). NO real project holds one (13 projects, 209 clips: every common_mask list is empty), so the layout is
@@ -2525,7 +2589,7 @@ export class CapCutDraft {
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || [])].map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(isAdjustMaterial)].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -3146,6 +3210,28 @@ export class CapCutDraft {
         if (!used.has(id)) warnings.push(`filter ${id} (${short(m.name, 60)}) is used by no clip`);
         const fv = filterValue(m);
         if (fv === null || fv < 0 || fv > 1) warnings.push(`filter ${id} (${short(m.name, 60)}) has a strength value of ${JSON.stringify(fv)}, outside 0 to 1`);
+      }
+    }
+    {   // basic adjustments (CC-065): an adjust entry needs a clip, a number in its slider's range, and one entry per slider on a clip
+      const listed = new Map();
+      for (const tr of c.tracks || []) for (const sg of tr.segments || []) {
+        if (!isPlain(sg)) continue;
+        const seen = new Map();
+        for (const r of new Set(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])) {
+          const [k, m] = findMat(c, r);
+          if (k !== 'effects' || !isAdjustMaterial(m)) continue;
+          listed.set(r, (listed.get(r) || 0) + 1);
+          seen.set(m.type, (seen.get(m.type) || 0) + 1);
+          if (tr.type !== 'video') warnings.push(`clip ${sg.id} (${tr.type}) lists the adjustment ${byType(m.type).name}; only video and image clips can be adjusted`);
+        }
+        for (const [t, n] of seen) if (n > 1) warnings.push(`segment ${sg.id} lists ${n} "${byType(t).name}" adjustments; this tool handles one per slider`);
+      }
+      for (const m of c.materials?.effects || []) {
+        if (!isAdjustMaterial(m)) continue;
+        const a = byType(m.type);
+        if (!listed.has(m.id)) warnings.push(`adjustment ${m.id} (${a.name}) is used by no clip`);
+        const ui = adjustValue(m);
+        if (ui === null || !inRange(a, ui)) warnings.push(`adjustment ${m.id} (${a.name}) has a value of ${JSON.stringify(m.value)}, outside ${a.min / 100} to ${a.max / 100}`);
       }
     }
     // speed curves: the clip must be as long as the curve says (within a frame)

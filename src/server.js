@@ -17,6 +17,7 @@ import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, 
 import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
 import { installModel, MODELS } from './modelinstall.js';
 import { restrictedReason, paramsOfMaterial } from './effects.js';
+import { findSource, ADJUSTS } from './adjust.js';
 import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
@@ -646,6 +647,21 @@ s.tool('capcut_remove_filter', 'Remove a filter (CC-064): a filter clip on its o
   wrap(async a => {
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeFilter({ segmentId: a.segmentId, dryRun: true }) };
     return edit(a, 'remove_filter', d => ({ draft: a.draft, ...d.removeFilter({ segmentId: a.segmentId }) }));
+  }));
+
+// ---- basic adjustments (CC-065) ----
+const ADJUST_SETTING = z.number().describe('the slider value');
+s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video or image clip (CC-065). settings: named values in the sliders' units, only the ones given change; names and ranges: ${ADJUSTS.map(a => `${a.name} ${a.min}..${a.max}`).join(', ')}. Out of range or unknown names are refused. reset: true takes every adjustment off the clip, or a list of names takes just those off (the entries are deleted); give settings or reset, not both. An entry shared with another clip is copied first; deleting, splitting and copying clips handle them like other extras. HSL, curves, wheels and LUTs are not here. The stored scale (slider / 100) and the entry types are UNVERIFIED in CapCut: every real adjust entry on this computer still has value 0, and the answer says so. dryRun: true shows the result. Session edit, one undo step.`,
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video or image clip (see capcut_read_timeline)'),
+    settings: z.record(z.string(), ADJUST_SETTING).optional().describe(`{ ${ADJUSTS.slice(0, 3).map(a => `"${a.name}": 20`).join(', ')} }`),
+    reset: z.union([z.boolean(), z.array(z.string())]).optional().describe('true = all adjustments of the clip, or a list of names'),
+    dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const live = view(a.draft, a.timeline).d;
+    const source = a.settings && Object.keys(a.settings).length ? findSource(live.content, localAsset) : null;
+    const o = { segmentId: a.segmentId, settings: a.settings, reset: a.reset, source };
+    if (a.dryRun) return { draft: a.draft, ...live.adjust({ ...o, dryRun: true }) };
+    return edit(a, 'adjust', d => ({ draft: a.draft, ...d.adjust(o) }));
   }));
 
 s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
