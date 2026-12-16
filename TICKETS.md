@@ -248,11 +248,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Portrait and landscape clips fill the canvas without stretching.
   - Result: Built and reviewed (1 review, fixes tested). `set_props` gains `crop` (edges or CapCut's 8 corner fields; null removes), `flipH`, `flipV`, `fit: fit|fill` (scale from canvas, media size, crop and 0/90/180/270 rotation; centred). Crop lives on the media material (a shared one is copied first); scale 1 = contain (from real data). `fit` is refused on clips with scale/position keyframes or a tilted clip unless rotation is set in the same call. `read_segment` shows crop. Unproven in CapCut: flip mirrors the picture; whether scale 1 contains the cropped or the full picture; 90/270 sizing. Awaiting Treyson's check.
 
-- [ ] **CC-041 · Blend modes** · Size S · Evidence A · Needs CC-004
+- [~] **CC-041 · Blend modes** · Size S · Evidence A · Needs CC-004
   - Tool: `set_blend(draft, segmentId, mode, amount)`
   - Scope: The 10 modes listed in the app's `MixMode.json`, plus removing one.
   - Out of scope: Modes not in the installed app.
   - Done when: At least three modes look right on an overlay in CapCut.
+  - Result: Built and reviewed (1 review, tests and small fixes). `set_blend(draft, segmentId, mode, amount)` writes a `mix_mode` material (from the installed app's MixMode.json: ten modes, by label/nameId/id) before `canvases` in the clip's refs; changing replaces in place, null/normal/off removes it cleanly; text/audio/sticker/compound refused, main-track clip warned. `amount` 0..1 maps to the material `value`. Real data holds only ONE blended clip (Linear burn), so this is thin evidence; the other nine modes and `value` as strength are inferred. Awaiting Treyson's check.
 
 - [ ] **CC-042 · Canvas background** · Size S · Evidence A · Needs CC-004
   - Tool: `set_background(draft, segmentId, type, color, blur, file)`

@@ -71,3 +71,5 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
 
 - [ ] **CC-040 · Crop, flip and fit.** With CapCut closed, clone a project as `mcp-check-crop`. Use `set_props` with `fit: fill` on a landscape clip and a portrait clip (canvas 9:16): do they fill with no stretching? Then `crop` (e.g. left 0.2), then `fit` again: is the cropped area filled? `flipH: true`: is the picture mirrored? If the cropped picture is the wrong size, say so; the scale reference is unproven.
 - [ ] **CC-040b · Rotated phone clip.** If you have a phone clip CapCut shows rotated, try `fit: fill` on it and report whether it fills.
+
+- [ ] **CC-041 · Blend modes.** With CapCut closed, clone a project as `mcp-check-blend`. Put a clip on an overlay track over another and `set_blend` with three different modes (e.g. Multiply, Screen, Overlay), one per copy or one after another with saves. In CapCut: does each mode look like the same-named mode set in the app? Does `amount` 0.5 look like half strength? Does removing it (mode normal) restore the plain look?

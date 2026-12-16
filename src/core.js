@@ -2006,6 +2006,57 @@ export class CapCutDraft {
     }
     return { segmentId: segId, fadeInSec: nin / US, fadeOutSec: nout / US, changed: true, fadeId: id };
   }
+  // ---------- blend mode (CC-041) ----------
+  // A blend mode is one `mix_mode` material in materials.effects, listed once in a video / image clip's extra_material_refs (in the
+  // one real example right after `hsl` and before `canvases`). Fields seen in it: effect_id, resource_id, name (the panel's label),
+  // path (<app>/Contents/MacOS/../Resources/MixMode/<folder from MixMode.json>), sub_type "manual_stretch", platform "all",
+  // item_effect_type 0, source_platform 0, and `value`. `value` is the strength of the blend (the real clip holds 0.23 beside a clip
+  // alpha of 0.67, so it is not the clip's opacity); this code takes it as 0..1, UNVERIFIED in CapCut (CapCut's own range and default
+  // are not known; a new blend starts at 1). The clip's own alpha is never touched. A clip has at most one blend: setting another
+  // changes the one it has (kept in place; a shared one is copied first), extra ones (from raw edits) are removed.
+  // mode: an entry of blendModes(), or null to remove. amount: 0..1, undefined keeps the current one (1 for a new blend).
+  setBlend(segId, { mode, amount } = {}) {
+    const { tr, s } = this._find(segId), c = this.content;
+    if (tr.type !== 'video') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips can have a blend mode`);
+    if (!(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; set the blend on the clips inside it' : 'not a video or image clip'}`);
+    if (amount != null && (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0 || amount > 1)) throw new Error('amount must be a number from 0 to 1');
+    const blends = this.clipExtras(segId, 'effects').filter(x => x.material.type === 'mix_mode');
+    const warnings = [];
+    if (!mode) {
+      if (amount != null) throw new Error('amount only goes with a blend mode; to remove the blend leave amount out');
+      if (!blends.length) return { segmentId: segId, blend: null, changed: false };
+      const removed = [];
+      for (const b of blends) { const r = removeExtra(c, s, b.id); if (!r.removed) throw new Error(`the blend ${b.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`); removed.push(b.material.name || b.id); }
+      return { segmentId: segId, blend: null, changed: true, removed };
+    }
+    if (c.tracks.indexOf(tr) === 0) warnings.push('this clip is on the main track (index 0): nothing is below it, so the blend has nothing to mix with (only a clip placed above another one blends)');
+    const cur = blends[0], was = cur && { mode: cur.material.name, amount: cur.material.value };
+    const val = amount ?? (typeof cur?.material.value === 'number' ? cur.material.value : 1);
+    // the folder root is taken from a blend this project already has (that is how CapCut wrote it here), else from the app's list
+    const known = (c.materials?.effects || []).map(m => m && m.type === 'mix_mode' && m.path).find(x => typeof x === 'string' && /[\\/]/.test(x));
+    const folder = mode.path.split(/[\\/]/).pop();
+    const path = known ? known.slice(0, Math.max(known.lastIndexOf('/'), known.lastIndexOf('\\')) + 1) + folder : mode.path;
+    const fields = { effect_id: mode.effectId, resource_id: mode.resourceId, name: mode.name, path, value: val };
+    const result = () => ({ segmentId: segId, blend: { mode: mode.name, amount: val }, ...(was && { was }), ...(warnings.length && { warnings }) });
+    if (cur) {
+      const m = cur.material, same = Object.keys(fields).every(k => m[k] === fields[k]);
+      const listed = refList(s).filter(x => x === cur.id).length;
+      for (const extra of blends.slice(1)) removeExtra(c, s, extra.id);
+      if (same && blends.length === 1 && listed === 1) return { ...result(), changed: false };
+      const rep = replaceExtra(c, s, cur.id, x => Object.assign(x, fields));
+      const l = refList(s); for (let i = l.length - 1; i >= 0; i--) if (l[i] === rep.id && l.indexOf(rep.id) !== i) l.splice(i, 1);   // listed once
+      return { ...result(), changed: true, replaced: true };
+    }
+    const r = attachExtra(c, s, 'effects', {
+      type: 'mix_mode', sub_type: 'manual_stretch', third_resource_id: '', report_name: '', ...fields, visible: true, item_effect_type: 0, category_id: '', category_name: '', category_key: '', sub_category_id: '', sub_category_name: '',
+      platform: 'all', apply_target_type: 0, source_platform: 0, version: '', adjust_params: [], time_range: null, formula_id: '', enable_skin_tone_correction: false, algorithm_artifact_path: '', intensity_key: '', face_adjust_params: [],
+      exclusion_group: [], panel_id: '', bloom_params: null, request_id: '', color_match_info: { target_feature_path: '', source_feature_path: '', target_image_path: '' }, multi_language_current: '', lumi_hub_path: '',
+      covering_relation_change: 0, beauty_face_auto_preset_id: '', beauty_body_auto_preset_id: '', beauty_face_auto_retouch_info: { face_id: [], beauty_face_auto_retouch_id: '' }, smart_color_mode: 0, is_from_intelligent_quality: false });
+    const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+    let at = refs.length; for (let i = 0; i < refs.length; i++) if (findMat(c, refs[i])[0] === 'canvases') { at = i; break; }
+    refs.splice(at, 0, r.id);
+    return { ...result(), changed: true, blendId: r.id };
+  }
   // ---------- clip animations (video and image clips) ----------
   // Format, from one real project (an "in" animation on a video clip; everything else here follows CapCut's own panel and is
   // UNVERIFIED in CapCut, see README): a clip lists one `material_animations` material (type sticker_animation,

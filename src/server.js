@@ -9,6 +9,7 @@ import path from 'path';
 import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR, CANVAS_PRESETS } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { resolveFont } from './fonts.js';
+import { blendModes, findBlendMode, blendNames } from './blend.js';
 import { normalizeStyle } from './textstyle.js';
 import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './textpresets.js';
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
@@ -450,6 +451,15 @@ s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibilit
 s.tool('capcut_set_fade', 'Set, change or remove the fade in and/or fade out of a clip that has sound (an audio clip, or a video clip with audio; images, text, stickers and silent videos are refused). Seconds, measured on the timeline (so a sped-up clip fades over the time you hear). Leave a side out to keep it, 0 to remove that side; both ending at 0 removes the fade completely. Each side and their sum must fit inside the clip. Values are rounded to a microsecond. Session edit, one undo step; call capcut_save to persist.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), inSec: z.number().optional().describe('fade in length, seconds (0 removes it, omit to keep)'), outSec: z.number().optional().describe('fade out length, seconds (0 removes it, omit to keep)') },
   wrap(async (a) => edit(a, 'set_fade', d => d.setFade(a.segmentId, { inUs: a.inSec == null ? undefined : a.inSec * US, outUs: a.outSec == null ? undefined : a.outSec * US }))));
+
+let BLEND_LIST = ''; try { BLEND_LIST = ' The installed app offers: ' + blendNames(blendModes()).join(', ') + '.'; } catch { /* listed in the error when used */ }
+s.tool('capcut_set_blend', 'Set, change or remove the blend mode of a video or image clip (CC-041). mode: one of the blend modes of the installed CapCut app (read from the app\'s own MixMode.json, so the list matches the app; an unknown name is refused with the valid ones listed), or null / "normal" to remove the blend. amount: 0 to 1, the strength of the blend (omit to keep the current one; a new blend starts at 1); the clip\'s own opacity is not touched. A clip has one blend: setting another changes it. Text, audio, sticker and compound clips are refused. A clip on the main track (index 0) has nothing below it, so a warning is given. Nothing is downloaded. Session edit, one undo step; call capcut_save to persist.' + BLEND_LIST,
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video or image clip (see capcut_read_timeline)'), mode: z.string().nullable().optional().describe('blend mode name (e.g. "Multiply"), or null / "normal" to remove it; an unknown name lists the valid ones'), amount: z.number().optional().describe('strength 0 to 1 (omit to keep; 1 for a new blend)') },
+  wrap(async (a) => {
+    const off = a.mode == null || /^\s*(normal|none|off)?\s*$/i.test(a.mode);
+    const mode = off ? null : findBlendMode(blendModes(), a.mode);
+    return edit(a, 'set_blend', d => d.setBlend(a.segmentId, { mode, amount: a.amount }));
+  }));
 
 // ---- clip animations ----
 // Find the animation the caller named: first among the animations this project already uses (the full entry is reused), then in the
