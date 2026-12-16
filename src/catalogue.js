@@ -25,6 +25,7 @@ const TYPE_BY_EFFECT_TYPE = { 1: 'text_effect', 2: 'sticker', 6: 'text_template'
   13: 'animation', 18: 'text_animation', 19: 'transition', 26: 'voice_effect', 97: 'mask' };
 export const TYPES = [...new Set(Object.values(TYPE_BY_EFFECT_TYPE)), 'song'];
 const ANIMATION_KIND = { 1: 'in', 2: 'out', 3: 'combo' };
+const TEXT_ANIMATION_KIND = { 1: 'in', 2: 'out', 3: 'loop', 4: 'caption' };
 
 // ---- the sqlite3 command line tool ----
 const sqliteCandidates = () => process.env.CAPCUT_SQLITE3 ? [process.env.CAPCUT_SQLITE3] : ['/usr/bin/sqlite3', 'sqlite3'];   // a set path is the only one tried
@@ -93,7 +94,8 @@ function toItem(r, label) {
   const type = TYPE_BY_EFFECT_TYPE[r.et];
   if (!type || !str(r.id) && !str(r.eid)) return null;
   const it = { id: str(r.id) || str(r.eid), resourceId: str(r.eid) || str(r.id), name, type, category: str(r.cat)?.trim() || null, isPro: r.vip == null ? null : !!r.vip, dbSource: label };
-  if (type === 'animation' && ANIMATION_KIND[r.st]) it.kind = ANIMATION_KIND[r.st];
+  const kinds = type === 'animation' ? ANIMATION_KIND : type === 'text_animation' ? TEXT_ANIMATION_KIND : null;
+  if (kinds?.[r.st]) it.kind = kinds[r.st];
   return it;
 }
 
@@ -293,16 +295,17 @@ export async function findTextEffect(query) {
   return { none: true };
 }
 
-// Find one video animation by id or exact name, optionally of one kind. { found } or { none } or { ambiguous: [...] } or { wrongKind }.
-export async function findAnimation(query, kind) {
+// Find one animation by id or exact name, optionally of one kind, among video animations or (family "text") text animations.
+// { found } or { none } or { ambiguous: [...] } or { wrongKind } or { otherFamily } (only the other family has it).
+export async function findAnimation(query, kind, family = 'video') {
   const q = norm(String(query).trim());
-  const r = await searchAssets({ query, type: 'animation', limit: 100 });
-  const exact = r.results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q);
+  const [mine, other] = family === 'text' ? ['text_animation', 'animation'] : ['animation', 'text_animation'];
+  const matches = async type => (await searchAssets({ query, type, limit: 100 })).results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q);
+  const exact = await matches(mine);
   const right = kind ? exact.filter(a => a.kind === kind) : exact;
   if (right.length === 1) return { found: right[0] };
   if (right.length > 1) return { ambiguous: right.slice(0, 8).map(a => ({ id: a.id, name: a.name, kind: a.kind, category: a.category })) };
   if (exact.length) return { wrongKind: [...new Set(exact.map(a => a.kind))] };
-  const t = await searchAssets({ query, type: 'text_animation', limit: 5 });
-  if (t.results.some(a => norm(a.id) === q || norm(a.name) === q)) return { textAnimation: true };
+  if ((await matches(other)).length) return { otherFamily: true };
   return { none: true };
 }
