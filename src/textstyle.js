@@ -76,6 +76,30 @@ export function normalizeStyle(style) {
   return out;
 }
 
+// settings of a whole text (kept in the material only), so part of a text cannot have its own
+const WHOLE_TEXT_ONLY = ['letterSpacing', 'lineSpacing', 'background'];
+export const RANGE_STYLE_KEYS = STYLE_KEYS.filter(k => !WHOLE_TEXT_ONLY.includes(k));
+export function normalizeRangeStyle(style) {
+  const out = normalizeStyle(style);
+  for (const k of WHOLE_TEXT_ONLY) if (out[k] !== undefined) throw new Error(`style.${k} belongs to the whole text, not to a part of it; set it with capcut_style_text (part of a text takes ${RANGE_STYLE_KEYS.join(', ')})`);
+  return out;
+}
+
+// The look that covers most of the text, as its first style (ranges that differ only in `range` are one look; the first of
+// equals wins): what "the look of this text" means when parts are highlighted.
+export function dominantStyle(styles) {
+  const key = ({ range, ...look }) => JSON.stringify(look), total = new Map();
+  for (const s of styles) total.set(key(s), (total.get(key(s)) || 0) + ((Array.isArray(s.range) ? s.range[1] - s.range[0] : 0) || 0));
+  return styles.reduce((a, b) => (total.get(key(b)) > total.get(key(a)) ? b : a), styles[0]);
+}
+
+// code-point positions of a text where a visible character (grapheme cluster) starts or ends
+export function graphemeEdges(text) {
+  const edges = new Set([0]); let at = 0;
+  for (const g of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) { at += Array.from(g.segment).length; edges.add(at); }
+  return edges;
+}
+
 const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
 const hasOwnSolid = st => isObj(st.fill) && isObj(st.fill.content) && st.fill.content.render_type !== 'texture' && !st.fill.content.texture;
 

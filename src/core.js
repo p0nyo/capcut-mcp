@@ -7,7 +7,7 @@ import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import { applyMetaSwaps, inspectMedia } from './media.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
-import { normalizeStyle, applyStyle } from './textstyle.js';
+import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
 import { MASK_RANGES, MASK_SHAPES } from './mask.js';
 import { SPEED_MIN, SPEED_MAX, SPEED_PRESETS, readCurvePoints, checkPoints, outputDuration, timeAt, sourceAt } from './speedcurve.js';
@@ -445,7 +445,7 @@ function assetFacts(a) {
   const m = a.material;
   switch (a.type) {
     case 'text_style': {
-      const c = parseJson(m.content), st = objs(c?.styles)[0] || {};
+      const c = parseJson(m.content), st = dominantStyle(objs(c?.styles)) || {};
       return { name: `${cut(typeof c?.text === 'string' ? c.text.replace(/\s+/g, ' ') : '', 30)}`, details: prune({ font: baseName(st.font?.path) || baseName(m.font_path) || undefined, size: st.size ?? m.font_size, color: hex(st.fill?.content?.solid?.color) || (typeof m.text_color === 'string' && m.text_color) || undefined, bold: st.bold || undefined, italic: st.italic || undefined, textEffect: st.effectStyle ? true : undefined }) };
     }
     case 'shape': return { name: short(m.name, 80) || 'shape', details: prune({ shapeType: m.shape_type }) };
@@ -666,7 +666,11 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg) {
   const mk = idMaker(dst), srcM = a.material, replaced = [];
   const result = { type: a.type, name: assetFacts(a).name, toSegment: to.seg.id };
 
-  if (a.type === 'text_style') { copyTextStyle(src, from.seg, dst, to.seg); return { ...result, newIds: [], replaced: [], note: 'the text keeps its words and its own text effect; only the look was copied' }; }
+  if (a.type === 'text_style') {
+    const parts = hasParts(findMat(dst, locate(dst, to.seg).seg.material_id)[1]);
+    copyTextStyle(src, from.seg, dst, to.seg);
+    return { ...result, newIds: [], replaced: [], note: `the text keeps its words and its own text effect; only the look was copied${parts ? '; its differently styled parts were replaced by one style' : ''}` };
+  }
   if (a.main) {   // shape, sound: the target clip's main material becomes a copy; the old one goes when nothing else uses it
     const tree = copyMaterialTree(src, assetId, dst, mk), oldId = to.seg.material_id, was = dstMain[1];
     to.seg.material_id = tree.id;
@@ -729,7 +733,7 @@ const notTemplate = (m, seg) => { if (Array.isArray(m.combo_info?.text_templates
 export function capturePreset(content, segId) {
   const { seg } = locate(content, segId), { m, c } = textOf(content, seg);
   notTemplate(m, seg);
-  const first = objs(c.styles)[0];
+  const first = dominantStyle(objs(c.styles));   // highlighted parts are not the look of the text
   if (!first) throw new Error(`segment ${seg.id} has no text style to save`);
   const material = {};
   for (const k of TEXT_STYLE_KEYS) if (k in m) material[k] = clone(m[k]);
@@ -754,10 +758,10 @@ export function applyPreset(content, segId, preset, { ignoreMissingFont = false 
   notTemplate(tm0, seg);
   const gone = missingPresetFont(preset);
   if (gone && !ignoreMissingFont) throw new Error(`the font of this style is not on this computer: ${gone}. Install it (or let CapCut download it again), or use ignoreMissingFont: true to apply everything but the font`);
-  const material = clone(preset.material), style = clone(preset.style), fx = preset.effect;
+  const material = clone(preset.material), style = clone(preset.style), fx = preset.effect, parts = hasParts(tm0);
   if (gone) {   // keep the target's own font
     for (const k of FONT_KEYS) delete material[k];
-    const old = objs(parseJson(tm0.content)?.styles)[0];
+    const old = dominantStyle(objs(parseJson(tm0.content)?.styles));
     if (old?.font !== undefined) style.font = clone(old.font); else delete style.font;
   }
   const source = withEffect => {
@@ -779,14 +783,17 @@ export function applyPreset(content, segId, preset, { ignoreMissingFont = false 
   }
   const tm = findMat(content, seg.material_id)[1];
   if (typeof tm.base_content === 'string' && tm.base_content !== '') tm.base_content = tm.content;
-  return { fontSkipped: gone || undefined };
+  return { fontSkipped: gone || undefined, ...(parts && { partStylesRemoved: true }) };
 }
+
+// does a text have parts that look different from each other?
+const hasParts = m => new Set(objs(parseJson(m?.content)?.styles).map(({ range, ...r }) => JSON.stringify(r))).size > 1;
 
 // Give a text clip the look of another (font, colour, outline, shadow, background, alignment ...); its own words and its
 // own text effect stay. Several styles within the target's text are flattened to the source's first style.
 function copyTextStyle(src, fromSeg, dst, toSeg) {
   const from = locate(src, fromSeg), to = locate(dst, toSeg);
-  const sm = findMat(src, from.seg.material_id)[1], sc = parseJson(sm.content), sst = objs(sc?.styles)[0];
+  const sm = findMat(src, from.seg.material_id)[1], sc = parseJson(sm.content), sst = dominantStyle(objs(sc?.styles));
   if (!sst) throw new Error('the source text has no style to copy');
   const tm = ownText(dst, to), tc = parseJson(tm.content);
   if (!tc) throw new Error(`the text of ${to.seg.id} is not valid JSON; cannot restyle it`);
@@ -853,7 +860,9 @@ function describeText(m, cap) {
   try { c = JSON.parse(m.content); } catch {}
   if (c && typeof c === 'object') {
     out.text = cut(typeof c.text === 'string' ? c.text : '', cap);
+    const chars = Array.from(typeof c.text === 'string' ? c.text : ''), parts = objs(c.styles).length > 1 && !rangeProblem(c.text || '', c.styles);
     out.styles = objs(c.styles).slice(0, 20).map(s => prune({
+      part: parts ? cut(chars.slice(...s.range).join(''), 60) : undefined,
       range: Array.isArray(s.range) ? s.range : undefined, size: s.size, bold: s.bold || undefined, italic: s.italic || undefined, underline: s.underline || undefined,
       color: hex(s.fill?.content?.solid?.color), font: baseName(s.font?.path) || s.font?.id || undefined,
       stroke: objs(s.strokes).length ? prune({ color: hex(objs(s.strokes)[0].content?.solid?.color), width: objs(s.strokes)[0].width }) : undefined,
@@ -1071,7 +1080,14 @@ function respliced(c, splices) {
     mapRanges(styles, t.p, t.oldEnd, t.newMid);
     out = [...out.slice(0, sp.start), ...w, ...out.slice(sp.end)];
   }
-  return { text: out.join(''), length: out.length, styles: c.styles ? fixRanges(styles, out.length) : undefined };
+  let next = c.styles ? fixRanges(styles, out.length) : undefined;
+  if (next?.length > 1) {   // an edit must not leave a range edge inside a visible character: move it to that character's end
+    const edges = graphemeEdges(out.join(''));
+    const snap = x => { while (x < out.length && !edges.has(x)) x++; return x; };
+    for (const st of next) st.range = [snap(st.range[0]), snap(st.range[1])];
+    next = fixRanges(next, out.length);
+  }
+  return { text: out.join(''), length: out.length, styles: next };
 }
 // The other places a material keeps its words, kept in step: fields that held the old text get the new one, and word
 // timings (which belong to the old words) are cleared. Returns what it did.
@@ -1100,6 +1116,41 @@ function findMatches(text, find, caseSensitive) {
     matches.push({ start: cp, end: cp + n, found: h[0] }); cp += n; at = h.index + h[0].length;
   }
   return { matches, partial };
+}
+
+// ---- styling part of a text ----
+// Ranges are code points (see "editing text"). Why a list of styles cannot be split safely, or null when it can.
+function rangeProblem(text, styles) {
+  const len = Array.from(text).length;
+  if (!Array.isArray(styles) || !styles.length || !styles.every(s => isPlain(s) && Array.isArray(s.range) && s.range.length === 2 && s.range.every(Number.isInteger))) return 'its style ranges are missing or are not [start, end] with whole numbers';
+  const sorted = [...styles].sort((a, b) => a.range[0] - b.range[0] || a.range[1] - b.range[1]);
+  let at = 0;
+  const tiles = sorted.every(s => { if (s.range[0] !== at || s.range[1] < at) return false; at = s.range[1]; return true; });
+  if (!tiles || at !== len) return `its style ranges do not cover the text exactly once (0 to ${len})${text.length !== len && sorted.at(-1).range[1] === text.length ? '; they look counted in UTF-16 units (an emoji as 2), which this tool does not write' : ''}`;
+  const edges = graphemeEdges(text);
+  if (sorted.some(s => !edges.has(s.range[0]))) return 'a style range starts inside a visible character such as an emoji';
+  return null;
+}
+// Split `styles` (tiling the text) at the edges of `spans` ([start, end], ascending, not overlapping) and run `apply` on
+// copies of the pieces inside them. A piece inside a span that ends up identical to a neighbour is joined with it.
+function splitStyles(styles, spans, apply) {
+  const pieces = [];
+  for (const st of [...styles].sort((a, b) => a.range[0] - b.range[0])) {
+    const [a, b] = st.range;
+    const cuts = [...new Set([a, b, ...spans.flat().filter(x => x > a && x < b)])].sort((x, y) => x - y);
+    for (let i = 0; i + 1 < cuts.length; i++) {
+      const st2 = { ...clone(st), range: [cuts[i], cuts[i + 1]] };
+      pieces.push({ st: st2, inside: spans.some(([s, e]) => s <= cuts[i] && e >= cuts[i + 1]) });
+    }
+  }
+  apply(pieces.filter(p => p.inside).map(p => p.st));
+  const out = [];
+  for (const p of pieces) {
+    const last = out.at(-1), rest = ({ range, ...r }) => r;
+    if (last && (p.inside || last.inside) && looseEqual(rest(last.st), rest(p.st))) { last.st.range = [last.st.range[0], p.st.range[1]]; last.inside ||= p.inside; }
+    else out.push({ ...p });
+  }
+  return out.map(p => p.st);
 }
 
 // equal for the purpose of "did this style change anything": numbers within 1e-6 (CapCut keeps some as float32), colours
@@ -1680,7 +1731,7 @@ export class CapCutDraft {
       const content = JSON.parse(mat.content);
       content.text = text;
       if (content.styles && content.styles[0]) {
-        content.styles = [content.styles[0]]; content.styles[0].range = [0, Array.from(text).length];   // code points, like every other text tool
+        content.styles = [dominantStyle(content.styles)]; content.styles[0].range = [0, Array.from(text).length];   // code points, like every other text tool
         if (opts.color) content.styles[0].fill = { content: { solid: { color: hexToRgb(opts.color) } } };
         if (opts.fontSize) content.styles[0].size = opts.fontSize;
       }
@@ -1814,6 +1865,69 @@ export class CapCutDraft {
     }
     const segments = segmentIds.map(id => out.get(id));
     return { dryRun: !!dryRun, changed: segments.some(x => x.changed), style: { ...st, ...(font && { font: font.name }) }, ...(font?.partial && { fontMatched: `"${font.asked}" was not an exact font name; matched "${font.partial}"` }), segments, ...(segments.some(x => x.ownCopyMade) && { note: 'a text shared with a clip that was not named was copied, so only the named clips changed' }) };
+  }
+
+  // ---------- style part of a text ----------
+  // Like styleText, for one clip and only the characters picked by `match` (+ `occurrence`) or `range` (code points). The
+  // style ranges are split there; the material's own fields (the look of the whole text) stay, unless the part is all of it.
+  styleTextRange(segId, { match, occurrence, range, caseSensitive = true } = {}, style, { font, dryRun = false } = {}) {
+    if (typeof segId !== 'string') throw new Error('segmentId must be a string');
+    const st = normalizeRangeStyle(style);
+    if (st.font !== undefined && !font) throw new Error('style.font needs the font to be looked up first (use the capcut_style_text_range tool)');
+    if ((match === undefined) === (range === undefined)) throw new Error('give either match or range (one of them, not both)');
+    if (match === undefined && occurrence !== undefined) throw new Error('occurrence goes with match, not with range');
+    const content = dryRun ? clone(this.content) : this.content;
+    const { seg } = locate(content, segId), { m, c } = textOf(content, seg);
+    if (Array.isArray(m.combo_info?.text_templates) && m.combo_info.text_templates.length) throw new Error(`segment ${seg.id} is a text template; its look belongs to the template`);
+    const chars = Array.from(c.text), len = chars.length;
+    if (!len) throw new Error(`segment ${seg.id} has no text to style`);
+    if (!c.styles?.length) throw new Error(`segment ${seg.id} has no style ranges to split; style the whole text with capcut_style_text first`);
+    // one style is the whole text whatever its numbers say (older versions of this tool counted an emoji twice here)
+    const whole = c.styles.length === 1 && c.styles[0].range[0] === 0 && c.styles[0].range[1] >= len;
+    const styles = whole ? [{ ...c.styles[0], range: [0, len] }] : c.styles;
+    const bad = rangeProblem(c.text, styles);
+    if (bad) throw new Error(`segment ${seg.id}: ${bad}, so the text was left alone`);
+    let spans, found;
+    if (range !== undefined) {
+      if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isInteger)) throw new Error('range must be [start, end] with whole numbers');
+      const [a, b] = range;
+      if (a < 0 || b <= a || b > len) throw new Error(`range [${a}, ${b}] does not fit: use 0 <= start < end <= ${len} (the text has ${len} characters; an emoji counts as one or more)`);
+      const edges = graphemeEdges(c.text);
+      if (!edges.has(a) || !edges.has(b)) throw new Error(`range [${a}, ${b}] would cut through one visible character (such as an emoji or an accented letter); move it to the edge of that character`);
+      spans = [[a, b]];
+    } else {
+      checkTextArg(match, 'match');
+      if (occurrence !== undefined && occurrence !== 'all' && !(Number.isInteger(occurrence) && occurrence >= 1)) throw new Error('occurrence must be a whole number from 1, or "all"');
+      const { matches } = findMatches(c.text, match, caseSensitive);
+      found = matches.length;
+      if (!found) throw new Error(`segment ${seg.id}: ${JSON.stringify(cut(match, 60))} is not in the text (${JSON.stringify(cut(c.text, 80))}); a match may not cut through a visible character`);
+      if (Number.isInteger(occurrence) && occurrence > found) throw new Error(`segment ${seg.id}: there ${found === 1 ? 'is 1 match' : `are ${found} matches`} of ${JSON.stringify(cut(match, 60))}, so there is no occurrence ${occurrence}`);
+      spans = (occurrence === 'all' ? matches : [matches[(occurrence || 1) - 1]]).map(x => [x.start, x.end]);
+    }
+    const covers = spans.reduce((n, [a, b]) => n + b - a, 0) === len;
+    const work = clone(m), next = JSON.parse(work.content);
+    next.styles = splitStyles(styles, spans, targets => {
+      // only when the part is the whole text do the material's own fields follow; otherwise a throwaway copy takes them
+      applyStyle(covers ? work : clone(work), { text: next.text, styles: targets }, st, font, seg.id);
+    });
+    const changed = !looseEqual([{ ...m, content: 0, base_content: 0 }, { ...c, styles }], [{ ...work, content: 0, base_content: 0 }, next]);
+    let copied = false;
+    if (changed) {
+      const wasBase = typeof m.base_content === 'string' && m.base_content !== '' && m.base_content === m.content;
+      work.content = JSON.stringify(next); if (wasBase) work.base_content = work.content;
+      const own = ownText(content, { seg });
+      copied = own !== m;
+      Object.assign(own, { ...work, id: own.id });
+    }
+    const warnings = [];
+    if (changed && !covers) {
+      warnings.push('UNVERIFIED in CapCut: no real project holds a text with differently styled parts; check the highlight there');
+      const end = Math.max(...spans.map(x => x[1]));
+      if (chars.slice(0, end).join('').length !== end) warnings.push('UNVERIFIED in CapCut: there is an emoji (or another character outside the basic plane) before the end of the styled part. Positions are written counting it as 1; if CapCut counts it as 2, the style sits a place off');
+    }
+    return { dryRun: !!dryRun, segmentId: segId, changed, parts: spans.map(([a, b]) => ({ text: cut(chars.slice(a, b).join(''), 60), range: [a, b] })), ...(found !== undefined && { matches: found }),
+      style: { ...st, ...(font && { font: font.name }) }, ...(font?.partial && { fontMatched: `"${font.asked}" was not an exact font name; matched "${font.partial}"` }),
+      styleRanges: (changed ? next.styles : styles).length, ...(covers && { wholeText: true }), ...(copied && { ownCopyMade: true }), ...(warnings.length && { warnings }) };
   }
 
   // ---------- edit the words of a text clip ----------
@@ -3217,6 +3331,12 @@ export class CapCutDraft {
       for (const [id, sg] of clips) if (typeof sg.group_id === 'string' && sg.group_id) { if (!gids.has(sg.group_id)) warnings.push(`clip ${id} names group ${sg.group_id}, which does not exist`); else if (!listed.get(sg.group_id).has(id)) warnings.push(`clip ${id} names group ${sg.group_id}, which does not list it`); }
     }
     for (const s of (c.materials?.videos || [])) if (s.path && !fs.existsSync(s.path)) issues.push(`missing media file: ${s.path}`);
+    for (const m of objs(c.materials?.texts)) {   // texts with several style ranges: they must tile the text and keep visible characters whole
+      const t = parseJson(m.content);
+      if (typeof t?.text !== 'string' || !Array.isArray(t.styles) || t.styles.length < 2) continue;
+      const bad = rangeProblem(t.text, t.styles);
+      if (bad) warnings.push(`text material ${m.id}: ${bad}`);
+    }
     // animations that no longer fit their clip (after a trim, split or speed change): CapCut may drop or distort them
     const animMats = new Map((c.materials?.material_animations || []).map(m => [m.id, m]));
     for (const tr of c.tracks || []) if (tr.type === 'video') for (const sg of tr.segments || []) {
