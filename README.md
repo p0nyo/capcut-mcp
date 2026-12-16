@@ -276,7 +276,8 @@ Needs `ffmpeg`/`ffprobe` on PATH (and the `sqlite3` tool for the catalogue tests
 - `test/detach.test.js` — `detach_audio`: new track or free track, timing, source range, speed, fade, volume keyframes, mute, group kept, refusals, dry run, undo, other timeline
 - `test/copy.test.js` — `copy_segments`: layout, timing and track choice, new ids and independence from the original, every clip kind, refusals, between timelines and projects, undo
 - `test/assets.test.js` — listing used assets; copying text effects, blend modes, effects, text styles, shapes, sounds across timelines and projects; fresh ids, untouched source, undo, refusals
-- `test/mask.test.js` — basic masks: each shape, change in place, removal, ranges, refusals, shared/split/copied masks, undo, save round trip, mac and windows layouts- `test/undo.test.js` — undo after each kind of edit, bounds, listing and restoring backups on main and other timelines, refusals
+- `test/mask.test.js` — basic masks: each shape, change in place, removal, ranges, refusals, shared/split/copied masks, undo, save round trip, mac and windows layouts
+- `test/undo.test.js` — undo after each kind of edit, bounds, listing and restoring backups on main and other timelines, refusals
 - `test/keyframes.test.js` — `set_keyframes` / `clear_keyframes`: CapCut's own shape, each property, replace and clear, undo, refusals, and keyframes after split, trim and speed changes
 - `test/animation.test.js` — `set_animation` / `clear_animation`: in, out, combo, limits, reuse, shared entries, refusals, undo
 - `test/ripple.test.js` — `ripple_delete`, `insert_gap`, `close_gaps`: exact shifts, clip-relative data unchanged, collisions, transitions, markers, dry run, undo, other timelines
