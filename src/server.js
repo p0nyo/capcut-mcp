@@ -356,6 +356,14 @@ s.tool('capcut_set_canvas', 'Set the picture size, aspect ratio and/or frame rat
     return edit(a, 'set_canvas', d => ({ draft: a.draft, ...d.setCanvas(o) }));
   }));
 
+s.tool('capcut_set_cover', 'Set the project cover (CC-033): from an image file, or from the frame on screen at a time of the timeline. Give file (absolute path of an image), or atSec (timeline seconds; the top-most visible video or image clip is used, its source time follows the clip\'s start and speed) and/or segmentId (a clip; alone it uses the clip\'s first frame). Text-only or empty times are refused: pick another time, a segmentId or a file. Reversed, speed-curve and compound clips and missing media are refused. The picture is a JPEG the size of the main timeline\'s canvas (fit "fill" crops to fill, "contain" adds black bars). Only the source picture is used: effects, text and transforms are not drawn. Nothing is written until capcut_save (CapCut closed); it writes draft_cover.jpg (and the main timeline copy), backing up the old files as .mcpbak; capcut_undo or capcut_discard drops it. CapCut may redraw its own cover on its next save (unverified). dryRun only reports the chosen clip and time.',
+  { draft: z.string(), ...tlArg, file: z.string().optional().describe('absolute path of an image'), atSec: z.number().min(0).optional().describe('timeline time in seconds'), segmentId: z.string().optional(), fit: z.enum(['fill', 'contain']).optional(), dryRun: z.boolean().optional().describe('only report what would be used; extracts nothing and stages nothing') },
+  wrap(async a => {
+    const o = { file: a.file, atSec: a.atSec, segmentId: a.segmentId, fit: a.fit };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.setCover({ ...o, dryRun: true }) };
+    return edit(a, 'set_cover', d => ({ draft: a.draft, ...d.setCover(o) }));
+  }));
+
 s.tool('capcut_move_segment', 'Move a segment to a new start time and optionally another track.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number(), trackIndex: z.number().int().optional() },
   wrap(async (a) => edit(a, 'move_segment', d => d.moveSegment(a.segmentId, sec(a.atSec), a.trackIndex))));

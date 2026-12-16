@@ -23,7 +23,7 @@ const answers = {
 
 const real = cp.execFileSync;
 cp.execFileSync = (cmd, args = [], opts) => {
-  if (cmd === 'ffprobe') return real(cmd, args, opts);
+  if (cmd === 'ffprobe' || cmd === 'ffmpeg') return real(cmd, args, opts);
   const answer = answers[[cmd, ...args].join(' ')]?.[fs.readFileSync(TEST_CAPCUT_STATE, 'utf8')];
   if (!answer) { process.stderr.write(`fake-system: no answer for ${cmd} ${args.join(' ')}\n`); process.exit(99); }
   return answer();

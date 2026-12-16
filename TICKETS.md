@@ -231,11 +231,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Creating or syncing one from raw footage.
   - Done when: Angle changes happen at the right frame in CapCut.
 
-- [ ] **CC-033 · Project cover** · Size S · Evidence A · Needs CC-002
+- [~] **CC-033 · Project cover** · Size S · Evidence A · Needs CC-002
   - Tool: `set_cover(draft, file or atSec)`
   - Scope: Set the cover from an image or an extracted source frame.
   - Out of scope: Cover templates and cover text.
   - Done when: The new cover shows in CapCut's project list.
+  - Result: Built and reviewed (1 review; tests only plus a playlist-file hole, since fixed). `set_cover` takes an image `file` or a frame at `atSec` of the timeline (top-most visible video/image clip, source time mapped through speed; reversed, speed-curve, compound, missing media refused). Written as `draft_cover.jpg` (baseline JPEG, canvas size, 72 dpi like real covers) plus the main-timeline copy, staged in the session and written at save (cover files first, old ones backed up, undo/discard drop it). Only the jpg files are written; real data has no custom cover, so `retouch_cover`/`cover_extra_info` are untouched. CapCut redraws the cover on its own saves, so it may revert. Awaiting Treyson's check in CapCut.
 
 ## 3. Picture
 

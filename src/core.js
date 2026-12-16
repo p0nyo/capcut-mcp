@@ -8,6 +8,7 @@ import { execFileSync } from 'child_process';
 import { applyMetaSwaps, inspectMedia } from './media.js';
 import { normalizeStyle, applyStyle } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
+import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
 const STD_WIN = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Projects/com.lveditor.draft');
@@ -64,6 +65,10 @@ function newBackupPath(dir, cPath, tl) {
     const f = tl.main ? `${cPath}.${stamp}.mcpbak` : path.join(dir, `${path.basename(cPath)}.${tl.id}.${stamp}.mcpbak`);
     if (!fs.existsSync(f)) return f;
   }
+}
+const fileHash = f => { try { return crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex'); } catch { return null; } };
+function newCoverBackup(f) {
+  for (let t = Date.now(); ; t++) { const b = `${f}.${stampOf(t)}.mcpbak`; if (!fs.existsSync(b)) return b; }
 }
 function checkName(n) { if (!n || n !== path.basename(n) || n.startsWith('.')) throw new Error(`invalid draft name: ${n}`); return n; }
 
@@ -1171,6 +1176,7 @@ export class CapCutDraft {
     this.metaPath = path.join(this.dir, 'draft_meta_info.json');   // describes the project; its length is the main timeline's
     this.meta = fs.existsSync(this.metaPath) ? JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) : null;
     this.metaRaw = this.meta ? fs.readFileSync(this.metaPath, 'utf8') : null;
+    this.cover = null;        // a staged project cover { bytes, source, base }, written when the project is saved; replaced as a whole, never edited in place
     this.metaSwaps = [];      // [oldPath, newPath] pairs for the media list in draft_meta_info.json, written when the main timeline is saved
     this._tpl = null;
     this.history = [];        // undo steps, oldest first: { label, snap } where snap is the content (JSON text) before that edit
@@ -1182,11 +1188,11 @@ export class CapCutDraft {
   // UNDO_MAX_STEPS steps and UNDO_MAX_CHARS characters of snapshots in total; the oldest go first, but the latest step is always kept.
   // A failed edit is rolled back and leaves no step; an edit that changes nothing leaves no step either.
   edit(label, fn) {
-    const snap = JSON.stringify(this.content), swaps = JSON.stringify(this.metaSwaps);
+    const snap = JSON.stringify(this.content), swaps = JSON.stringify(this.metaSwaps), cover = this.cover;
     let r;
-    try { r = fn(); } catch (e) { this.content = JSON.parse(snap); this.metaSwaps = JSON.parse(swaps); throw e; }
-    if (JSON.stringify(this.content) !== snap || JSON.stringify(this.metaSwaps) !== swaps) {
-      this.history.push({ label, snap, swaps }); this.stepCount++;
+    try { r = fn(); } catch (e) { this.content = JSON.parse(snap); this.metaSwaps = JSON.parse(swaps); this.cover = cover; throw e; }
+    if (JSON.stringify(this.content) !== snap || JSON.stringify(this.metaSwaps) !== swaps || this.cover !== cover) {
+      this.history.push({ label, snap, swaps, cover }); this.stepCount++;
       let total = this.history.reduce((n, h) => n + h.snap.length, 0);
       while (this.history.length > 1 && (this.history.length > UNDO_MAX_STEPS || total > UNDO_MAX_CHARS)) { total -= this.history.shift().snap.length; this.historyLost++; }
     }
@@ -1198,6 +1204,7 @@ export class CapCutDraft {
     if (!h) return { undone: false, message: this.historyLost ? 'nothing more to undo (older steps were dropped to save memory)' : 'nothing to undo: no unsaved edits in this session' };
     this.content = JSON.parse(h.snap);
     this.metaSwaps = JSON.parse(h.swaps ?? '[]');
+    this.cover = h.cover ?? null;
     return { undone: true, undid: h.label, stepsLeft: this.history.length, ...(this.historyLost && { olderStepsDropped: this.historyLost }), unsavedEdits: this.hasUnsavedEdits() };
   }
   templates() {
@@ -1230,7 +1237,7 @@ export class CapCutDraft {
 
   // ---------- read ----------
   // true when the session holds changes that are not on disk yet
-  hasUnsavedEdits() { return this.metaSwaps.length > 0 || JSON.stringify(this.content) !== JSON.stringify(JSON.parse(this.raw)); }
+  hasUnsavedEdits() { return this.metaSwaps.length > 0 || this.cover !== null || JSON.stringify(this.content) !== JSON.stringify(JSON.parse(this.raw)); }
   // detail: "summary" (short, the default) or "full" (everything describeClip knows about every clip)
   timeline({ detail = 'summary' } = {}) {
     if (detail !== 'summary' && detail !== 'full') throw new Error(`detail must be "summary" or "full", not ${JSON.stringify(detail)}`);
@@ -2339,6 +2346,66 @@ export class CapCutDraft {
     return out;
   }
 
+  // ---------- project cover ----------
+  // What real projects show (13 projects, read-only): the cover is draft_cover.jpg in the project folder, and a project with a
+  // Timelines folder has a byte-identical copy in Timelines/<main timeline id>/ (only the main timeline has one). It is a
+  // baseline JPEG (yuvj420p, JFIF 1.01, 72x72 dpi, libjpeg quality about 75) whose size is the canvas width x height of the
+  // main timeline (1080x1920 in all 13). draft_meta_info.json says "draft_cover": "draft_cover.jpg". In every sample the
+  // timeline holds no custom cover (cover null, retouch_cover null, static_cover_image_path "", cover_extra_info at its
+  // defaults), and the cover file's time equals draft_info.json's: CapCut seems to redraw it (frame at 0) whenever it saves.
+  // Written here: those jpg files only. The cover fields in the JSON are NOT touched, because no sample shows what a custom
+  // cover looks like there. So CapCut may replace this cover the next time it saves the project (unverified).
+  // The cover is staged in the session (this.cover) and written by save(); undo and discard drop it; nothing is written before.
+  // A frame comes only from the project's own media (a clip's material), never from a path given by the caller; a `file` is
+  // an image the caller names. Not rendered: effects, filters, text, stickers and transforms of the clip, only the source frame.
+  setCover({ file, atSec, segmentId, fit = 'fill', dryRun = false } = {}) {
+    const given = [file !== undefined, atSec !== undefined || segmentId !== undefined];
+    if (given[0] && given[1]) throw new Error('give either file, or atSec and/or segmentId, not both');
+    if (!given[0] && !given[1]) throw new Error('nothing to set: give file (an image), or atSec (a time on the timeline) and/or segmentId (a clip)');
+    if (!COVER_FITS.includes(fit)) throw new Error(`fit must be one of ${COVER_FITS.map(f => JSON.stringify(f)).join(', ')}`);
+    if (atSec !== undefined && !(Number.isFinite(atSec) && atSec >= 0)) throw new Error('atSec must be 0 or more');
+    if (segmentId !== undefined && typeof segmentId !== 'string') throw new Error('segmentId must be a string');
+    if (this.meta && typeof this.meta.draft_cover === 'string' && this.meta.draft_cover !== '' && this.meta.draft_cover !== COVER_NAME) throw new Error(`draft_meta_info.json names the cover "${this.meta.draft_cover}", not ${COVER_NAME}; this tool only knows ${COVER_NAME}. Nothing was changed`);
+    const cv = this.coverTargets();
+    let source, input, seekUs = 0, warnings = [];
+    if (file !== undefined) {
+      const info = checkCoverImage(file);
+      input = `file:${file}`; source = { kind: 'file', width: info.width, height: info.height };
+    } else {
+      const picked = pickClip(this.content, { atUs: atSec === undefined ? undefined : Math.round(atSec * US), segmentId });
+      const f = frameSource(this.content, picked, this.dir);
+      const info = inspectMedia(f.file);
+      if (info.kind !== f.kind) throw new Error(`the media file of clip ${picked.clip.id} is ${info.kind === 'audio' ? 'sound only' : 'a ' + info.kind}, not ${f.kind === 'video' ? 'a video' : 'an image'}; nothing was changed`);
+      if (f.kind === 'video' && info.durationUs && f.sourceUs > info.durationUs) throw new Error(`the time maps to ${sec3(f.sourceUs)} s of the file, which is only ${sec3(info.durationUs)} s long; nothing was changed`);
+      input = `file:${f.file}`; seekUs = f.kind === 'video' ? f.sourceUs : 0;
+      source = { kind: f.kind, segmentId: picked.clip.id, trackIndex: picked.trackIndex, timelineSec: sec3(picked.atUs), sourceSec: f.kind === 'video' ? sec3(f.sourceUs) : null, speed: f.speed };
+      if (f.kind === 'video' && info.durationUs && f.sourceUs === info.durationUs) warnings.push('the time is at the very end of the file; the last frame may not decode');
+    }
+    const out = { size: { width: cv.width, height: cv.height }, fit, source, writes: cv.paths.map(p => path.relative(this.dir, p).split(path.sep).join('/')), ...(dryRun && { dryRun: true }) };
+    warnings.push('CapCut has not been seen keeping a custom cover: it may redraw the cover (frame at 0) the next time it saves the project', 'only the source picture is used: effects, filters, text, stickers and transforms of the clip are not drawn');
+    if (this.tl.main === false) warnings.push('this is not the main timeline; the cover belongs to the project and is written with this timeline\'s save');
+    if (dryRun) return { ...out, warnings };
+    const bytes = makeJpeg(input.slice(5), { w: cv.width, h: cv.height, fit, seekUs });
+    this.cover = { bytes, source, base: cv.base };
+    return { ...out, bytes: bytes.length, staged: true, warnings, next: 'call capcut_save to write the cover; capcut_undo or capcut_discard drops it' };
+  }
+  // where the cover goes and what is on disk now (to spot a change between staging and saving)
+  coverTargets() {
+    let mainFile = this.cPath, mainId = this.content.id;
+    if (!this.tl.main) {
+      const idx = readIndex(this.dir);
+      mainId = idx?.mainId;
+      mainFile = contentFile(this.dir);
+      if (!mainFile) throw new Error('the project has no timeline file; nothing was changed');
+    }
+    let cc; try { cc = JSON.parse(fs.readFileSync(mainFile, 'utf8')).canvas_config; } catch { cc = null; }
+    if (!isPlain(cc) || !Number.isInteger(cc.width) || !Number.isInteger(cc.height) || cc.width < 2 || cc.height < 2 || cc.width > 16384 || cc.height > 16384) throw new Error('the main timeline has no usable canvas size, so the cover size is unknown; nothing was changed');
+    const paths = [path.join(this.dir, COVER_NAME)];
+    const own = mainId && safeId(mainId) ? path.join(this.dir, 'Timelines', mainId, COVER_NAME) : null;
+    if (own && fs.existsSync(own)) paths.push(own);
+    return { width: cc.width, height: cc.height, paths, base: paths.map(p => ({ p, h: fileHash(p) })) };
+  }
+
   // ---------- save ----------
   save({ force = false } = {}) {
     // force only overrides a stale .locked file, never a running CapCut
@@ -2346,6 +2413,12 @@ export class CapCutDraft {
     if (!force && fs.existsSync(path.join(this.dir, '.locked'))) throw new Error('draft has a .locked file. CapCut is not running, so it is probably stale; pass force:true to save anyway.');
     if (fs.readFileSync(this.cPath, 'utf8') !== this.raw) throw new Error('draft changed on disk since it was loaded; discard and redo the edits.');
     const v = this.validate();
+    // a staged cover: the cover files must still be what they were when it was staged
+    if (this.cover) {
+      const now = this.coverTargets();
+      const same = now.paths.length === this.cover.base.length && this.cover.base.every((b, i) => b.p === now.paths[i] && b.h === now.base[i].h);
+      if (!same) throw new Error('the cover file changed on disk since the cover was set (CapCut or another program wrote it); discard and set the cover again.');
+    }
     const swapping = this.tl.main && this.metaSwaps.length > 0 && this.meta;
     if (swapping && fs.readFileSync(this.metaPath, 'utf8') !== this.metaRaw) throw new Error('draft_meta_info.json changed on disk since it was loaded; discard and redo the edits.');
     // the main timeline is mirrored at project level; any other timeline owns only its own folder
@@ -2355,12 +2428,28 @@ export class CapCutDraft {
     fs.copyFileSync(this.cPath, backup);
     // the media list in draft_meta_info.json is backed up with the same time stamp as the timeline backup; restore_backup puts it back
     if (swapping) fs.copyFileSync(this.metaPath, metaBackupFor(backup));
+    // Cover first: it does not depend on the timeline, so a failure here leaves the timeline files exactly as they were.
+    // The old files are backed up (draft_cover.jpg.<time>.mcpbak, not listed by list_backups) before anything is written.
+    const coverBackups = [];
+    let coverFiles = 0;
+    if (this.cover) {
+      for (const p of this.cover.base.map(b => b.p)) { let st; try { st = fs.lstatSync(p); } catch { continue; } if (st.isFile()) { const b = newCoverBackup(p); fs.copyFileSync(p, b); coverBackups.push(path.relative(this.dir, b).split(path.sep).join('/')); } }
+      const done = [];
+      for (const b of this.cover.base) {
+        try { writeAtomic(b.p, this.cover.bytes); } catch (e) {
+          try { fs.rmSync(b.p + '.mcptmp', { force: true }); } catch {}
+          throw new Error(`the cover could only be partly written (${e.code || e.message}): ${done.length ? `${done.join(', ')} now hold the new cover` : 'no cover file was changed'}; ${path.relative(this.dir, b.p).split(path.sep).join('/')} was not. The timeline was not saved. Old covers are in ${coverBackups.join(', ') || 'no backup (none existed)'}. Fix the file and save again; the staged cover is still held.`);
+        }
+        done.push(path.relative(this.dir, b.p).split(path.sep).join('/')); b.h = fileHash(b.p); coverFiles++;
+      }
+      this.cover = null;
+    }
     const out = JSON.stringify(this.content);
     for (const f of targets) writeAtomic(f, out);
     this.raw = out;
     const metaPaths = swapping ? applyMetaSwaps(this.meta, this.metaSwaps) : 0;
     if (this.meta && this.tl.main) { this.meta.tm_duration = this.content.duration; writeAtomic(this.metaPath, JSON.stringify(this.meta)); }
-    return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, ...(swapping && { mediaListPathsUpdated: metaPaths }), durationSec: +(this.content.duration / US).toFixed(3), validation: v };
+    return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, ...(coverFiles && { coverFilesWritten: coverFiles, coverBackups }), ...(swapping && { mediaListPathsUpdated: metaPaths }), durationSec: +(this.content.duration / US).toFixed(3), validation: v };
   }
 }
 
