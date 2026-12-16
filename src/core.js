@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import { applyMetaSwaps, inspectMedia } from './media.js';
 import { normalizeStyle, applyStyle } from './textstyle.js';
+import { GROUP_TEMPLATE } from './grouptemplate.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
 const STD_WIN = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Projects/com.lveditor.draft');
@@ -162,6 +163,7 @@ function harvest(content) {
       if (!mat) continue;
       const refs = (seg.extra_material_refs || []).map(id => { const [k, m] = findMat(content, id); return m ? { k, m: clone(m) } : null; }).filter(Boolean);
       t[type] = { seg: clone(seg), mat: clone(mat), refs };
+      t[type].seg.group_id = '';   // a new clip is never in the group of the clip it was cloned from (CC-024)
     }
   }
   return t;
@@ -921,6 +923,7 @@ function describeClip(content, { ti, seg }, mode) {
     id: seg.id, material: m ? mediaName(m) : null,
     atSec: sec3(tr0.start), durSec: sec3(tr0.duration), srcStartSec: sec3(src?.start || 0), renderIndex: seg.render_index, trackRenderIndex: seg.track_render_index,
   };
+  if (typeof seg.group_id === 'string' && seg.group_id) o.groupId = seg.group_id;
   if (!full) {
     if (isText && m) o.text = describeText(m, 60).text;
     if (speed !== 1) o.speed = speed;
@@ -1234,6 +1237,7 @@ export class CapCutDraft {
       tracks: (c.tracks || []).flatMap((tr, ti) => !isPlain(tr) ? [] : [{
         index: ti, type: tr.type, name: tr.name, segments: (Array.isArray(tr.segments) ? tr.segments : []).filter(isPlain).map(seg => describeClip(c, { ti, seg }, detail)),
       }]),
+      ...this._groupList(),
     };
   }
   // everything about one clip
@@ -1386,7 +1390,95 @@ export class CapCutDraft {
     return { deleted: { trackIndex, type: tr.type, name: tr.name ?? '' }, clipsRemoved: [...segIds], materialsRemoved: removed, materialsKept: cand.size - D.size, tracksLeft: c.tracks.length };
   }
 
+  // ---------- groups (CC-024) ----------
+  // What real CapCut projects show (about 35 timelines read, counts approximate: 12 group records, 3 distinct groups, the rest mirrored copies; 12 timelines
+  // have group_container {groups:[...]}, 23 have null):
+  //  - a group is a record in group_container.groups[] { id, group_index (0), group_members (clip ids), material_draft (an empty
+  //    "composition" draft with its own ids), group_main_id (""), is_expand (true), name ("") } AND every member clip carries
+  //    group_id = the record's id. The two always agree (24 of 24 clips). The group id appears nowhere else (not in materials,
+  //    extra_info, draft_meta_info; relationships is [] in every file read).
+  //  - all 12 seen are two text clips on two different tracks; group_members lists the upper track first. No video, audio or
+  //    same-track group exists in the sample; this code allows any non-compound clip kind but writes one clip per track.
+  //  - no other link exists: no clip has a link field, and "relationships" is always empty. Linked video+audio (detach audio) leaves no
+  //    trace in these projects, so links are not supported (needs a sample, CC-007).
+  _groups() {
+    const gc = this.content.group_container;
+    if (gc === null || gc === undefined) return [];
+    if (!isPlain(gc) || !Array.isArray(gc.groups)) throw new Error('group_container is not in the shape real projects use ({ groups: [...] }); groups are not edited');
+    return gc.groups;
+  }
+  _groupList() {
+    let list; try { list = this._groups(); } catch { return {}; }
+    const gs = list.filter(g => isPlain(g) && typeof g.id === 'string').map(g => ({ id: g.id, members: Array.isArray(g.group_members) ? [...g.group_members] : [] }));
+    return gs.length ? { groups: gs } : {};
+  }
+  // Take clips out of their groups (they were deleted, or ungrouped). A group left with fewer than 2 clips is dissolved: its record goes
+  // and the last clip's group_id is cleared. Returns { dissolved: [group ids], changed: [group ids still there], cleared: [clip ids] }.
+  _leaveGroups(ids, { clearField = false } = {}) {
+    const c = this.content, out = { dissolved: [], changed: [], cleared: [] };
+    let list; try { list = this._groups(); } catch { return out; }
+    const clips = new Map(); for (const tr of c.tracks) for (const s of tr.segments || []) if (isPlain(s)) clips.set(s.id, s);
+    if (clearField) for (const id of ids) { const s = clips.get(id); if (s && typeof s.group_id === 'string' && s.group_id) { s.group_id = ''; out.cleared.push(id); } }
+    for (const g of [...list]) {
+      if (!isPlain(g) || !Array.isArray(g.group_members) || !g.group_members.some(m => ids.has(m))) continue;
+      const rest = g.group_members.filter(m => !ids.has(m) && clips.has(m));
+      if (rest.length >= 2) { g.group_members = rest; out.changed.push(g.id); continue; }
+      for (const m of rest) { const s = clips.get(m); if (s.group_id === g.id) { s.group_id = ''; out.cleared.push(m); } }
+      list.splice(list.indexOf(g), 1); out.dissolved.push(g.id);
+    }
+    return out;
+  }
+  groupSegments(segmentIds) {
+    if (!Array.isArray(segmentIds) || segmentIds.some(x => typeof x !== 'string' || !x)) throw new Error('segmentIds must be a list of clip ids');
+    if (new Set(segmentIds).size !== segmentIds.length) throw new Error('segmentIds names a clip twice');
+    if (segmentIds.length < 2) throw new Error('a group needs at least 2 clips');
+    if (segmentIds.length > 500) throw new Error('a group holds at most 500 clips here');
+    const c = this.content, list = this._groups();
+    const drafts = new Set((c.materials?.drafts || []).map(d => d?.id));
+    const picked = segmentIds.map(id => { const { ti, seg } = locate(c, id); return { id, ti, seg }; });
+    const inRecord = new Map(); for (const g of list) if (isPlain(g)) for (const m of Array.isArray(g.group_members) ? g.group_members : []) inRecord.set(m, g.id);
+    for (const { id, seg } of picked) {
+      if ((typeof seg.raw_segment_id === 'string' && seg.raw_segment_id) || drafts.has(seg.material_id) || clipExtras(c, seg).some(x => x.key === 'drafts')) throw new Error(`clip ${id} is a compound clip; compound clips are not grouped here (CC-026)`);
+      const have = (typeof seg.group_id === 'string' && seg.group_id) || inRecord.get(id);
+      if (have) throw new Error(`clip ${id} is already in group ${have}; ungroup it first (capcut_ungroup_segments). Nothing was changed`);
+    }
+    const tracks = picked.map(p => p.ti);
+    if (new Set(tracks).size !== tracks.length) throw new Error('clips on the same track are not grouped: every group in real projects has one clip per track, and no sample shows a same-track group (CC-007). Nothing was changed');
+    if (c.group_container === null || c.group_container === undefined) c.group_container = { groups: [] };
+    const mk = idMaker(c), g = clone(GROUP_TEMPLATE);
+    g.id = mk(); g.material_draft.id = mk(); g.material_draft.draft.id = mk();
+    const ordered = [...picked].sort((a, b) => b.ti - a.ti);   // the upper track first, as CapCut lists them
+    g.group_members = ordered.map(p => p.id);
+    for (const p of picked) p.seg.group_id = g.id;
+    c.group_container.groups.push(g);
+    return { groupId: g.id, members: ordered.map(p => ({ segmentId: p.id, trackIndex: p.ti })) };
+  }
+  // by segmentIds: those clips leave their groups (a group left with one clip is dissolved); by groupId: the whole group is dissolved
+  ungroupSegments({ segmentIds, groupId } = {}) {
+    if ((segmentIds === undefined) === (groupId === undefined)) throw new Error('give either segmentIds or groupId');
+    const c = this.content, list = this._groups();
+    const clips = new Map(); for (const tr of c.tracks) for (const s of tr.segments || []) if (isPlain(s)) clips.set(s.id, s);
+    let ids;
+    if (groupId !== undefined) {
+      if (typeof groupId !== 'string' || !groupId) throw new Error('groupId must be a group id');
+      const g = list.find(x => isPlain(x) && x.id === groupId);
+      const members = [...(Array.isArray(g?.group_members) ? g.group_members : []), ...[...clips.values()].filter(s => s.group_id === groupId).map(s => s.id)];
+      if (!g && !members.length) throw new Error(`no group ${groupId} (see capcut_read_timeline, groups)`);
+      ids = new Set(members);
+    } else {
+      if (!Array.isArray(segmentIds) || !segmentIds.length || segmentIds.some(x => typeof x !== 'string' || !x)) throw new Error('segmentIds must be a non-empty list of clip ids');
+      ids = new Set(segmentIds);
+      const inRecord = new Set(list.flatMap(g => (isPlain(g) && Array.isArray(g.group_members) ? g.group_members : [])));
+      for (const id of ids) { const s = clips.get(id); if (!s) throw new Error(`segment not found: ${id}`); if (!(typeof s.group_id === 'string' && s.group_id) && !inRecord.has(id)) throw new Error(`clip ${id} is not in a group. Nothing was changed`); }
+    }
+    const named = [...ids].filter(id => clips.has(id));
+    const r = this._leaveGroups(ids, { clearField: true });
+    const left = r.cleared.filter(id => !ids.has(id));
+    return { ungrouped: named, groupsRemoved: r.dissolved, ...(r.changed.length && { groupsKept: r.changed.map(id => ({ groupId: id, members: list.find(g => g.id === id).group_members })) }), ...(left.length && { alsoUngrouped: left, note: 'a group cannot keep a single clip, so the last clip left the group too' }) };
+  }
+
   // ---------- add media (video/image/audio) ----------
+
   _addMedia(kind, file, opts) {
     if (!fs.existsSync(file)) throw new Error(`file not found: ${file}`);
     const type = kind === 'audio' ? 'extract_music' : (kind === 'image' ? 'photo' : 'video');
@@ -1941,6 +2033,7 @@ export class CapCutDraft {
     if (atUs <= t0 || atUs >= t0 + d) throw new Error('split point must be inside the segment');
     const left = atUs - t0;
     const right = clone(s); right.id = uid();
+    if (typeof right.group_id === 'string') right.group_id = '';   // the new half is not in the group: group_members does not list it (CC-024)
     // clone extra_material_refs so the two halves don't share state
     right.extra_material_refs = copyExtras(this.content, s.extra_material_refs || []);
     const sl = Math.round(left * (s.speed || 1)), sd = s.source_timerange?.duration;
@@ -1953,7 +2046,11 @@ export class CapCutDraft {
     tr.segments.push(right);
     return { left: segId, right: right.id };
   }
-  deleteSegment(segId) { const { tr } = this._find(segId); tr.segments = tr.segments.filter(x => x.id !== segId); this._recalcDuration(); return { deleted: segId }; }
+  deleteSegment(segId) {
+    const { tr } = this._find(segId); tr.segments = tr.segments.filter(x => x.id !== segId);
+    const g = this._leaveGroups(new Set([segId]));   // a group left with one clip is dissolved (CC-024)
+    this._recalcDuration(); return { deleted: segId, ...(g.dissolved.length && { groupDissolved: g.dissolved }) };
+  }
 
   // ---------- ripple editing ----------
   // Ripple tools move whole clips along the timeline and nothing else: keyframes, animations, fades, speed and
@@ -2051,6 +2148,7 @@ export class CapCutDraft {
       }
       this._rippleApply(tracks, newStart, oldTracks, deleted);
       for (const t of c.tracks) t.segments = (t.segments || []).filter(x => !deleted.has(x.id));
+      this._leaveGroups(deleted);
       return this._rippleReport(moves, { durBefore, deleted: segId, ...(covered.length && { alsoDeleted: covered }), shiftedBySec: d / US, tracks, ...(leftInPlace.length && { leftInPlace, leftInPlaceNote: 'these clips overlap the removed time but were not moved or cut' }) });
     });
   }
@@ -2158,6 +2256,19 @@ export class CapCutDraft {
     if (overlaps) issues.push(`${overlaps} overlapping segment(s) on a single track`);
     if (riClash) issues.push(`${riClash} overlapping segment pair(s) share a render_index (ambiguous layer order)`);
     else if (ris.size < [...ris.values()].reduce((n, a) => n + a.length, 0)) warnings.push('some non-overlapping segments share a render_index (harmless; CapCut does this for sequential clips)');
+    {   // groups: the record and the clips must agree, and a group needs 2 clips
+      let list = []; try { list = this._groups(); } catch (e) { warnings.push(e.message); }
+      const clips = new Map(); for (const tr of c.tracks || []) for (const sg of tr.segments || []) clips.set(sg.id, sg);
+      const gids = new Set();
+      for (const g of list) {
+        if (!isPlain(g)) continue; gids.add(g.id);
+        const mem = Array.isArray(g.group_members) ? g.group_members : [];
+        if (mem.length < 2) warnings.push(`group ${g.id} has ${mem.length} clip(s); a group needs 2`);
+        for (const m of mem) { if (!clips.has(m)) warnings.push(`group ${g.id} lists clip ${m}, which does not exist`); else if (clips.get(m).group_id !== g.id) warnings.push(`group ${g.id} lists clip ${m}, whose group_id is ${JSON.stringify(clips.get(m).group_id ?? '')}`); }
+      }
+      const listed = new Map(list.filter(isPlain).map(g => [g.id, new Set(Array.isArray(g.group_members) ? g.group_members : [])]));
+      for (const [id, sg] of clips) if (typeof sg.group_id === 'string' && sg.group_id) { if (!gids.has(sg.group_id)) warnings.push(`clip ${id} names group ${sg.group_id}, which does not exist`); else if (!listed.get(sg.group_id).has(id)) warnings.push(`clip ${id} names group ${sg.group_id}, which does not list it`); }
+    }
     for (const s of (c.materials?.videos || [])) if (s.path && !fs.existsSync(s.path)) issues.push(`missing media file: ${s.path}`);
     // animations that no longer fit their clip (after a trim, split or speed change): CapCut may drop or distort them
     const animMats = new Map((c.materials?.material_animations || []).map(m => [m.id, m]));

@@ -175,11 +175,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Order and states match in CapCut.
   - Result: Built and reviewed (2 reviews, approved). Shipped: rename (`name`), `move_track` (layer order = track order via track_render_index; main track fixed at 0), `delete_track` (needs confirm for tracks with clips; removes their unshared materials and extras; compound clips refused), and `muted` on the MAIN track only (attribute bit 0, clip track_attribute and config.video_mute, all matching in every real timeline). Refused until a CC-007 sample exists: `locked`, `hidden`, and muted on other tracks. Real sweep: 8886 moves, 343 deletes, undo exact, no orphans. Not yet opened in CapCut. Awaiting Treyson's check.
 
-- [ ] **CC-024 · Group and link** · Size S · Evidence A · Needs CC-002
+- [~] **CC-024 · Group and link** · Size S · Evidence A · Needs CC-002
   - Tool: `group_segments`, `ungroup_segments`
   - Scope: Group and ungroup clips. Work out how CapCut stores links and support them if they use the same data.
   - Out of scope: Compound clips.
   - Done when: Grouped clips select together in CapCut, and ungrouping reverses it.
+  - Result: Built and reviewed (1 review; blocker was new clips inheriting a grouped template clip's group_id, fixed with tests). A group is a record in `group_container.groups[]` plus `group_id` on each member (always agree in real data; template taken from the 12 real records). Group needs 2+ clips on different tracks, no merging, no compound clips. Ungroup by group id dissolves it; by clip ids removes only those (group dissolves below 2 members). Delete/ripple/split keep groups consistent; validate warns on bad groups. Links: not supported, no link storage in real data (CC-007). Only text clips are grouped in real data, other kinds unverified. Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-025 · Markers** · Size S · Evidence C · Needs CC-007
   - Tool: `add_marker`, `list_markers`, `delete_marker`
