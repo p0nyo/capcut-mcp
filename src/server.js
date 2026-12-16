@@ -11,6 +11,7 @@ import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.
 import { resolveFont } from './fonts.js';
 import { blendModes, findBlendMode, blendNames } from './blend.js';
 import { findMaskShape, MASK_SHAPE_NAMES } from './mask.js';
+import { SHAPE_NAMES } from './shapes.js';
 import { normalizeStyle, normalizeRangeStyle } from './textstyle.js';
 import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './textpresets.js';
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
@@ -698,6 +699,33 @@ s.tool('capcut_add_sticker', 'Add a CapCut sticker (still or animated) as a clip
     const pro = asset.isPro && { isPro: true, note: 'a Pro sticker: CapCut may ask for a subscription' };
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.addSticker({ ...o, dryRun: true }), ...pro };
     return edit(a, 'add_sticker', d => ({ draft: a.draft, ...d.addSticker(o), ...pro }));
+  }));
+
+// ---- shapes (CC-092) ----
+const SHAPE_SIZE = z.object({ width: z.number().optional(), height: z.number().optional() }).strict();
+const SHAPE_FILL = z.union([z.string(), z.object({ color: z.string().optional(), alpha: z.number().optional() }).strict()]);
+const SHAPE_BORDER = z.union([z.literal('none'), z.object({ color: z.string().optional(), width: z.number().optional(), alpha: z.number().optional() }).strict()]);
+const SHAPE_SHADOW = z.union([z.literal('none'), z.object({ color: z.string().optional(), alpha: z.number().optional(), distance: z.number().optional(), angle: z.number().optional() }).strict()]);
+const shapeArgs = {
+  fill: SHAPE_FILL.optional().describe('"#rrggbb", "none" or { color, alpha 0-1 }; rectangle and ellipse only'),
+  border: SHAPE_BORDER.optional().describe('"none" or { color "#rrggbb", width 0.1-200 (real shapes: 4 to 32), alpha 0-1 }; the colour and width of an arrow'),
+  shadow: SHAPE_SHADOW.optional().describe('"none" or { color "#rrggbb", alpha 0-1, distance 0-100, angle -180 to 180 }'),
+};
+s.tool('capcut_add_shape', 'Add a shape (CC-092) as a clip on a sticker track: rectangle, ellipse or arrow (the shapes seen in real projects). size is in canvas pixels; an arrow takes width and / or height as the horizontal and vertical span of its line (one may be 0). Which end CapCut draws the head on is unverified: it is assumed to be the second point (larger x, or larger y for an upright arrow; which way y points is unverified too). A plain rectangle or ellipse is white with no border and no shadow; a plain arrow has a grey line. x, y: position in the unit of posX / posY (0 is the centre). A free sticker track is used or a new one made. Change it with capcut_edit_shape; move, rotate, trim, split, keyframe, delete and copy it with the usual tools. UNVERIFIED in CapCut: how it looks (see the warnings).',
+  { draft: z.string(), ...tlArg, shape: z.enum(SHAPE_NAMES), size: SHAPE_SIZE.describe('{ width, height } in canvas pixels'), ...shapeArgs, atSec: z.number().min(0), durSec: z.number().positive(),
+    x: z.number().min(-10).max(10).optional().describe('default 0'), y: z.number().min(-10).max(10).optional().describe('default 0'), scale: z.number().positive().max(10).optional().describe('default 1'),
+    trackIndex: z.number().int().min(0).optional().describe('an existing sticker track; default: the first free one, else a new one'), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const o = { shape: a.shape, size: a.size, fill: a.fill, border: a.border, shadow: a.shadow, atUs: sec(a.atSec), durUs: sec(a.durSec), posX: a.x, posY: a.y, scale: a.scale, trackIndex: a.trackIndex };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.addShape({ ...o, dryRun: true }) };
+    return edit(a, 'add_shape', d => ({ draft: a.draft, ...d.addShape(o) }));
+  }));
+s.tool('capcut_edit_shape', 'Change the size (canvas pixels), fill, border or shadow of a shape clip (rectangle, ellipse or arrow; CC-092). Only what is given changes. A shape also used by another clip is copied first. Position, scale, rotation and opacity: capcut_set_props. Session edit, one undo step. UNVERIFIED in CapCut.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the shape clip (see capcut_read_timeline)'), size: SHAPE_SIZE.optional().describe('width, height or both, in canvas pixels'), ...shapeArgs, dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const o = { size: a.size, fill: a.fill, border: a.border, shadow: a.shadow };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.editShape(a.segmentId, { ...o, dryRun: true }) };
+    return edit(a, 'edit_shape', d => ({ draft: a.draft, ...d.editShape(a.segmentId, o) }));
   }));
 
 const EFFECT_SETTINGS = z.record(z.string(), z.number()).describe('settings by name, like { "blur": 0.5 } (the name with or without its "effects_adjust_" start); each value must be inside the range the effect itself gives (shown in the answer)');
