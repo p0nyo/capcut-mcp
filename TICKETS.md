@@ -336,11 +336,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: One of each plays, and in plus out never exceeds the clip length.
   - Result: Built and reviewed (1 review, approved). In, out, combo on video and images; combo and in/out exclude each other; total must fit the clip; durations in timeline time. Only an 'in' had a real example, so out and combo are unverified. A missing asset is refused unless allowMissing. Trim or speed change does not refit animations (validate warns). Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-062 · Video effects** · Size M · Evidence A · Needs CC-004, CC-010
+- [~] **CC-062 · Video effects** · Size M · Evidence A · Needs CC-004, CC-010
   - Tool: `add_effect(draft, asset, atSec, durSec, segmentId, settings)`, `update_effect`, `remove_effect`
   - Scope: Effects on their own track or one clip, with their settings and allowed ranges.
   - Out of scope: AI effects; body and face effects (CC-063).
   - Done when: Both placements work, and changing a setting is visible in CapCut.
+  - Result: Built and reviewed (2 reviews, fixes tested). `capcut_add_effect` / `update_effect` / `remove_effect`: effect on its own track (atSec/durSec) or on one clip. Assets resolve project-first, then catalogue; a new effect must be downloaded, ids/paths never invented. Settings use the asset's own `extra.json` names and ranges (out of range refused); a plain add uses the asset default. Same-track overlap refused; effect must end within the clips (validate warns otherwise); new effect track goes before the audio tracks; delete/ripple_delete drop effect materials only the deleted clip used. Face/body/AI effects refused only when marked in their files (unmarked ones cannot be detected). UNVERIFIED in CapCut: effect-clip `render_index`, track position among video/text tracks, clip-attached layout (one real sample), catalogue `category_id`. Awaiting Treyson's check.
 
 - [ ] **CC-063 · Body and face effects** · Size M · Evidence B · Needs CC-062
   - Tool: `target` option on `add_effect`

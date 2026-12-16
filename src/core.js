@@ -12,6 +12,7 @@ import { GROUP_TEMPLATE } from './grouptemplate.js';
 import { MASK_RANGES, MASK_SHAPES } from './mask.js';
 import { SPEED_MIN, SPEED_MAX, SPEED_PRESETS, readCurvePoints, checkPoints, outputDuration, timeAt, sourceAt } from './speedcurve.js';
 import { chromaPath, CHROMA_RANGES, CHROMA_DEFAULTS, CHROMA_NAME, parseHexColor, toStored, fromStored, readFrame, dominantColor } from './chroma.js';
+import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMaterial, buildTrack, buildSegment } from './effects.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -944,6 +945,7 @@ function describeClip(content, { ti, seg }, mode) {
     if (seg.visible === false) o.visible = false;
     if (seg.reverse === true) o.reverse = true;
     if (extrasError) o.extrasError = extrasError;
+    if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
     if (kfs.length) o.keyframes = kfs.reduce((n, g) => n + (g.pointsTotal || g.points.length), 0);
     const brief = extras.map(({ x, e }) => briefExtra(e, x)).filter(Boolean);
     if (brief.length) o.extras = brief;
@@ -969,6 +971,7 @@ function describeClip(content, { ti, seg }, mode) {
     const rect = num && k.upper_left_x === k.lower_left_x && k.upper_right_x === k.lower_right_x && k.upper_left_y === k.upper_right_y && k.lower_left_y === k.lower_right_y;
     o.crop = rect ? { left: k.upper_left_x, right: 1 - k.upper_right_x, top: k.upper_left_y, bottom: 1 - k.lower_left_y, ...(m.crop_ratio !== undefined && { ratio: m.crop_ratio }) } : { corners: k };
   }
+  if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
   o.keyframes = kfs;
   o.extras = extras.map(({ e }) => e);
   if (dangling.length) o.missingExtras = dangling;
@@ -2511,12 +2514,149 @@ export class CapCutDraft {
     tr.segments.push(right);
     return { left: segId, right: right.id };
   }
+  // effect materials (CC-062) that only the removed clips used go with them
+  _dropEffects(segs) {
+    const c = this.content, fx = new Set((c.materials?.video_effects || []).map(m => m && m.id));
+    for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
+  }
   deleteSegment(segId) {
-    const { tr } = this._find(segId); tr.segments = tr.segments.filter(x => x.id !== segId);
+    const { tr } = this._find(segId), gone = tr.segments.filter(x => x.id === segId); tr.segments = tr.segments.filter(x => x.id !== segId); this._dropEffects(gone);
     const g = this._leaveGroups(new Set([segId]));   // a group left with one clip is dissolved (CC-024)
     this._recalcDuration(); return { deleted: segId, ...(g.dissolved.length && { groupDissolved: g.dissolved }) };
   }
 
+  // ---------- video effects (CC-062) ----------
+  // Layouts and what is UNVERIFIED: see src/effects.js. An effect sits on its own `effect` track (a clip with the effect as its material) or is
+  // listed by one video / image clip. `asset` is { effectId, resourceId, name, path, categoryId, categoryName, template?, params } (the tool resolves it).
+  _timelineEnd() { let m = 0; for (const tr of this.content.tracks) if (tr.type !== 'effect') for (const s of tr.segments || []) if (isPlain(s) && isPlain(s.target_timerange)) m = Math.max(m, s.target_timerange.start + s.target_timerange.duration); return m; }
+  _effectRange(atUs, durUs, what) {
+    if (!Number.isSafeInteger(atUs) || atUs < 0) throw new Error(`${what}: the start must be zero or later`);
+    if (!Number.isSafeInteger(durUs) || durUs <= 0) throw new Error(`${what}: the length must be more than zero`);
+    if (!Number.isSafeInteger(atUs + durUs)) throw new Error('that time is out of range');
+    const end = this._timelineEnd();
+    if (!end) throw new Error('the timeline has no clips yet; an effect needs something under it');
+    if (atUs + durUs > end) throw new Error(`the effect would end at ${(atUs + durUs) / US}s but the clips end at ${end / US}s; it must stay within the timeline`);
+  }
+  _effectFree(tr, atUs, durUs, exceptId) {
+    const hit = (tr.segments || []).find(s => isPlain(s) && s.id !== exceptId && isPlain(s.target_timerange) && atUs < s.target_timerange.start + s.target_timerange.duration && s.target_timerange.start < atUs + durUs);
+    if (hit) throw new Error(`another effect (${hit.id}) is already on that track at ${hit.target_timerange.start / US}s to ${(hit.target_timerange.start + hit.target_timerange.duration) / US}s; choose another effect track or leave trackIndex out for a free one (effects on different tracks may overlap)`);
+  }
+  _effectOf(segId, effectId) {
+    const { tr, s } = this._find(segId), c = this.content;
+    if (tr.type === 'effect') {
+      const m = (c.materials?.video_effects || []).find(x => x && x.id === s.material_id);
+      if (!m) throw new Error(`effect clip ${segId} has no effect material (${s.material_id}); nothing changed`);
+      if (effectId != null && effectId !== m.id) throw new Error(`effectId ${effectId} is not the effect of clip ${segId} (that is ${m.id})`);
+      return { tr, s, m, onTrack: true };
+    }
+    const list = this.clipExtras(segId, 'video_effects');
+    if (effectId == null) {
+      if (list.length === 1) return { tr, s, m: list[0].material, onTrack: false };
+      throw new Error(list.length ? `clip ${segId} has ${list.length} effects (${list.map(x => `${x.id} ${x.material.name}`).join(', ')}); give effectId` : `clip ${segId} has no video effect`);
+    }
+    const f = list.find(x => x.id === effectId);
+    if (!f) throw new Error(`clip ${segId} does not use the effect ${effectId}${list.length ? ` (it has ${list.map(x => x.id).join(', ')})` : ''}`);
+    return { tr, s, m: f.material, onTrack: false };
+  }
+  addEffect({ asset, atUs, durUs, segmentId, trackIndex, settings, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, warnings = [];
+      if (!isPlain(asset) || !asset.effectId || !asset.resourceId) throw new Error('the effect is not fully known (id, resource id and name are needed); it is not invented');
+      const onClip = segmentId != null, timed = atUs != null || durUs != null;
+      if (onClip && (timed || trackIndex != null)) throw new Error('give one place: either segmentId (one clip) or atSec and durSec (its own effect track), not both');
+      if (!onClip && (atUs == null || durUs == null)) throw new Error('give one place: segmentId (one clip) or both atSec and durSec (its own effect track)');
+      const adjust = mergeSettings(asset.params || [], asset.template?.adjust_params, settings, { fresh: true });
+      if (adjust.length === 0 && settings && Object.keys(settings).length) throw new Error('this effect has no settings');
+      if (asset.restricted) warnings.push(`UNVERIFIED: this effect looks like an AI, body or face effect (${asset.restricted}); it was allowed because this project already uses it`);
+      if (!asset.template) warnings.push('UNVERIFIED: a new effect material has category_id and category_name empty (the catalogue does not give them to this tool); CapCut may fill them in');
+      warnings.push('UNVERIFIED: the effect was built from the layout of real effects in other projects; whether CapCut shows it as an effect from this tool has not been confirmed in the app');
+      if (onClip) {
+        const { tr, s } = this._find(segmentId);
+        if (tr.type !== 'video' || !(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`clip ${segmentId} is ${tr.type === 'effect' ? 'an effect clip' : 'not a video or image clip'}; an effect on one clip needs a video or image clip (use atSec and durSec for an effect on its own track)`);
+        const m = buildMaterial(asset, { onClip: true, renderIndex: RENDER_BASE, adjust });
+        const r = attachExtra(c, s, 'video_effects', m);
+        const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+        let at = 0; while (at < refs.length && ['speeds', 'placeholder_infos', 'video_effects'].includes(findMat(c, refs[at])[0])) at++;
+        refs.splice(at, 0, r.id);
+        warnings.push('UNVERIFIED: an effect on one clip follows one real sample (apply_target_type 0, render index 11000, listed after the speed and before the other effects)');
+        return { segmentId, effectId: r.id, name: asset.name, settings: showSettings(adjust, asset.params), warnings };
+      }
+      this._effectRange(atUs, durUs, 'effect');
+      const effTracks = c.tracks.map((t, i) => [t, i]).filter(([t]) => t.type === 'effect');
+      let tr, ti, created = false;
+      if (trackIndex != null) {
+        tr = this._trackAt(trackIndex); ti = trackIndex;
+        if (tr.type !== 'effect') throw new Error(`track ${trackIndex} is a ${tr.type} track, not an effect track`);
+        this._effectFree(tr, atUs, durUs);
+      } else {
+        const free = effTracks.find(([t]) => { try { this._effectFree(t, atUs, durUs); return true; } catch { return false; } });
+        if (free) [tr, ti] = free;
+        else {
+          // real projects put effect tracks before the audio tracks (12 of 12); the later tracks' layer numbers follow their index
+          tr = buildTrack(idMaker(c)()); created = true;
+          const firstAudio = c.tracks.findIndex(t => t.type === 'audio');
+          let at = firstAudio < 0 ? c.tracks.length : firstAudio;
+          try { this._checkLayerIndexes(at, c.tracks.length - 1); } catch { at = c.tracks.length; warnings.push('UNVERIFIED: the effect track was added at the end, not before the audio tracks, because the layer numbers of the tracks after it are not understood'); }
+          c.tracks.splice(at, 0, tr); ti = at; this._renumberTracks(at + 1);
+        }
+      }
+      if (c.config?.render_index_track_mode_on !== true && c.render_index_track_mode_on !== true) warnings.push('UNVERIFIED: this timeline is not in layer mode; the effect clip layer numbers follow the layer mode rule only');
+      const mk = idMaker(c);
+      let ri = RENDER_BASE - 1; for (const t of c.tracks) if (t.type === 'effect') for (const sg of t.segments || []) if (isPlain(sg) && Number.isSafeInteger(sg.render_index) && sg.render_index > ri) ri = sg.render_index;
+      const mat = buildMaterial(asset, { onClip: false, renderIndex: 0, adjust });
+      mat.id = mk(); (c.materials.video_effects = c.materials.video_effects || []).push(mat);
+      const seg = buildSegment({ id: mk(), materialId: mat.id, start: atUs, duration: durUs, renderIndex: ri + 1, trackIndex: ti });
+      tr.segments.push(seg); tr.segments.sort((a, b) => a.target_timerange.start - b.target_timerange.start);
+      this._recalcDuration();
+      warnings.push('UNVERIFIED: the effect clip render index (11000 and up, one more than the highest effect clip) is a guess from the 11008..11011 seen');
+      if (created) warnings.push(`a new effect track was added at index ${ti}`, 'UNVERIFIED: real projects always put effect tracks before the audio tracks, but among the video and text tracks their place varies (after the first video tracks, between or after later ones), so the new track is placed just before the first audio track');
+      return { segmentId: seg.id, effectId: mat.id, trackIndex: ti, ...(created && { newTrack: true }), name: asset.name, atSec: atUs / US, durSec: durUs / US, settings: showSettings(adjust, asset.params), warnings };
+    });
+  }
+  updateEffect({ segmentId, effectId, settings, params, atUs, durUs, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, { tr, s, m, onTrack } = this._effectOf(segmentId, effectId), warnings = [];
+      const wantSettings = settings != null && Object.keys(settings).length > 0, wantTime = atUs != null || durUs != null;
+      if (!wantSettings && !wantTime) throw new Error('nothing to change: give settings, atSec or durSec');
+      if (wantTime && !onTrack) throw new Error('atSec and durSec only move an effect on its own track; an effect on one clip covers the clip (remove it and add it again on another clip)');
+      let adjust;
+      if (wantSettings) adjust = mergeSettings(params && params.length ? params : paramsOfMaterial(m), m.adjust_params, settings);
+      if (wantTime) {
+        const t = s.target_timerange, a = atUs ?? t.start, d = durUs ?? t.duration;
+        this._effectRange(a, d, 'effect'); this._effectFree(tr, a, d, s.id);
+        s.target_timerange = { ...t, start: a, duration: d };
+        tr.segments.sort((x, y) => x.target_timerange.start - y.target_timerange.start);
+      }
+      let id = m.id;
+      if (wantSettings) {
+        if (onTrack) {
+          const others = findReferences(c, m.id).filter(r => !(r.kind === 'clip-main' && r.segmentId === s.id));
+          if (others.length) { const copy = { ...clone(m), id: idMaker(c)(), adjust_params: adjust }; c.materials.video_effects.push(copy); s.material_id = copy.id; id = copy.id; warnings.push('the effect material was shared with another clip, so this clip got its own copy'); }
+          else m.adjust_params = adjust;
+        } else {
+          const rep = replaceExtra(c, s, m.id, x => { x.adjust_params = adjust; });
+          id = rep.id; if (rep.copied) warnings.push('the effect was shared with another clip, so this clip got its own copy');
+        }
+      }
+      this._recalcDuration();
+      const now = onTrack ? (c.materials.video_effects.find(x => x.id === id) || m) : this.clipExtras(segmentId, 'video_effects').find(x => x.id === id)?.material || m;
+      return { segmentId, effectId: id, name: now.name, ...(onTrack && { atSec: s.target_timerange.start / US, durSec: s.target_timerange.duration / US }), settings: showSettings(now.adjust_params, params), ...(warnings.length && { warnings }) };
+    });
+  }
+  removeEffect({ segmentId, effectId, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, { tr, s, m, onTrack } = this._effectOf(segmentId, effectId);
+      if (onTrack) {
+        tr.segments = tr.segments.filter(x => x.id !== s.id);
+        const d = deleteMaterialIfUnreferenced(c, m.id);
+        this._recalcDuration();
+        return { removed: s.id, effectId: m.id, materialDeleted: d.deleted, ...(!tr.segments.length && { note: 'the effect track is now empty and is kept (capcut_delete_track removes it)' }) };
+      }
+      const r = removeExtra(c, s, m.id);
+      if (!r.removed) throw new Error(`the effect ${m.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
+      return { removed: m.id, segmentId, materialDeleted: r.deleted };
+    });
+  }
   // ---------- ripple editing ----------
   // Ripple tools move whole clips along the timeline and nothing else: keyframes, animations, fades, speed and
   // source times are all measured from the clip's own start, so a clip that only moves needs no other change.
@@ -2612,7 +2752,9 @@ export class CapCutDraft {
         else if (t1 > a && ti !== ownIdx) leftInPlace.push(sg.id);
       }
       this._rippleApply(tracks, newStart, oldTracks, deleted);
+      const goneSegs = c.tracks.flatMap(t => (t.segments || []).filter(x => deleted.has(x.id)));
       for (const t of c.tracks) t.segments = (t.segments || []).filter(x => !deleted.has(x.id));
+      this._dropEffects(goneSegs);
       this._leaveGroups(deleted);
       return this._rippleReport(moves, { durBefore, deleted: segId, ...(covered.length && { alsoDeleted: covered }), shiftedBySec: d / US, tracks, ...(leftInPlace.length && { leftInPlace, leftInPlaceNote: 'these clips overlap the removed time but were not moved or cut' }) });
     });
@@ -2846,6 +2988,20 @@ export class CapCutDraft {
         if (total > dur) warnings.push(`segment ${sg.id}: its animations last ${total / US}s but the clip is ${dur / US}s; set them again (capcut_set_animation)`);
         else for (const a of list) if (a.type === 'out' && typeof a.start === 'number' && a.start !== dur - a.duration) warnings.push(`segment ${sg.id}: the out animation does not end with the clip any more; set it again (capcut_set_animation)`);
       }
+    }
+    {   // video effects (CC-062): an effect clip needs its effect, and an effect material needs a user
+      const fx = new Map((c.materials?.video_effects || []).filter(isPlain).map(m => [m.id, m])), used = new Set();
+      for (const tr of c.tracks || []) for (const sg of tr.segments || []) {
+        if (!isPlain(sg)) continue;
+        for (const r of Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []) if (fx.has(r)) used.add(r);
+        if (tr.type !== 'effect') continue;
+        used.add(sg.material_id);
+        if (!fx.has(sg.material_id)) warnings.push(`effect clip ${sg.id} names the effect ${sg.material_id}, which does not exist`);
+        for (const r of Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []) if (!findMat(c, r)[1]) warnings.push(`effect clip ${sg.id} lists ${r}, which does not exist`);
+      }
+      let end = 0; for (const tr of c.tracks || []) if (tr.type !== 'effect') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
+      for (const tr of c.tracks || []) if (tr.type === 'effect') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange) && end > 0 && sg.target_timerange.start + sg.target_timerange.duration > end) warnings.push(`effect clip ${sg.id} ends at ${(sg.target_timerange.start + sg.target_timerange.duration) / US}s, after the last clip (${end / US}s)`);
+      for (const id of fx.keys()) if (!used.has(id)) warnings.push(`effect ${id} (${short(fx.get(id).name, 60)}) is used by no clip`);
     }
     // speed curves: the clip must be as long as the curve says (within a frame)
     const fpsV = typeof c.fps === 'number' && c.fps > 0 ? c.fps : 30;

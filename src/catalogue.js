@@ -250,7 +250,25 @@ export function localAsset(id) {
   const folder = inContainer(path.join(dir, id, subs[0].n));   // several version folders: the newest wins
   let defaultDurSec = null;
   try { const v = JSON.parse(fs.readFileSync(path.join(folder, 'extra.json'), 'utf8'))?.setting?.animation_duration; if (typeof v === 'number' && v > 0 && v < 3600) defaultDurSec = v; } catch { /* no default */ }
-  return { downloaded: true, path: folder, defaultDurSec };
+  const out = { downloaded: true, path: folder, defaultDurSec };
+  try {   // CC-062: the settings of a video effect (effect_adjust_params: effect_key, default, min, max) and the markers of effects that need a person (face, body, AI)
+    const x = JSON.parse(fs.readFileSync(path.join(dir, id, subs[0].n, 'extra.json'), 'utf8'));
+    const list = Array.isArray(x?.setting?.effect_adjust_params) ? x.setting.effect_adjust_params : [];
+    out.params = list.filter(p => p && typeof p.effect_key === 'string' && p.effect_key).map(p => ({ name: p.effect_key, default: typeof p.default === 'number' ? p.default : null, min: typeof p.min === 'number' ? p.min : null, max: typeof p.max === 'number' ? p.max : null }));
+    out.markers = Object.keys(x || {}).concat(Object.keys(x?.setting || {}).map(k => 'setting.' + k)).filter(k => /beauty_face|beauty_body/i.test(k));
+  } catch { /* no extra.json: the settings are unknown */ }
+  return out;
+}
+
+// Find one video effect by id or exact name. { found } or { none } or { ambiguous: [...] }. Effects of every kind share the catalogue type "effect".
+export async function findEffect(query) {
+  const q = norm(String(query).trim());
+  const r = await searchAssets({ query, type: 'effect', limit: 100 });
+  const exact = r.results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q);
+  const ids = new Map(exact.map(a => [a.resourceId || a.id, a]));
+  if (ids.size === 1) return { found: [...ids.values()][0] };
+  if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(a => ({ id: a.id, name: a.name, category: a.category })) };
+  return { none: true };
 }
 
 // Find one video animation by id or exact name, optionally of one kind. { found } or { none } or { ambiguous: [...] } or { wrongKind }.

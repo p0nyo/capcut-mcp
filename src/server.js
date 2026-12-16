@@ -16,7 +16,8 @@ import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
 import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
 import { installModel, MODELS } from './modelinstall.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, TYPES as ASSET_TYPES } from './catalogue.js';
+import { restrictedReason, paramsOfMaterial } from './effects.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -534,6 +535,67 @@ s.tool('capcut_set_animation', 'Set the in, out or combo animation of a video or
 s.tool('capcut_clear_animation', 'Remove the in, out or combo animation of a video or image clip (every animation when kind is left out). Like CapCut, the clip keeps its empty animation entry. A shared animation entry is copied first, so other clips keep theirs. Session edit, one undo step.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), kind: z.enum(['in', 'out', 'combo']).optional() },
   wrap(async a => edit(a, 'clear_animation', d => ({ draft: a.draft, ...d.clearAnimation(a.segmentId, a.kind) }))));
+
+// ---- video effects (CC-062) ----
+// Find the effect the caller named: first among the effects this project already uses (reused as written), then in the local catalogue.
+// Never invents an id or a path: an effect that cannot be resolved with its folder is refused. AI, body and face effects are CC-063 and refused.
+async function resolveEffect(content, query) {
+  const q = String(query ?? '').trim().normalize('NFKC').toLowerCase();
+  if (!q) throw new Error('asset must be a name or an id');
+  const same = x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q;
+  const mine = new Map();
+  for (const m of content.materials?.video_effects || []) if (m && m.type === 'video_effect' && [m.id, m.effect_id, m.resource_id, m.name].some(same) && m.resource_id) mine.set(m.resource_id, m);
+  let asset, f;
+  if (mine.size > 1) throw new Error(`"${query}" matches ${mine.size} effects this project uses (${[...mine.values()].map(m => `${m.name} ${m.resource_id}`).join('; ')}); use the id`);
+  if (mine.size === 1) {
+    const [t] = mine.values();
+    asset = { effectId: t.effect_id || t.resource_id, resourceId: t.resource_id, name: t.name, path: t.path, categoryId: t.category_id, categoryName: t.category_name, template: t };
+  } else {
+    let r;
+    try { r = await findEffect(query); } catch (e) { throw new Error(`"${query}" is not an effect this project uses, and the catalogue could not be read: ${e.message}`); }
+    if (r.ambiguous) throw new Error(`"${query}" matches several effects (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.category ? ' in ' + a.category : ''}`).join('; ')}); use the id`);
+    if (r.none) throw new Error(`no effect "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type effect)`);
+    f = r.found;
+    asset = { effectId: f.resourceId || f.id, resourceId: f.resourceId || f.id, name: f.name, categoryName: f.category || '' };
+  }
+  const local = localAsset(asset.resourceId);
+  if (!asset.template) {
+    if (!local.downloaded) throw new Error(`"${asset.name}" is not downloaded in CapCut on this computer (this tool does not download anything and does not invent its folder). Open it in CapCut's effects panel once, then try again`);
+    asset.path = local.path;
+  }
+  asset.params = local.params;
+  const why = restrictedReason({ categoryName: asset.categoryName, name: asset.name, markers: local.markers });
+  if (why && asset.template) asset.restricted = why;   // already used in this project: allowed, with a warning
+  else if (why) throw new Error(`"${asset.name}" is refused: ${why}. AI, body and face effects are not supported by capcut_add_effect (planned as CC-063). The check is a guess from category and file names (UNVERIFIED)`);
+  return asset;
+}
+const EFFECT_SETTINGS = z.record(z.string(), z.number()).describe('settings by name, like { "blur": 0.5 } (the name with or without its "effects_adjust_" start); each value must be inside the range the effect itself gives (shown in the answer)');
+s.tool('capcut_add_effect', 'Add a video effect (CC-062), in one of two places: on its own effect track for a time range (atSec and durSec; a free effect track is used or a new one made; effects on the same track may not overlap, effects on different tracks may), or on one video or image clip (segmentId; it covers the whole clip). Give one place only. asset: the effect\'s name or id; it is looked up among the effects this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type effect). The effect must be downloaded in CapCut (nothing is downloaded or invented); a name or id that matches several effects is refused. settings: values by name inside the range the effect gives (an out-of-range value or an unknown name is refused; the answer lists the names and ranges). AI, body and face effects are refused (CC-063). A time range must stay within the clips of the timeline. dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. Parts not seen in real CapCut projects are listed in the answer\'s warnings as UNVERIFIED.',
+  { draft: z.string(), ...tlArg, asset: z.string().describe('effect name or id'), atSec: z.number().min(0).optional().describe('start on the timeline, seconds (own track)'), durSec: z.number().positive().optional().describe('length, seconds (own track)'),
+    segmentId: z.string().optional().describe('put the effect on this one video or image clip instead'), trackIndex: z.number().int().min(0).optional().describe('an existing effect track (own track only); default: the first free one, else a new one'),
+    settings: EFFECT_SETTINGS.optional(), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const asset = await resolveEffect(view(a.draft, a.timeline).d.content, a.asset);
+    const o = { asset, atUs: sec(a.atSec), durUs: sec(a.durSec), segmentId: a.segmentId, trackIndex: a.trackIndex, settings: a.settings };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.addEffect({ ...o, dryRun: true }) };
+    return edit(a, 'add_effect', d => ({ draft: a.draft, ...d.addEffect(o) }));
+  }));
+// the settings an existing effect offers (ranges come from the asset's own folder; not downloaded = names only)
+const effectParams = (d, a) => { const m = d._effectOf(a.segmentId, a.effectId).m, l = m.resource_id ? localAsset(m.resource_id) : {}; return l.params && l.params.length ? l.params : paramsOfMaterial(m); };
+s.tool('capcut_update_effect', 'Change a video effect (CC-062): its settings (values by name, inside the range the effect gives; unknown names and out-of-range values are refused; the range is read from the effect\'s own folder, so an effect that is not downloaded cannot have its settings changed), and for an effect on its own track also atSec and durSec (same rules as capcut_add_effect: within the timeline, no overlap on its track). segmentId is the effect clip, or the video or image clip that carries the effect (then effectId says which when it has several). An effect shared with another clip is copied first. dryRun: true shows the result and changes nothing. Session edit, one undo step.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the effect clip, or the clip that carries the effect'), effectId: z.string().optional().describe('which effect, when a clip carries several (see capcut_read_segment)'),
+    settings: EFFECT_SETTINGS.optional(), atSec: z.number().min(0).optional(), durSec: z.number().positive().optional(), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const o = { segmentId: a.segmentId, effectId: a.effectId, settings: a.settings, atUs: sec(a.atSec), durUs: sec(a.durSec) };
+    if (a.dryRun) { const d = view(a.draft, a.timeline).d; return { draft: a.draft, ...d.updateEffect({ ...o, params: effectParams(d, a), dryRun: true }) }; }
+    return edit(a, 'update_effect', d => ({ draft: a.draft, ...d.updateEffect({ ...o, params: effectParams(d, a) }) }));
+  }));
+s.tool('capcut_remove_effect', 'Remove a video effect (CC-062): an effect clip on its own track (the clip and its effect material go; an emptied effect track is kept), or the effect of a video or image clip (effectId when the clip has several). Nothing else is touched; an effect still used elsewhere is refused. dryRun: true shows the result. Session edit, one undo step.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the effect clip, or the clip that carries the effect'), effectId: z.string().optional(), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeEffect({ segmentId: a.segmentId, effectId: a.effectId, dryRun: true }) };
+    return edit(a, 'remove_effect', d => ({ draft: a.draft, ...d.removeEffect({ segmentId: a.segmentId, effectId: a.effectId }) }));
+  }));
 
 s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
   { draft: z.string(), ...tlArg, segmentId: z.string(), property: z.string().describe(`one of: ${KEYFRAME_PROPERTIES.join(', ')}`),
