@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { inspectMedia, resolveStored } from './media.js';
+import { FORMATS, SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 
 export const COVER_NAME = 'draft_cover.jpg';
 export const COVER_FITS = ['fill', 'contain'];
@@ -107,15 +108,10 @@ export function scaleFilter(w, h, fit) {
     ? `scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`
     : `scale=${w}:${h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${w}:${h},setsar=1`);
 }
-// Input formats that may be opened. A playlist-like format (concat, hls, ...) is refused whatever the file is called:
-// ffmpeg picks the format from the file's content, so a .jpg that is really an ffconcat list would otherwise pull in sibling files.
-export const FORMATS = 'mov,mp4,matroska,webm,avi,mpegts,mpeg,flv,asf,gif,image2,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe,wav,mp3,aac,flac,ogg,mpegvideo,h264,hevc';
-export function assertPlainFormat(file) {
-  try { execFileSync('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file', '-format_whitelist', FORMATS, '-show_entries', 'format=format_name', '-of', 'csv=p=0', `file:${file}`], { timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 16 }); }
-  catch (e) { if (e.code === 'ENOENT') throw new Error('ffprobe is not installed, so the file cannot be checked; install ffmpeg first'); throw new Error(`${path.basename(file)} is not an ordinary image or video file (playlists and unknown formats are refused); nothing was changed`); }
-}
+// Input formats that may be opened (shared list, see ffsafe.js): a playlist-like format (concat, hls, ...) is refused whatever the file is called.
+export { FORMATS, assertPlainFormat };
 export function ffmpegArgs(input, out, { w, h, fit = 'fill', seekUs }) {
-  return ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-format_whitelist', FORMATS, ...(seekUs > 0 ? ['-ss', (seekUs / US).toFixed(6)] : []), '-i', input,
+  return ['-nostdin', '-v', 'error', ...SAFE_INPUT, ...(seekUs > 0 ? ['-ss', (seekUs / US).toFixed(6)] : []), '-i', input,
     '-frames:v', '1', '-an', '-sn', '-dn', '-map_metadata', '-1', '-vf', scaleFilter(w, h, fit), '-pix_fmt', 'yuvj420p', '-q:v', '3',
     '-fflags', '+bitexact', '-flags:v', '+bitexact', '-c:v', 'mjpeg', '-f', 'image2pipe', '-y', out];
 }

@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
+import { SAFE_INPUT } from './ffsafe.js';
 import { resolveStored } from './media.js';
 
 const US = 1e6;
@@ -116,14 +117,14 @@ export async function extractAudio(file, startUs, durUs, dir) {
   if (durUs > MAX_AUDIO_SEC * US) throw new Error(`the clip is longer than ${MAX_AUDIO_SEC / 60} minutes of speech; split it first`);
   const input = `file:${file}`;
   if (ffprobe) {
-    let r; try { r = await run(ffprobe, ['-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', input], { timeoutMs: 60e3 }); }
+    let r; try { r = await run(ffprobe, ['-v', 'error', ...SAFE_INPUT, '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', input], { timeoutMs: 60e3 }); }
     catch (e) { throw new Error(`could not read the media file: ${e.message}`); }
     if (r.code !== 0) throw new Error(`the media file cannot be read (damaged or not a media file?): ${tail(r.stderr) || 'ffprobe failed'}`);
     if (!/\d/.test(r.stdout)) throw new Error('the media has no audio track, so there is no speech to transcribe');
   }
   const wav = path.join(dir, 'audio.wav');
   let r;
-  try { r = await run(ffmpeg, ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-ss', sec6(startUs), '-t', sec6(durUs), '-i', input, '-vn', '-sn', '-dn', '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', '-y', wav], { timeoutMs: FFMPEG_TIMEOUT_MS }); }
+  try { r = await run(ffmpeg, ['-nostdin', '-v', 'error', ...SAFE_INPUT, '-ss', sec6(startUs), '-t', sec6(durUs), '-i', input, '-vn', '-sn', '-dn', '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', '-y', wav], { timeoutMs: FFMPEG_TIMEOUT_MS }); }
   catch (e) { throw new Error(`could not extract the audio: ${e.message}`); }
   if (r.code !== 0) throw new Error(`could not extract the audio (damaged media?): ${tail(r.stderr) || 'ffmpeg failed'}`);
   let size = 0; try { size = fs.statSync(wav).size; } catch {}

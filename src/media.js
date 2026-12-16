@@ -7,6 +7,7 @@
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
+import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 
 const US = 1e6;
 export const LENGTH_TOLERANCE_US = 100000;   // a file counts as the same length within 0.1 s
@@ -75,7 +76,7 @@ export const hasFfprobe = () => {
 };
 function probe(file, timeout = 15000) {
   try {
-    const j = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', file], { timeout, maxBuffer: 1 << 20 }).toString());
+    const j = JSON.parse(execFileSync('ffprobe', ['-v', 'error', ...SAFE_INPUT, '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', '-i', file], { timeout, maxBuffer: 1 << 20 }).toString());
     const types = (j.streams || []).map(s => s.codec_type), d = parseFloat(j.format?.duration);
     return { ok: types.length > 0, hasVideo: types.includes('video'), hasAudio: types.includes('audio'), durationUs: Number.isFinite(d) ? Math.round(d * US) : null };
   } catch { return { ok: false }; }
@@ -87,7 +88,7 @@ export function describeFile(file, timeout = 15000) {
     const kind = IMAGE_EXT.has(ext) ? 'image' : VIDEO_EXT.has(ext) ? 'video' : AUDIO_EXT.has(ext) ? 'audio' : null;
     return { size, kind, canBeAudio: kind === 'audio' || kind === 'video', durationUs: null, lengthChecked: false, readable: kind !== null };
   }
-  if (IMAGE_EXT.has(ext)) return { size, kind: 'image', canBeAudio: false, durationUs: null, lengthChecked: true, readable: true };
+  if (IMAGE_EXT.has(ext)) { try { assertPlainFormat(file); } catch { return { size, kind: null, canBeAudio: false, durationUs: null, lengthChecked: true, readable: false }; } return { size, kind: 'image', canBeAudio: false, durationUs: null, lengthChecked: true, readable: true }; }
   const p = probe(file, timeout);
   if (!p.ok) return { size, kind: null, canBeAudio: false, durationUs: null, lengthChecked: true, readable: false };
   return { size, kind: p.hasVideo ? 'video' : 'audio', canBeAudio: p.hasAudio, durationUs: p.durationUs, lengthChecked: true, readable: true };
@@ -262,7 +263,7 @@ export function applyMetaSwaps(meta, swaps) {
 // `-protocol_whitelist file` so the file can never make ffprobe open a network address or another protocol.
 // Returns { kind: 'video' | 'image' | 'audio', hasAudio, durationUs (null for an image), width, height }.
 // A video stream marked as attached picture (cover art in an mp3) is not video.
-export const inspectArgs = file => ['-v', 'error', '-protocol_whitelist', 'file', '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height:stream_disposition=attached_pic', '-of', 'json', '-i', file];
+export const inspectArgs = file => ['-v', 'error', ...SAFE_INPUT, '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height:stream_disposition=attached_pic', '-of', 'json', '-i', file];
 const VIDEO_CODECS = new Set(['h264', 'mpeg4', 'mpeg2video', 'mpeg1video', 'vp8', 'vp9', 'prores', 'msmpeg4v3', 'wmv3', 'theora', 'dnxhd', 'cfhd']);
 export function inspectMedia(file) {
   if (typeof file !== 'string' || file === '') throw new Error('file must be a path');

@@ -6,6 +6,7 @@ import os from 'os';
 import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import { applyMetaSwaps, inspectMedia } from './media.js';
+import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
@@ -142,11 +143,11 @@ export function listTimelines(name) {
 }
 
 function probeDur(file) {
-  try { return Math.round(parseFloat(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file]).toString().trim()) * US); }
+  try { return Math.round(parseFloat(execFileSync('ffprobe', ['-v', 'error', ...SAFE_INPUT, '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', `file:${file}`]).toString().trim()) * US); }
   catch { return 5 * US; }
 }
 function probeWH(file) {
-  try { const [w, h] = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', file]).toString().trim().split('x').map(Number); return { w: w || 1920, h: h || 1080 }; }
+  try { const [w, h] = execFileSync('ffprobe', ['-v', 'error', ...SAFE_INPUT, '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', `file:${file}`]).toString().trim().split('x').map(Number); return { w: w || 1920, h: h || 1080 }; }
   catch { return { w: 1920, h: 1080 }; }
 }
 
@@ -1493,6 +1494,7 @@ export class CapCutDraft {
 
   _addMedia(kind, file, opts) {
     if (!fs.existsSync(file)) throw new Error(`file not found: ${file}`);
+    assertPlainFormat(file, { ifMissing: 'skip' });   // a playlist disguised as media is refused, not followed
     const type = kind === 'audio' ? 'extract_music' : (kind === 'image' ? 'photo' : 'video');
     const tplType = kind === 'image' ? (this.templates().image ? 'image' : 'video') : kind;
     const tpl = this.templates()[tplType];
