@@ -10,8 +10,7 @@
 //  - range: the bundle's own scripts clamp brightness, contrast, saturation, temperature, tint, highlight, shadow, light_sensation to -1..1 and
 //    fade to 0..1, vignetting is declared Range {-1, 1}. sharpen / clear / particle (grain) are used as 0..1 (taken as 0..1, the safe part).
 //  - every real value is 0 (no real project holds a touched slider), so "UI value = stored value * 100" is NOT proven: UNVERIFIED.
-// HSL (CC-067) is a separate material (`materials.hsl`, listed right after the adjust effects, segment.enable_hsl); it can be added to the same
-// `settings` / `reset` of capcut_adjust without changing anything here.
+// HSL (CC-067) is a separate material (`materials.hsl`, listed right after the adjust effects, segment.enable_hsl): see hsl.js.
 const K = 100;   // UI unit = stored value * 100
 // UI name, stored type, version string (the highest DefaultAdjustBundle/<type>_vN folder; "" when none; only sharpen v1, particle v2, vignetting v1,
 // clear "" and fade "" were seen in real projects), range in UI units, seen (type found in a real project)

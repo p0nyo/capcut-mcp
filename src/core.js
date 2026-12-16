@@ -14,6 +14,7 @@ import { SPEED_MIN, SPEED_MAX, SPEED_PRESETS, readCurvePoints, checkPoints, outp
 import { chromaPath, CHROMA_RANGES, CHROMA_DEFAULTS, CHROMA_NAME, parseHexColor, toStored, fromStored, readFrame, dominantColor } from './chroma.js';
 import { strengthToValue, valueToStrength, filterValue, filterStrength, withStrength, buildFilterMaterial } from './filters.js';
 import { isAdjustMaterial, byType, adjustValue, parseSettings, parseReset, showAdjust, buildAdjust, findSource, insertIndex, toStored as adjToStored, inRange } from './adjust.js';
+import { splitHsl, showHsl, hslName, hslValues, findHslSource, buildHsl, hslIndex, isHslMaterial, validHsl, bandByType } from './hsl.js';
 import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMaterial, buildTrack, buildSegment } from './effects.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
@@ -880,6 +881,8 @@ function describeExtra({ id, key, material: m }, cap = 200) {
       if (cs !== undefined && cs !== null && cs !== false) e.curveSpeed = isPlain(cs) ? prune({ name: short(cs.name, cap), points: Array.isArray(cs.curve_speed_points) ? cs.curve_speed_points.length : Array.isArray(cs.speed_points) ? cs.speed_points.length : Array.isArray(cs.points) ? cs.points.length : undefined }) : cs;
       return e;
     }
+    case 'hsl': if (isHslMaterial(m)) return { kind: 'hsl', ...base, band: hslName(m), ...hslValues(m) };
+      return { kind: 'hsl', ...base, settings: scalars(m) };
     case 'canvases': return { kind: 'canvas', ...base, settings: scalars(m) };
     case 'material_animations': return { kind: 'animation', ...base, animations: objs(m.animations).slice(0, 10).map(a => prune({ type: short(a.type, cap), name: short(a.name, cap), startSec: typeof a.start === 'number' ? sec3(a.start) : undefined, durSec: sec3(a.duration) })) };
     case 'audio_fades': return { kind: 'audio_fade', ...base, fadeInSec: sec3(m.fade_in_duration) ?? 0, fadeOutSec: sec3(m.fade_out_duration) ?? 0 };
@@ -895,6 +898,13 @@ function describeExtra({ id, key, material: m }, cap = 200) {
       return prune({ kind: 'unknown', key, id, type: m.type, name: typeof m.name === 'string' ? short(m.name, cap) : undefined });
   }
 }
+// { brightness: 20, hsl: { red: { hue, saturation, lightness } } } from the described extras of a clip; undefined when there are none
+function adjustOf(extras) {
+  const out = Object.fromEntries(extras.filter(e => e.kind === 'adjust').map(e => [e.name, e.value])), hsl = {};
+  for (const e of extras) if (e.kind === 'hsl' && e.band) { let k = e.band; for (let i = 2; k in hsl; i++) k = `${e.band} ${i}`; hsl[k] = { hue: e.hue, saturation: e.saturation, lightness: e.lightness }; }
+  if (Object.keys(hsl).length) out.hsl = hsl;
+  return Object.keys(out).length ? out : undefined;
+}
 // short one-line form for the summary; undefined = not interesting enough for a short read
 function briefExtra(e, x) {
   const k = x.key;
@@ -906,6 +916,7 @@ function briefExtra(e, x) {
     case 'audio_fade': return `audio_fade: in ${e.fadeInSec}s, out ${e.fadeOutSec}s`;
     case 'effect': return `effect: ${e.name || e.type || '?'}`;
     case 'adjust': return `adjust: ${e.name} ${e.value}`;
+    case 'hsl': return e.band ? `hsl: ${e.band} ${e.hue}/${e.saturation}/${e.lightness}` : 'hsl';
     case 'filter': return `filter: ${e.name || '?'}${e.strength !== null && e.strength !== undefined ? ' ' + e.strength : ''}`;
     case 'mask': return `mask: ${e.name || e.type || '?'}`;
     case 'unknown': return `unknown: ${short(k, 60)}/${short(typeof e.type === 'string' ? e.type : '?', 60)}`;
@@ -955,7 +966,7 @@ function describeClip(content, { ti, seg }, mode) {
     if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
     if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
     if (kfs.length) o.keyframes = kfs.reduce((n, g) => n + (g.pointsTotal || g.points.length), 0);
-    const adj = extras.filter(o => o.e.kind === 'adjust'); if (adj.length) o.adjust = Object.fromEntries(adj.map(o2 => [o2.e.name, o2.e.value]));
+    const adj = adjustOf(extras.map(o2 => o2.e)); if (adj) o.adjust = adj;
     const brief = extras.map(({ x, e }) => briefExtra(e, x)).filter(Boolean);
     if (brief.length) o.extras = brief;
     if (dangling.length) o.missingExtras = dangling;
@@ -982,7 +993,7 @@ function describeClip(content, { ti, seg }, mode) {
   }
   if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
   if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
-  { const adj = extras.filter(o2 => o2.e.kind === 'adjust'); if (adj.length) o.adjust = Object.fromEntries(adj.map(o2 => [o2.e.name, o2.e.value])); }
+  { const adj = adjustOf(extras.map(o2 => o2.e)); if (adj) o.adjust = adj; }
   o.keyframes = kfs;
   o.extras = extras.map(({ e }) => e);
   if (dangling.length) o.missingExtras = dangling;
@@ -2095,15 +2106,31 @@ export class CapCutDraft {
       const c = this.content, { tr, s } = this._find(segmentId), warnings = [];
       if (tr.type !== 'video') throw new Error(`segment ${segmentId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips can be adjusted`);
       if (!(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segmentId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; adjust the clips inside it' : 'not a video or image clip'}`);
-      const sets = parseSettings(settings), resets = parseReset(reset);
-      if (!sets.length && !resets) throw new Error('nothing to do: give settings ({ "brightness": 20 }) or reset (true, or a list of names)');
-      if (sets.length && resets) throw new Error('give settings or reset, not both (reset first, then set)');
+      // HSL (CC-067): settings.hsl and the reset names "hsl" / "hsl.<colour>" are the `materials.hsl` entries (src/hsl.js)
+      const split = splitHsl(settings, reset), { sets: hslSets, hslReset } = split;
+      const sets = parseSettings(split.sliders), resets = parseReset(split.sliderReset);
+      if (!sets.length && !resets && !hslSets.length && !hslReset) throw new Error('nothing to do: give settings ({ "brightness": 20 }) or reset (true, or a list of names)');
+      const setting = sets.length + hslSets.length > 0;
+      if (setting && (resets || hslReset)) throw new Error('give settings or reset, not both (reset first, then set)');
       const mine = () => this.clipExtras(segmentId, 'effects').filter(x => isAdjustMaterial(x.material));
       for (const adj of [...sets.map(x => x.adj), ...(resets || [])]) {
         const n = mine().filter(x => x.material.type === adj.type).length;
         if (n > 1) throw new Error(`clip ${segmentId} lists ${n} "${adj.name}" entries; this tool handles one per slider, so nothing changed`);
       }
-      const before = showAdjust(mine());
+      const myHsl = () => this.clipExtras(segmentId, 'hsl').filter(x => isHslMaterial(x.material));
+      const bandEntry = b => myHsl().find(x => x.material.hsl_color_type === b.type);
+      for (const b of [...hslSets.map(x => x.band), ...(hslReset?.bands || []), ...(hslReset?.all ? myHsl().map(x => bandByType(x.material.hsl_color_type)).filter(Boolean) : [])]) {
+        const n = myHsl().filter(x => x.material.hsl_color_type === b.type).length;
+        if (n > 1) throw new Error(`clip ${segmentId} lists ${n} hsl "${b.name}" entries; this tool handles one per colour, so nothing changed`);
+      }
+      const hslTargets = () => !hslReset ? [] : hslReset.all ? myHsl() : hslReset.bands.map(bandEntry).filter(Boolean);
+      const hslKeys = objs(s.common_keyframes).some(g => typeof g.property_type === 'string' && g.property_type.startsWith('KFTypeHsl'));
+      if (hslKeys && hslTargets().length) {
+        const sliders = reset === true ? Object.keys(showAdjust(mine())) : [];
+        throw new Error(`clip ${segmentId} has HSL keyframes, which this tool cannot edit or remove, so its hsl entries are left as they are; nothing changed${sliders.length ? `. To reset only the sliders, name them instead of reset: true: ${JSON.stringify(sliders)}` : ''}`);
+      }
+      const show = () => { const h = showHsl(myHsl()); return { ...showAdjust(mine()), ...(Object.keys(h).length && { hsl: h }) }; };
+      const before = show();
       let changed = false;
       const setNow = [], resetNow = [];
       if (resets) {
@@ -2115,6 +2142,30 @@ export class CapCutDraft {
           resetNow.push(adj.name); changed = true;
         }
       }
+      for (const x of hslTargets()) {
+        const name = `hsl.${hslName(x.material)}`, r = removeExtra(c, s, x.id);
+        if (!r.removed) throw new Error(`the "${name}" entry ${x.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
+        resetNow.push(name); changed = true;
+      }
+      if (hslReset && resetNow.some(n => n.startsWith('hsl.')) && !myHsl().length && s.enable_hsl === true) s.enable_hsl = false;
+      for (const { band, values } of hslSets) {
+        const cur = bandEntry(band);
+        if (cur) {
+          const listed = refList(s).filter(x => x === cur.id).length;
+          if (listed === 1 && Object.entries(values).every(([k, v]) => cur.material[k] === v)) continue;
+          const rep = replaceExtra(c, s, cur.id, x => { Object.assign(x, values); });
+          const l = refList(s); for (let i = l.length - 1; i >= 0; i--) if (l[i] === rep.id && l.indexOf(rep.id) !== i) l.splice(i, 1);
+          if (rep.copied) warnings.push(`the "hsl.${band.name}" entry was shared with another clip, so this clip got its own copy`);
+          setNow.push(`hsl.${band.name}`); changed = true; continue;
+        }
+        const src = findHslSource(c, source || findSource(c, null));
+        if (!src) throw new Error('this project has no adjustment or hsl entry yet and CapCut\'s adjust bundle was not found in its effect cache on this computer, so its folder cannot be named (this tool does not invent paths); open HSL on one clip in CapCut once, then try again');
+        const r = attachExtra(c, s, 'hsl', buildHsl(band, values, src));
+        const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+        refs.splice(hslIndex(refs, id => findMat(c, id)[0], id => isAdjustMaterial(findMat(c, id)[1])), 0, r.id);
+        setNow.push(`hsl.${band.name}`); changed = true;
+      }
+      if (hslSets.length && s.enable_hsl !== true) { s.enable_hsl = true; changed = true; }
       for (const { adj, ui } of sets) {
         const value = adjToStored(ui), cur = mine().find(x => x.material.type === adj.type);
         if (cur) {
@@ -2132,9 +2183,15 @@ export class CapCutDraft {
         refs.splice(insertIndex(refs, id => findMat(c, id)[0], id => findMat(c, id)[1]?.type, adj.type), 0, r.id);
         setNow.push(adj.name); changed = true;
       }
-      if (sets.length && s.enable_adjust !== true) { s.enable_adjust = true; changed = true; }
-      const now = showAdjust(mine());
-      if (sets.length && changed) {
+      if (setting && s.enable_adjust !== true) { s.enable_adjust = true; changed = true; }
+      const now = show();
+      if (hslSets.length && changed) {
+        warnings.push('UNVERIFIED in CapCut: no real project holds a moved HSL slider (every real hsl entry is red with 0, 0, 0). hue, saturation and lightness are stored as whole numbers from -100 to 100 and the colour as hsl_color_type 1 to 8, as the app\'s engine code reads them');
+        const unseen = hslSets.filter(x => x.band.type !== 1).map(x => x.band.name);
+        if (unseen.length) warnings.push(`UNVERIFIED: ${unseen.join(', ')} - no real project holds an hsl entry of this colour, so its number and swatch come from the app's code`);
+        if (hslKeys) warnings.push('this clip has HSL keyframes; they may override the values set here');
+      }
+      if (sets.length && setNow.some(n => !n.startsWith('hsl.'))) {
         warnings.push('UNVERIFIED in CapCut: no real project holds a slider that was moved (every real adjustment entry has value 0). The stored value is the slider / 100 (the app\'s adjust scripts clamp most to -1..1, fade to 0..1), the entry layout is copied from real untouched entries');
         const fresh = sets.filter(x => !byType(x.adj.type)?.seen && setNow.includes(x.adj.name)).map(x => x.adj.name);
         if (fresh.length) warnings.push(`UNVERIFIED: ${fresh.join(', ')} - no real project holds an entry of this type, so its type name and version string come from the app's bundle folder names`);
@@ -2589,7 +2646,7 @@ export class CapCutDraft {
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(isAdjustMaterial)].map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(isAdjustMaterial), ...(c.materials?.hsl || []).filter(isHslMaterial)].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -3232,6 +3289,29 @@ export class CapCutDraft {
         if (!listed.has(m.id)) warnings.push(`adjustment ${m.id} (${a.name}) is used by no clip`);
         const ui = adjustValue(m);
         if (ui === null || !inRange(a, ui)) warnings.push(`adjustment ${m.id} (${a.name}) has a value of ${JSON.stringify(m.value)}, outside ${a.min / 100} to ${a.max / 100}`);
+      }
+    }
+    {   // HSL (CC-067): an hsl entry needs a video clip with enable_hsl, a known colour, whole numbers -100..100, and one entry per colour on a clip
+      const listed = new Set();
+      for (const tr of c.tracks || []) for (const sg of tr.segments || []) {
+        if (!isPlain(sg)) continue;
+        const seen = new Map();
+        for (const r of new Set(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])) {
+          const [k, m] = findMat(c, r);
+          if (k !== 'hsl' || !isHslMaterial(m)) continue;
+          listed.add(r);
+          const b = bandByType(m.hsl_color_type);
+          if (b) seen.set(b.name, (seen.get(b.name) || 0) + 1);
+          if (tr.type !== 'video') warnings.push(`clip ${sg.id} (${tr.type}) lists an hsl entry; only video and image clips can be adjusted`);
+          else if (sg.enable_hsl !== true) warnings.push(`clip ${sg.id} lists an hsl entry but enable_hsl is off`);
+        }
+        for (const [n, k] of seen) if (k > 1) warnings.push(`segment ${sg.id} lists ${k} hsl "${n}" entries; this tool handles one per colour`);
+      }
+      for (const m of c.materials?.hsl || []) {
+        if (!isHslMaterial(m)) continue;
+        if (!listed.has(m.id)) warnings.push(`hsl entry ${m.id} (${hslName(m)}) is used by no clip`);
+        if (!bandByType(m.hsl_color_type) && m.hsl_color_type !== 9) warnings.push(`hsl entry ${m.id} has an unknown colour number ${JSON.stringify(m.hsl_color_type)}`);
+        for (const [f, v] of Object.entries(hslValues(m))) if (!validHsl(v)) warnings.push(`hsl entry ${m.id} (${hslName(m)}) has a ${f} of ${JSON.stringify(m[f])}, not a whole number from -100 to 100`);
       }
     }
     // speed curves: the clip must be as long as the curve says (within a frame)
