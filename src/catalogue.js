@@ -64,7 +64,8 @@ const FIELDS = `json_extract(v,'$.common_attr.id') AS id, json_extract(v,'$.comm
   json_extract(v,'$.common_attr.effect_type') AS et, json_extract(v,'$.common_attr.sub_type') AS st, json_extract(v,'$.common_attr.title') AS name,
   COALESCE(
     CASE WHEN json_valid(json_extract(v,'$.common_attr.extra')) THEN json_extract(json_extract(v,'$.common_attr.extra'),'$.is_vip') END,
-    CASE WHEN json_valid(json_extract(v,'$.common_attr.business_info.json_str')) THEN json_extract(json_extract(v,'$.common_attr.business_info.json_str'),'$.is_vip') END) AS vip`;
+    CASE WHEN json_valid(json_extract(v,'$.common_attr.business_info.json_str')) THEN json_extract(json_extract(v,'$.common_attr.business_info.json_str'),'$.is_vip') END) AS vip,
+  json_extract(v,'$.sticker.sticker_type') AS stk`;
 const SQL = `
 WITH b AS MATERIALIZED (
   SELECT url, CASE WHEN json_valid(CAST(response_body AS TEXT)) THEN CAST(response_body AS TEXT) ELSE '{}' END AS body FROM http_cache
@@ -83,7 +84,7 @@ SELECT cat, ${FIELDS}, NULL AS artist FROM items
 WHERE json_extract(v,'$.common_attr.effect_type') IN (${Object.keys(TYPE_BY_EFFECT_TYPE).join(',')})
 UNION ALL
 SELECT NULL, CAST(json_extract(i.value,'$.id') AS TEXT), json_extract(i.value,'$.web_id'), -1, NULL, json_extract(i.value,'$.title'),
-  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, json_extract(i.value,'$.author')
+  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, NULL, json_extract(i.value,'$.author')
 FROM songs i;`;
 
 const str = v => (v == null || v === '') ? null : String(v);
@@ -94,6 +95,7 @@ function toItem(r, label) {
   const type = TYPE_BY_EFFECT_TYPE[r.et];
   if (!type || !str(r.id) && !str(r.eid)) return null;
   const it = { id: str(r.id) || str(r.eid), resourceId: str(r.eid) || str(r.id), name, type, category: str(r.cat)?.trim() || null, isPro: r.vip == null ? null : !!r.vip, dbSource: label };
+  if (type === 'sticker' && (r.stk === 1 || r.stk === 2)) it.animated = r.stk === 2;
   const kinds = type === 'animation' ? ANIMATION_KIND : type === 'text_animation' ? TEXT_ANIMATION_KIND : null;
   if (kinds?.[r.st]) it.kind = kinds[r.st];
   return it;
@@ -226,7 +228,7 @@ export async function searchAssets({ query = '', type, limit = 20 } = {}) {
   const results = hits.slice(0, lim).map(([, it]) => {
     const { lower, ...pub } = it;
     return { id: pub.id, resourceId: pub.resourceId, name: pub.name, type: pub.type, ...(pub.kind && { kind: pub.kind }), ...(pub.artist && { artist: pub.artist }),
-      category: pub.category, isPro: pub.isPro, downloaded: downloaded(it, dir), dbSource: pub.dbSource };
+      category: pub.category, isPro: pub.isPro, ...(pub.animated !== undefined && { animated: pub.animated }), downloaded: downloaded(it, dir), dbSource: pub.dbSource };
   });
   return {
     query, ...(type && { type }), total: hits.length, returned: results.length, results,
@@ -244,8 +246,7 @@ function inContainer(p) {
 }
 // ---- what CapCut has downloaded of one asset (read-only) ----
 // The asset's folder is <cache>/<id>/<hash folder>/; an animation's own default length is setting.animation_duration (seconds) in extra.json.
-export function localAsset(id) {
-  const dir = assetCacheDir();
+export function localAsset(id, dir = assetCacheDir()) {
   if (typeof id !== 'string' || !id || /[\\/]|^\.+$/.test(id)) return { downloaded: false };
   let subs; try { subs = fs.readdirSync(path.join(dir, id), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => ({ n: e.name, t: fs.statSync(path.join(dir, id, e.name)).mtimeMs })).sort((a, b) => b.t - a.t || (a.n < b.n ? -1 : 1)); } catch { return { downloaded: false }; }
   if (!subs.length) return { downloaded: false };
@@ -293,6 +294,21 @@ export async function findTextEffect(query) {
   if (ids.size === 1) return { found: [...ids.values()][0] };
   if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(a => ({ id: a.id, name: a.name, category: a.category })) };
   return { none: true };
+}
+
+// Find one sticker by id or exact name (CC-091). { found } or { none } or { ambiguous: [...] }.
+export async function findSticker(query) {
+  const q = norm(String(query).trim());
+  const r = await searchAssets({ query, type: 'sticker', limit: 100 });
+  const ids = new Map(r.results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q).map(a => [a.resourceId || a.id, a]));
+  if (ids.size === 1) return { found: [...ids.values()][0] };
+  if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(a => ({ id: a.id, name: a.name, category: a.category })) };
+  return { none: true };
+}
+// A downloaded sticker's folder. Which of CapCut's two asset caches holds stickers is not known (none was downloaded here): both are looked at.
+export function localSticker(id) {
+  const dir = assetCacheDir(), main = localAsset(id, dir);
+  return main.downloaded ? main : localAsset(id, path.join(dir, '..', 'artistEffect'));
 }
 
 // Find one animation by id or exact name, optionally of one kind, among video animations or (family "text") text animations.

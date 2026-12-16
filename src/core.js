@@ -16,6 +16,7 @@ import { strengthToValue, valueToStrength, filterValue, filterStrength, withStre
 import { isAdjustMaterial, byType, adjustValue, parseSettings, parseReset, showAdjust, buildAdjust, findSource, insertIndex, toStored as adjToStored, inRange } from './adjust.js';
 import { splitHsl, showHsl, hslName, hslValues, findHslSource, buildHsl, hslIndex, isHslMaterial, validHsl, bandByType } from './hsl.js';
 import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMaterial, buildTrack, buildSegment } from './effects.js';
+import { STICKER_RENDER_BASE, buildStickerMaterial, buildStickerSegment } from './stickers.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -439,8 +440,8 @@ const MAX_ANIM_REPORTED = 50;
 //  - a sound is the main material (materials.audios, type sound or music) of a clip on an audio track.
 export const ASSET_TYPES = ['text_effect', 'text_bubble', 'blend_mode', 'effect', 'text_style', 'sticker', 'shape', 'sound'];
 const ASSET_LABEL = { text_effect: 'text effect', text_bubble: 'text bubble', blend_mode: 'blend mode', effect: 'effect', text_style: 'text style', sticker: 'sticker', shape: 'shape', sound: 'sound' };
-const ASSET_NEEDS = { text_effect: 'text', text_bubble: 'text', text_style: 'text', blend_mode: 'video', shape: 'sticker', sound: 'audio' };   // track type of the target clip
-const STICKER_NOTE = 'not supported yet: no real sticker example was available, so the format is unknown';
+const ASSET_NEEDS = { text_effect: 'text', text_bubble: 'text', text_style: 'text', blend_mode: 'video', sticker: 'sticker', shape: 'sticker', sound: 'audio' };   // track type of the target clip
+const STICKER_NOTE = 'not copyable: only a sticker that is a clip\'s own material can be copied';
 // the visual settings of a text material (never its text, its id, or anything about speech or captions)
 const TEXT_STYLE_KEYS = ['letter_spacing', 'line_spacing', 'has_shadow', 'shadow_color', 'shadow_alpha', 'shadow_smoothing', 'shadow_distance', 'shadow_point', 'shadow_angle',
   'shadow_thickness_projection_enable', 'shadow_thickness_projection_angle', 'shadow_thickness_projection_distance', 'border_alpha', 'border_color', 'border_width', 'border_mode',
@@ -505,7 +506,7 @@ export function usedAssets(content) {
         const a = classifyAsset(content, seg, id);
         if (!a) continue;
         const { name, details } = assetFacts(a), t = seg.target_timerange || {};
-        const note = a.type === 'sticker' ? STICKER_NOTE : a.whole ? 'a whole effect-track clip; copying clips is not supported yet' : undefined;
+        const note = a.type === 'sticker' && !a.main ? STICKER_NOTE : a.whole ? 'a whole effect-track clip; copying clips is not supported yet' : undefined;
         out.push(prune({ type: a.type, kind: a.material.type, name, details, id, identity: a.type + assetIdentity(a), copyable: !note, note, segmentId: seg.id, trackIndex: ti, trackType: tr.type, atSec: sec3(t.start), durSec: sec3(t.duration) }));
       }
     }
@@ -541,7 +542,7 @@ function copyMaterialTree(src, rootId, dst, mk) {
 // media list in draft_meta_info.json (like add_video, it is not touched), anything the timeline stores about time
 // ranges or markers (time_marks, keyframes at project level), track settings (a new track is plain: not locked, hidden or muted).
 // Refused: compound clips (CC-026), clips of kinds not verified in real projects, text templates, clips naming other clips.
-const COPY_KINDS = { video: ['videos'], audio: ['audios'], text: ['texts'], sticker: ['shapes'], effect: ['video_effects'] };   // track type -> the main material kinds checked against real projects
+const COPY_KINDS = { video: ['videos'], audio: ['audios'], text: ['texts'], sticker: ['shapes', 'stickers'], effect: ['video_effects'] };   // track type -> the main material kinds checked against real projects
 export const MAX_COPY_CLIPS = 500;
 const isKeyframeGroup = g => isPlain(g) && Array.isArray(g.keyframe_list);
 function freshIdsIn(m, mk) { if (Array.isArray(m.common_keyframes)) for (const g of m.common_keyframes) if (isKeyframeGroup(g)) { g.id = mk(); for (const p of g.keyframe_list) if (isPlain(p)) p.id = mk(); } }
@@ -646,7 +647,7 @@ export function copySegments(src, ids, dst, { atUs, toTrackIndex } = {}) {
       n.track_render_index = tri;
       const own = track.segments.filter(x => typeof x?.render_index === 'number').map(x => x.render_index);
       let ri = g.to === null ? typeMax(g.type) + 1 : same && g.to === g.ti && typeof c.seg.render_index === 'number' ? c.seg.render_index : own.length ? Math.max(...own) : typeMax(g.type) + 1;
-      ri = Math.max(ri, 0);
+      ri = Math.max(ri, r.copies.some(x => x.key === 'stickers' && x.id === c.seg.material_id) ? STICKER_RENDER_BASE : 0);
       while (busy(ri, a, b)) ri++;   // never the same layer as a clip it overlaps in time
       n.render_index = ri;
       if (sorted) { let i = track.segments.length; while (i > 0 && track.segments[i - 1].target_timerange.start > a) i--; track.segments.splice(i, 0, n); } else track.segments.push(n);
@@ -685,14 +686,15 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared
   if (src === dst && from.seg === to.seg) throw new Error('the source and the target are the same clip');
   if (typeof assetId !== 'string' || ![from.seg.material_id, ...(Array.isArray(from.seg.extra_material_refs) ? from.seg.extra_material_refs : [])].includes(assetId)) throw new Error(`segment ${from.seg.id} does not use ${JSON.stringify(assetId)}`);
   const a = classifyAsset(src, from.seg, assetId);
-  if (!a) throw new Error(`${JSON.stringify(assetId)} is not an asset that can be copied (text effect, blend mode, effect, text style, shape or sound)`);
-  if (a.type === 'sticker') throw new Error(`stickers are ${STICKER_NOTE}`);
+  if (!a) throw new Error(`${JSON.stringify(assetId)} is not an asset that can be copied (text effect, blend mode, effect, text style, sticker, shape or sound)`);
+  if (a.type === 'sticker' && !a.main) throw new Error(`this sticker is ${STICKER_NOTE}`);
   if (a.whole) throw new Error('this is a whole effect-track clip; copying clips is not supported yet');
   const label = ASSET_LABEL[a.type], srcTrack = src.tracks[from.ti].type, dstTrack = dst.tracks[to.ti].type, need = ASSET_NEEDS[a.type] || srcTrack;
   if (dstTrack !== need) throw new Error(`cannot put ${an(label)} on ${an(dstTrack)} clip (${to.seg.id}): it needs ${an(need)} clip`);
   const dstMain = findMat(dst, to.seg.material_id);
   if ((a.type === 'text_effect' || a.type === 'text_style') && dstMain[0] !== 'texts') throw new Error(`cannot put a ${label} on ${to.seg.id}: it has no text material`);
   if (a.type === 'shape' && dstMain[0] !== 'shapes') throw new Error(`cannot put a shape on ${to.seg.id}: its main material is not a shape`);
+  if (a.type === 'sticker' && dstMain[0] !== 'stickers') throw new Error(`cannot put a sticker on ${to.seg.id}: its main material is not a sticker`);
   if (a.type === 'sound' && dstMain[0] !== 'audios') throw new Error(`cannot put a sound on ${to.seg.id}: its main material is not audio`);
   let ids = shared; const mk = () => (ids ||= idMaker(dst))(), srcM = a.material, replaced = [];   // lazy: it reads the whole project, and a text style needs no new id (a preset on 1000s of captions)
   const result = { type: a.type, name: assetFacts(a).name, toSegment: to.seg.id };
@@ -702,7 +704,7 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared
     copyTextStyle(src, from.seg, dst, to.seg, fresh);
     return { ...result, newIds: [], replaced: [], note: `the text keeps its words and its own text effect; only the look was copied${parts ? '; its differently styled parts were replaced by one style' : ''}` };
   }
-  if (a.main) {   // shape, sound: the target clip's main material becomes a copy; the old one goes when nothing else uses it
+  if (a.main) {   // sticker, shape, sound: the target clip's main material becomes a copy; the old one goes when nothing else uses it
     const tree = copyMaterialTree(src, assetId, dst, mk), oldId = to.seg.material_id, was = dstMain[1];
     to.seg.material_id = tree.id;
     if (a.type === 'sound') {
@@ -720,7 +722,7 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared
       for (const x of clipExtras(dst, to.seg)) if (x.key === 'beats') removeExtra(dst, to.seg, x.id);   // beat marks belong to the old audio
     }
     if (was) replaced.push({ id: oldId, name: assetFacts({ type: a.type, material: was }).name, deleted: deleteMaterialIfUnreferenced(dst, oldId).deleted });
-    return { ...result, newIds: tree.made, replaced };
+    return { ...result, newIds: tree.made, replaced, ...(a.type === 'sticker' && { note: 'UNVERIFIED in CapCut: no real project with a sticker was available' }) };
   }
 
   // an extra (text effect, blend mode, effect): replace the clip's one of the same slot, or add
@@ -977,6 +979,8 @@ function describeKeyframes(seg) {
   });
 }
 
+const describeSticker = m => prune({ name: short(m.name, 80), resourceId: m.resource_id || m.sticker_id });
+
 // What a clip is, in one object. mode "summary" is short (the old fields plus a few that matter only when set);
 // "full" lists everything for one clip. `loc` is { ti, seg } from locate().
 function describeClip(content, { ti, seg }, mode) {
@@ -1006,6 +1010,7 @@ function describeClip(content, { ti, seg }, mode) {
     if (extrasError) o.extrasError = extrasError;
     if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
     if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
+    if (matKey === 'stickers') o.sticker = describeSticker(m);
     if (kfs.length) o.keyframes = kfs.reduce((n, g) => n + (g.pointsTotal || g.points.length), 0);
     const adj = adjustOf(extras.map(o2 => o2.e)); if (adj) o.adjust = adj;
     const brief = extras.map(({ x, e }) => briefExtra(e, x)).filter(Boolean);
@@ -1034,6 +1039,7 @@ function describeClip(content, { ti, seg }, mode) {
   }
   if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
   if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
+  if (matKey === 'stickers') o.sticker = describeSticker(m);
   { const adj = adjustOf(extras.map(o2 => o2.e)); if (adj) o.adjust = adj; }
   o.keyframes = kfs;
   o.extras = extras.map(({ e }) => e);
@@ -2901,7 +2907,7 @@ export class CapCutDraft {
     const at = list.findIndex(g => isPlain(g) && types.includes(g.property_type));
     s.common_keyframes = list.filter(g => !(isPlain(g) && types.includes(g.property_type)));
     s.common_keyframes.splice(at < 0 ? s.common_keyframes.length : at, 0, group);
-    return { segmentId: segId, property, keyframeType: def.type, points: clean.length, replacedPoints: old.reduce((n, g) => n + (Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0), evidence: def.ev === 'A' ? 'seen in real CapCut projects' : 'unverified in CapCut: written from the documented structure, no real example' };
+    return { segmentId: segId, property, keyframeType: def.type, points: clean.length, replacedPoints: old.reduce((n, g) => n + (Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0), evidence: def.ev === 'A' && !this._isSticker(s) ? 'seen in real CapCut projects' : 'unverified in CapCut: written from the documented structure, no real example' };
   }
   // Remove the keyframes of one property, or of every property when none is given. The clip's own setting stays.
   clearKeyframes(segId, property) {
@@ -2912,6 +2918,7 @@ export class CapCutDraft {
     const pts = gone.reduce((n, g) => n + (isPlain(g) && Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0);
     return { segmentId: segId, ...(property != null && { property }), removedProperties: gone.length, removedPoints: pts, changed: gone.length > 0 };
   }
+  _isSticker(s) { return (this.content.materials?.stickers || []).some(m => m?.id === s.material_id); }
   _keyframeTarget(segId, tr, s, property, def) {
     if (def.on === 'sound') {
       const mat = (this.content.materials?.videos || []).find(m => m.id === s.material_id);
@@ -2919,7 +2926,8 @@ export class CapCutDraft {
       if (!ok) throw new Error(`segment ${segId} has no sound (it is ${tr.type === 'video' ? 'an image, a video without audio or a compound clip' : `a ${tr.type} clip`}), so it has no volume to animate`);
       return;
     }
-    if (tr.type !== 'video' || !isPlain(s.clip)) throw new Error(`${property} keyframes are supported on clips of a video track only; segment ${segId} is on a ${tr.type} track (no real example for other kinds)`);
+    const sticker = tr.type === 'sticker' && this._isSticker(s);
+    if ((tr.type !== 'video' && !sticker) || !isPlain(s.clip)) throw new Error(`${property} keyframes are supported on clips of a video track only (and on stickers); segment ${segId} is on a ${tr.type} track (no real example for other kinds)`);
     if (property === 'scale') {
       const sc = s.clip.scale;
       if (!isPlain(sc) || Math.abs(sc.x - sc.y) > 1e-9 || (isPlain(s.uniform_scale) && s.uniform_scale.on === false)) throw new Error(`segment ${segId} has separate X and Y scale; keyframes for that have no real example, so only uniform scale is supported`);
@@ -2931,6 +2939,12 @@ export class CapCutDraft {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;
     if (newTrackIndex != null && !this.content.tracks[newTrackIndex]) throw new Error(`no track at index ${newTrackIndex}`);
     if (!Number.isSafeInteger(atUs + dur)) throw new Error('that time is out of range');
+    if (this._isSticker(s)) {   // a sticker stays on a sticker track, without overlapping, and its layer number follows the track
+      const to = newTrackIndex ?? this.content.tracks.indexOf(tr), target = this.content.tracks[to];
+      if (target.type !== 'sticker') throw new Error(`track ${to} is a ${target.type} track; a sticker clip needs a sticker track`);
+      this._effectFree(target, atUs, dur, segId, 'sticker');
+      if (newTrackIndex != null) { s.track_render_index = to; s.track_attribute = target.attribute || 0; }
+    }
     s.target_timerange.start = atUs;
     if (newTrackIndex != null) { tr.segments = tr.segments.filter(x => x.id !== segId); this.content.tracks[newTrackIndex].segments.push(s); }
     this._recalcDuration(); return { segmentId: segId, atSec: atUs / US, durSec: dur / US };
@@ -2960,6 +2974,10 @@ export class CapCutDraft {
       const fm = (this.content.materials?.filters || []).find(x => x && x.id === s.material_id);
       if (fm) { const copy = { ...clone(fm), id: idMaker(this.content)() }; this.content.materials.filters.push(copy); right.material_id = copy.id; }
     }
+    if (this._isSticker(s)) {   // each half owns its sticker material, as CapCut does with a split clip's media
+      const sm = this.content.materials.stickers.find(x => x?.id === s.material_id), copy = { ...clone(sm), id: idMaker(this.content)() };
+      this.content.materials.stickers.push(copy); right.material_id = copy.id;
+    }
     const sl = Math.round(left * (s.speed || 1)), sd = s.source_timerange?.duration;
     s.target_timerange.duration = left; if (s.source_timerange) s.source_timerange.duration = sl;
     right.target_timerange = { start: atUs, duration: d - left };
@@ -2973,7 +2991,7 @@ export class CapCutDraft {
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial), ...(c.materials?.material_animations || [])].map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.stickers || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial), ...(c.materials?.material_animations || [])].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -3011,15 +3029,52 @@ export class CapCutDraft {
       const free = c.tracks.map((t, i) => [t, i]).filter(([t]) => t.type === type).find(([t]) => { try { this._effectFree(t, atUs, durUs, undefined, noun); return true; } catch { return false; } });
       if (free) [tr, ti] = free;
       else {
-        // real projects put effect tracks before the audio tracks (12 of 12); the later tracks' layer numbers follow their index
-        tr = buildTrack(idMaker(c)(), type); created = true;
-        const firstAudio = c.tracks.findIndex(t => t.type === 'audio');
-        let at = firstAudio < 0 ? c.tracks.length : firstAudio;
-        try { this._checkLayerIndexes(at, c.tracks.length - 1); } catch { at = c.tracks.length; warnings.push(`UNVERIFIED: the ${noun} track was added at the end, not before the audio tracks, because the layer numbers of the tracks after it are not understood`); }
-        c.tracks.splice(at, 0, tr); ti = at; this._renumberTracks(at + 1);
+        created = true; [tr, ti] = this._insertTrack(type, warnings);
       }
     }
     return { tr, ti, created };
+  }
+  // a new track of this type. Real projects put effect tracks before the audio tracks (12 of 12); the later tracks' layer numbers follow their index
+  _insertTrack(type, warnings) {
+    const c = this.content, tr = buildTrack(idMaker(c)(), type), firstAudio = c.tracks.findIndex(t => t.type === 'audio');
+    let at = firstAudio < 0 ? c.tracks.length : firstAudio;
+    try { this._checkLayerIndexes(at, c.tracks.length - 1); } catch { at = c.tracks.length; warnings.push(`UNVERIFIED: the ${type} track was added at the end, not before the audio tracks, because the layer numbers of the tracks after it are not understood`); }
+    c.tracks.splice(at, 0, tr); this._renumberTracks(at + 1);
+    return [tr, at];
+  }
+  // ---------- stickers (CC-091) ----------
+  // Layout and what is UNVERIFIED: see src/stickers.js. `asset` is { resourceId, name, path, template?, animated? } (the tool resolves it).
+  addSticker({ asset, atUs, durUs, posX = 0, posY = 0, scale = 1, trackIndex, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, warnings = [];
+      if (!isPlain(asset) || (!asset.template && (!asset.resourceId || !asset.path))) throw new Error('the sticker is not fully known (a resource id and its downloaded folder are needed); it is not invented');
+      if (!Number.isSafeInteger(atUs) || atUs < 0) throw new Error('sticker: the start must be zero or later');
+      if (!Number.isSafeInteger(durUs) || durUs <= 0) throw new Error('sticker: the length must be more than zero');
+      if (!Number.isSafeInteger(atUs + durUs)) throw new Error('that time is out of range');
+      for (const [n, v] of [['x', posX], ['y', posY], ['scale', scale]]) if (!Number.isFinite(v)) throw new Error(`${n} must be a finite number`);
+      if (scale <= 0) throw new Error('scale must be more than zero');
+      let tr, ti, created = false;
+      if (trackIndex != null) {
+        tr = this._trackAt(trackIndex); ti = trackIndex;
+        if (tr.type !== 'sticker') throw new Error(`track ${trackIndex} is a ${tr.type} track, not a sticker track`);
+        this._effectFree(tr, atUs, durUs, undefined, 'sticker');
+      } else {
+        const free = c.tracks.map((t, i) => [t, i]).filter(([t]) => t.type === 'sticker').find(([t]) => { try { this._effectFree(t, atUs, durUs, undefined, 'sticker'); return true; } catch { return false; } });
+        if (free) [tr, ti] = free; else { created = true; [tr, ti] = this._insertTrack('sticker', warnings); }
+      }
+      let ri = STICKER_RENDER_BASE - 1;
+      for (const t of c.tracks) if (t.type === 'sticker') for (const sg of t.segments || []) if (isPlain(sg) && Number.isSafeInteger(sg.render_index) && sg.render_index > ri) ri = sg.render_index;
+      const mk = idMaker(c), mat = buildStickerMaterial(asset, mk());
+      c.materials = c.materials || {}; (c.materials.stickers = c.materials.stickers || []).push(mat);
+      const seg = buildStickerSegment({ id: mk(), materialId: mat.id, start: atUs, duration: durUs, renderIndex: ri + 1, trackIndex: ti, trackAttribute: tr.attribute || 0, posX, posY, scale });
+      tr.segments.push(seg); tr.segments.sort((a, b) => a.target_timerange.start - b.target_timerange.start);
+      this._recalcDuration();
+      warnings.push(asset.template ? 'UNVERIFIED in CapCut: the sticker material is copied from this project, the clip layout follows real shape clips on sticker tracks'
+        : 'UNVERIFIED: no real project with a sticker was available, so the new sticker material (type, resource_id, sticker_id, source_platform, name, path) is assumed and has not been seen in CapCut');
+      if (c.config?.render_index_track_mode_on !== true && c.render_index_track_mode_on !== true) warnings.push('UNVERIFIED: this timeline is not in layer mode; the sticker clip layer numbers follow the layer mode rule only');
+      if (created) warnings.push(`a new sticker track was added at index ${ti}`);
+      return { segmentId: seg.id, stickerId: mat.id, trackIndex: ti, ...(created && { newTrack: true }), name: mat.name, resourceId: mat.resource_id, ...(asset.animated !== undefined && { animated: asset.animated }), atSec: atUs / US, durSec: durUs / US, x: posX, y: posY, scale, warnings };
+    });
   }
   // the next render index for an effect or filter clip on its own track: one more than the highest of both kinds (11000 and up)
   _nextOverlayRender() {
@@ -3570,6 +3625,14 @@ export class CapCutDraft {
         if (total > dur) warnings.push(`segment ${sg.id}: its animations last ${total / US}s but the clip is ${dur / US}s; set them again (capcut_set_animation)`);
         else for (const a of list) if (a.type === 'out' && typeof a.start === 'number' && a.start !== dur - a.duration) warnings.push(`segment ${sg.id}: the out animation does not end with the clip any more; set it again (capcut_set_animation)`);
       }
+    }
+    {   // stickers (CC-091): a clip on a sticker track needs its material (a sticker or a shape), and a sticker needs a user
+      const used = new Set();
+      for (const tr of c.tracks || []) for (const sg of tr.segments || []) {
+        used.add(sg.material_id); for (const r of Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []) used.add(r);
+        if (tr.type === 'sticker' && !findMat(c, sg.material_id)[1]) warnings.push(`sticker track clip ${sg.id} names the material ${sg.material_id}, which does not exist`);
+      }
+      for (const m of c.materials?.stickers || []) if (isPlain(m) && !used.has(m.id)) warnings.push(`sticker ${m.id} (${short(m.name, 60)}) is used by no clip`);
     }
     {   // video effects (CC-062): an effect clip needs its effect, and an effect material needs a user
       const fx = new Map((c.materials?.video_effects || []).filter(isPlain).map(m => [m.id, m])), used = new Set();

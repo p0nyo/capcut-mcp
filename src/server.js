@@ -20,7 +20,8 @@ import { restrictedReason, paramsOfMaterial } from './effects.js';
 import { projectAssets, projectFill, folderFill, textEffectMaterial } from './textfx.js';
 import { findSource, ADJUSTS } from './adjust.js';
 import { HSL_BANDS } from './hsl.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, TYPES as ASSET_TYPES } from './catalogue.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, TYPES as ASSET_TYPES, findSticker, localSticker } from './catalogue.js';
+import { stickersNamed } from './stickers.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -73,7 +74,7 @@ s.tool('capcut_read_segment', 'Read everything about one clip: times, track, med
   { draft: z.string(), ...tlArg, segmentId: z.string() },
   wrap(async ({ draft, timeline, segmentId }) => { const { d, unsaved } = view(draft, timeline); const segment = d.segment(segmentId); return { draft, ...(d.tl.explicit && { timeline: { id: d.tl.id ?? d.content.id, name: d.tl.name ?? (d.content.name || draft), main: d.tl.main } }), ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), segment }; }));
 
-s.tool('capcut_list_used_assets', `List the assets a project already uses, on every timeline unless one is named: effects, text effects, text bubbles, blend modes, text styles, shapes, sounds (and stickers, which are listed but cannot be copied yet). Read-only; includes unsaved session edits. Types: ${USED_TYPES.join(', ')}; leave type out for all. The same asset used by several clips is listed once with a count (uses) and one place to copy it from (from: timeline, segmentId, asset). Pass those to capcut_copy_asset.`,
+s.tool('capcut_list_used_assets', `List the assets a project already uses, on every timeline unless one is named: effects, text effects, text bubbles, blend modes, text styles, shapes, stickers and sounds. Read-only; includes unsaved session edits. Types: ${USED_TYPES.join(', ')}; leave type out for all. The same asset used by several clips is listed once with a count (uses) and one place to copy it from (from: timeline, segmentId, asset). Pass those to capcut_copy_asset.`,
   { draft: z.string(), ...tlArg, type: z.enum(USED_TYPES).optional().describe('only this kind of asset'), limit: z.number().int().min(1).max(500).optional().describe('how many, default 50, at most 500') },
   wrap(async ({ draft, timeline, type, limit }) => {
     const asked = timeline && timeline.trim() ? [{ id: timeline }] : listTimelines(draft).timelines.filter(t => t.present).map(t => ({ id: t.id, name: t.name }));
@@ -94,7 +95,7 @@ s.tool('capcut_list_used_assets', `List the assets a project already uses, on ev
     return { draft, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), total: all.length, ...(all.length > max && { truncated: true }), assets: all.slice(0, max) };
   }));
 
-s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_assets) onto a clip of another project, or of the same one, with fresh ids for the copied materials. Session edit on the target (call capcut_save for toDraft); the source is only read and never changed. A text effect, text bubble or text style goes on a text clip, a blend mode on a video clip, a shape on a shape clip, a sound on an audio clip, another effect on a clip of the same track type; a clip already holding one of that kind has it replaced. A wrong match is refused. Stickers are not supported yet. The clip keeps its time and place; whole clips cannot be copied yet.',
+s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_assets) onto a clip of another project, or of the same one, with fresh ids for the copied materials. Session edit on the target (call capcut_save for toDraft); the source is only read and never changed. A text effect, text bubble or text style goes on a text clip, a blend mode on a video clip, a shape on a shape clip, a sound on an audio clip, another effect on a clip of the same track type; a clip already holding one of that kind has it replaced. A wrong match is refused. A sticker goes on a sticker clip that holds a sticker (UNVERIFIED in CapCut). The clip keeps its time and place; whole clips cannot be copied yet.',
   { fromDraft: z.string(), fromTimeline: z.string().optional().describe('timeline name or ID of the source; default is the main timeline'), fromSegment: z.string().describe('the clip that uses the asset'), asset: z.string().describe('the asset id from capcut_list_used_assets (from.asset)'),
     toDraft: z.string(), toTimeline: z.string().optional().describe('timeline name or ID of the target; default is the main timeline'), toSegment: z.string().describe('the clip that gets the asset') },
   wrap(async a => {
@@ -670,6 +671,35 @@ async function resolveEffect(content, query) {
   else if (why) throw new Error(`"${asset.name}" is refused: ${why}. AI, body and face effects are not supported by capcut_add_effect (planned as CC-063). The check is a guess from category and file names (UNVERIFIED)`);
   return asset;
 }
+// ---- stickers (CC-091) ----
+// First a sticker this project already holds (this timeline, then its others; reused as written), then a downloaded one from the local catalogue.
+async function resolveSticker(draft, timeline, query) {
+  const q = String(query ?? '').trim();
+  if (!q) throw new Error('asset must be a name or an id');
+  const { d } = view(draft, timeline);
+  let mine = stickersNamed([d.content], q);
+  if (!mine.length) mine = stickersNamed(listTimelines(draft).timelines.filter(t => t.present).map(t => view(draft, t.id ?? undefined).d.content), q);
+  if (mine.length > 1) throw new Error(`"${q}" matches ${mine.length} stickers this project uses (${mine.map(m => `${m.name} ${m.resource_id || m.sticker_id || m.id}`).join('; ')}); use the id`);
+  if (mine.length) return { template: mine[0] };
+  let r;
+  try { r = await findSticker(q); } catch (e) { throw new Error(`"${q}" is not a sticker this project uses, and the catalogue could not be read: ${e.message}`); }
+  if (r.ambiguous) throw new Error(`"${q}" matches several stickers (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.category ? ' in ' + a.category : ''}`).join('; ')}); use the id`);
+  if (r.none) throw new Error(`no sticker "${q}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type sticker)`);
+  const f = r.found, resourceId = f.resourceId || f.id, local = localSticker(resourceId);
+  if (!local.downloaded) throw new Error(`"${f.name}" is not downloaded in CapCut on this computer (this tool does not download anything and does not invent its folder). Use it once in CapCut's sticker panel, then try again`);
+  return { resourceId, name: f.name, path: local.path, animated: f.animated, isPro: f.isPro };
+}
+s.tool('capcut_add_sticker', 'Add a CapCut sticker (still or animated) as a clip on a sticker track. asset: name or id of a sticker this project already uses (reused as written), else one from the local catalogue that CapCut has downloaded (capcut_search_assets with type sticker); nothing is downloaded or invented. x, y: position in the same unit as posX / posY in capcut_set_props (0 is the centre); scale: 1 is normal size. A free sticker track is used or a new one made. Move, resize, trim, split, keyframe, delete and copy it with the usual tools. UNVERIFIED in CapCut: no real project with a sticker was available (see the warnings). AI stickers are not covered; your own pictures go through capcut_add_image.',
+  { draft: z.string(), ...tlArg, asset: z.string().describe('sticker name or id'), atSec: z.number().min(0), durSec: z.number().positive(), x: z.number().min(-10).max(10).optional().describe('default 0'), y: z.number().min(-10).max(10).optional().describe('default 0'),
+    scale: z.number().positive().max(10).optional().describe('default 1'), trackIndex: z.number().int().min(0).optional().describe('an existing sticker track; default: the first free one, else a new one'), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const asset = await resolveSticker(a.draft, a.timeline, a.asset);
+    const o = { asset, atUs: sec(a.atSec), durUs: sec(a.durSec), posX: a.x, posY: a.y, scale: a.scale, trackIndex: a.trackIndex };
+    const pro = asset.isPro && { isPro: true, note: 'a Pro sticker: CapCut may ask for a subscription' };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.addSticker({ ...o, dryRun: true }), ...pro };
+    return edit(a, 'add_sticker', d => ({ draft: a.draft, ...d.addSticker(o), ...pro }));
+  }));
+
 const EFFECT_SETTINGS = z.record(z.string(), z.number()).describe('settings by name, like { "blur": 0.5 } (the name with or without its "effects_adjust_" start); each value must be inside the range the effect itself gives (shown in the answer)');
 s.tool('capcut_add_effect', 'Add a video effect (CC-062), in one of two places: on its own effect track for a time range (atSec and durSec; a free effect track is used or a new one made; effects on the same track may not overlap, effects on different tracks may), or on one video or image clip (segmentId; it covers the whole clip). Give one place only. asset: the effect\'s name or id; it is looked up among the effects this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type effect). The effect must be downloaded in CapCut (nothing is downloaded or invented); a name or id that matches several effects is refused. settings: values by name inside the range the effect gives (an out-of-range value or an unknown name is refused; the answer lists the names and ranges). AI, body and face effects are refused (CC-063). A time range must stay within the clips of the timeline. dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. Parts not seen in real CapCut projects are listed in the answer\'s warnings as UNVERIFIED.',
   { draft: z.string(), ...tlArg, asset: z.string().describe('effect name or id'), atSec: z.number().min(0).optional().describe('start on the timeline, seconds (own track)'), durSec: z.number().positive().optional().describe('length, seconds (own track)'),
@@ -760,7 +790,7 @@ s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video
     return edit(a, 'adjust', d => ({ draft: a.draft, ...d.adjust(o) }));
   }));
 
-s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
+s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). Works on video-track clips and on sticker clips (stickers unverified). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
   { draft: z.string(), ...tlArg, segmentId: z.string(), property: z.string().describe(`one of: ${KEYFRAME_PROPERTIES.join(', ')}`),
     points: z.array(z.object({ timeSec: z.number(), value: z.number() })).describe('[{ timeSec, value }], times increasing') },
   wrap(async a => edit(a, 'set_keyframes', d => d.setKeyframes(a.segmentId, a.property, a.points.map(p => ({ timeUs: p.timeSec * US, value: p.value }))))));

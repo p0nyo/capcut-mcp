@@ -30,7 +30,7 @@ describe('list_used_assets', () => {
     assert.deepEqual([by['text_effect:text_effect'].from.segmentId, by['text_effect:text_effect'].from.asset], ['SEG-TEXT', 'FX-TEXT']);
     assert.deepEqual([by['blend_mode:mix_mode'].from.segmentId, by['blend_mode:mix_mode'].from.asset], ['SEG-VIDEO', 'FX-BLEND']);
     assert.equal(by['shape:shape'].from.asset, 'MAT-SHAPE');
-    assert.equal(by['sticker:sticker'].copyable, false); assert.match(by['sticker:sticker'].note, /not supported yet/);
+    assert.deepEqual([by['sticker:sticker'].copyable, by['sticker:sticker'].note], [true, undefined]);
     assert.ok(r.assets.some(a => a.type === 'sound' && a.name === 'Invented Click'));
     assert.deepEqual(w.disk(), before);
   });
@@ -221,9 +221,9 @@ describe('copy_asset: refusals change nothing', () => {
     await w.refuses('copy_asset', { fromDraft: 'Source', fromSegment: 'SEG-VIDEO', asset: 'FX-VFX', toDraft: 'Target', toSegment: 'SEG-TEXT' }, /cannot put an effect on a text clip/);
     await nothing(w);
   });
-  test('stickers are not supported yet', async t => {
+  test('a sticker does not go onto a shape clip', async t => {
     const w = await world(t);
-    await w.refuses('copy_asset', { fromDraft: 'Source', fromSegment: 'SEG-STICKER', asset: 'MAT-STICKER', toDraft: 'Target', toSegment: 'SEG-SHAPE' }, /sticker.*not supported yet/);
+    await w.refuses('copy_asset', { fromDraft: 'Source', fromSegment: 'SEG-STICKER', asset: 'MAT-STICKER', toDraft: 'Target', toSegment: 'SEG-SHAPE' }, /main material is not a sticker/);
     await nothing(w);
   });
   test('bad input: an asset the clip does not use, a plain media material, unknown clips and drafts, the same clip', async t => {
