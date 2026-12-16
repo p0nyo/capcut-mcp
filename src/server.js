@@ -10,6 +10,7 @@ import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TY
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { resolveFont } from './fonts.js';
 import { blendModes, findBlendMode, blendNames } from './blend.js';
+import { findMaskShape, MASK_SHAPE_NAMES } from './mask.js';
 import { normalizeStyle } from './textstyle.js';
 import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './textpresets.js';
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
@@ -459,6 +460,15 @@ s.tool('capcut_set_blend', 'Set, change or remove the blend mode of a video or i
     const off = a.mode == null || /^\s*(normal|none|off)?\s*$/i.test(a.mode);
     const mode = off ? null : findBlendMode(blendModes(), a.mode);
     return edit(a, 'set_blend', d => d.setBlend(a.segmentId, { mode, amount: a.amount }));
+  }));
+
+s.tool('capcut_set_mask', 'Set, change or remove the mask of a video or image clip (CC-043). shape: line, mirror (parallel lines), circle, rectangle, heart or star, or "none" to remove the mask and its material. Units: x and y are the centre of the mask, -1 to 1 across the clip (0 is the middle, 1 the edge; the sign of y is UNVERIFIED); width and height are fractions 0 to 1 of the clip (a line mask ignores its size); rotation is degrees (-360 to 360); feather and round (rounded corners, only a rectangle shows them) 0 to 1; invert true shows what is outside the shape. Anything left out keeps the mask\'s current value (a new mask: x 0, y 0, width 0.5, height 0.5, rotation 0, feather 0, round 0, invert false); a number outside its range is refused. A clip has one mask: setting another changes it in place (a mask shared with another clip, for example after a split, is copied first). Text, audio, sticker and compound clips are refused. No real project holds a mask: the material is built from CapCut\'s own schema and catalogue, so the stored layout and the units are UNVERIFIED in CapCut. The mask is fixed (not tracked or animated). Session edit, one undo step; call capcut_save to persist.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video or image clip (see capcut_read_timeline)'), shape: z.enum(MASK_SHAPE_NAMES), x: z.number().optional().describe('centre x, -1 to 1 (0 = middle)'), y: z.number().optional().describe('centre y, -1 to 1 (0 = middle)'),
+    width: z.number().optional().describe('0 to 1, fraction of the clip'), height: z.number().optional().describe('0 to 1, fraction of the clip'), rotation: z.number().optional().describe('degrees, -360 to 360'), feather: z.number().optional().describe('0 to 1'),
+    invert: z.boolean().optional(), round: z.number().optional().describe('rounded corners, 0 to 1 (rectangle)') },
+  wrap(async (a) => {
+    const shape = a.shape === 'none' ? null : findMaskShape(a.shape);
+    return edit(a, 'set_mask', d => d.setMask(a.segmentId, { shape, x: a.x, y: a.y, width: a.width, height: a.height, rotation: a.rotation, feather: a.feather, round: a.round, invert: a.invert }));
   }));
 
 s.tool('capcut_set_background', 'Set the canvas background of a video or image clip: the area around it when it is scaled down (CC-042). type "none" (the default look: no colour), "color" (color "#rrggbb"), "blur" (blur 0..1, snapped to the nearest of the four CapCut levels 0.0625, 0.375, 0.75, 1; default 0.375 or the clip\'s current level) or "image" (file: absolute path of an image; it is checked like a cover image, then COPIED into <project>/Resources/canvas_image when you save, and the result says which files were copied). The clip\'s canvas is changed in place; a canvas shared with another clip is copied first. Text, audio, sticker and compound clips are refused. Only the colour-less default and blur 0.375 were seen in real projects, so colour, the other blur levels and image are UNVERIFIED in CapCut. Session edit: call capcut_save (CapCut closed) to keep it; capcut_undo steps back.',

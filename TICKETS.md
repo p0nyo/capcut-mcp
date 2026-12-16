@@ -262,11 +262,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: The area around a scaled-down clip shows each type.
   - Result: Built and reviewed (approved first time). `set_background(draft, segmentId, type none|color|blur|image, color, blur, file)` edits the clip's one `canvases` material in place (shared one copied; none = the default canvas_color). Colour `#RRGGBB`; blur snaps to 0.0625/0.375/0.75/1 (only 0.375 seen in real data). Image goes through the ffsafe checks, staged and copied at save to `<project>/Resources/canvas_image/<UUID>.<ext>`. Real data has no coloured or image canvas, so colour format, other blur levels and the whole image part are UNVERIFIED (image needs a sample from Treyson). Awaiting Treyson's check.
 
-- [ ] **CC-043 · Basic masks** · Size M · Evidence B · Needs CC-004
+- [~] **CC-043 · Basic masks** · Size M · Evidence B · Needs CC-004
   - Tool: `set_mask(draft, segmentId, shape, x, y, width, height, rotation, feather, invert, round)`
   - Scope: Line, mirror, circle, rectangle, heart and star, plus removing a mask.
   - Out of scope: Moving masks; other shapes (CC-044).
   - Done when: All six shapes, feather and invert look right in CapCut.
+  - Result: Built and reviewed (approved first time). `set_mask(draft, segmentId, shape, x, y, width, height, rotation, feather, invert, round)` writes a `common_mask` material (shapes line, mirror, circle, rectangle, heart, star as `pentagram`; ids from the app's catalogue) before `canvases`; replace in place, shared copied, `none` removes cleanly; text/audio/sticker/compound refused. NO real project holds a mask, so layout and units are UNVERIFIED (every result warns): x/y -1..1 per the effect shader, width/height 0..1, feather/round 0..1, but lyra-cli help says centre 0..1. Awaiting Treyson's check.
 
 - [ ] **CC-044 · Newer masks** · Size M · Evidence C · Needs CC-007, CC-043
   - Tool: more shapes on `set_mask`: `text`, `pen`, `brush`, `filmstrip`

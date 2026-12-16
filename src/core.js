@@ -9,6 +9,7 @@ import { applyMetaSwaps, inspectMedia } from './media.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
+import { MASK_RANGES, MASK_SHAPES } from './mask.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -2062,6 +2063,62 @@ export class CapCutDraft {
     let at = refs.length; for (let i = 0; i < refs.length; i++) if (findMat(c, refs[i])[0] === 'canvases') { at = i; break; }
     refs.splice(at, 0, r.id);
     return { ...result(), changed: true, blendId: r.id };
+  }
+  // ---------- basic masks (CC-043) ----------
+  // A mask is one `common_mask` material (materials.common_mask), listed once in a video / image clip's extra_material_refs (before the
+  // canvas, like the blend). NO real project holds one (13 projects, 209 clips: every common_mask list is empty), so the layout is
+  // built from the app's own schema for the material (id, name, resource_type, resource_id, path, position_info, config, platform,
+  // source_platform) and its command line tool's help (shapes rectangle | circle | heart | pentagram | line | mirror; fields width,
+  // height, centerX, centerY, rotation (degrees), feather, roundCorner, invert; the tool only masks video and image clips). Evidence B.
+  // config units, from the app's circle mask shader (read-only): centerX / centerY run -1..1 across the clip with 0 the middle,
+  // width / height are fractions 0..1 of the clip, rotation is degrees, feather and roundCorner 0..1. All UNVERIFIED in CapCut:
+  // the stored scale of the centre, the sign of y, aspectRatio (written as 1 for a new mask, kept afterwards) and the material's `path`.
+  // shape: an entry of findMaskShape(), or null to remove the masks. The other options keep the mask's current value (new mask: x 0,
+  // y 0, width 0.5, height 0.5, rotation 0, feather 0, round 0, invert false). A clip has one mask: setting another changes the one it
+  // has in place (a shared one is copied first); extra ones from raw edits are removed. Every number is range checked before anything changes.
+  setMask(segId, { shape, x, y, width, height, rotation, feather, round, invert } = {}) {
+    const { tr, s } = this._find(segId), c = this.content;
+    if (tr.type !== 'video') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips can have a mask`);
+    if (!(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; set the mask on the clips inside it' : 'not a video or image clip'}`);
+    const given = { x, y, width, height, rotation, feather, round };
+    for (const [k, v] of Object.entries(given)) {
+      if (v == null) continue;
+      const [lo, hi] = MASK_RANGES[k];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`${k} must be a number from ${lo} to ${hi}`);
+    }
+    if (invert != null && typeof invert !== 'boolean') throw new Error('invert must be true or false');
+    const masks = this.clipExtras(segId, 'common_mask');
+    if (!shape) {
+      if (Object.values(given).some(v => v != null) || invert != null) throw new Error('mask settings only go with a shape; to remove the mask leave them out');
+      if (!masks.length) return { segmentId: segId, mask: null, changed: false };
+      const removed = [];
+      for (const m of masks) { const r = removeExtra(c, s, m.id); if (!r.removed) throw new Error(`the mask ${m.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`); removed.push(m.material.name || m.id); }
+      return { segmentId: segId, mask: null, changed: true, removed };
+    }
+    const cur = masks[0], old = isPlain(cur?.material.config) ? cur.material.config : {};
+    const num = (v, k, d) => v ?? (typeof old[k] === 'number' ? old[k] : d);
+    const config = { aspectRatio: typeof old.aspectRatio === 'number' ? old.aspectRatio : 1, centerX: num(x, 'centerX', 0), centerY: num(y, 'centerY', 0), feather: num(feather, 'feather', 0),
+      height: num(height, 'height', 0.5), invert: invert ?? (typeof old.invert === 'boolean' ? old.invert : false), rotation: num(rotation, 'rotation', 0), roundCorner: num(round, 'roundCorner', 0), width: num(width, 'width', 0.5) };
+    const warnings = ['masks are UNVERIFIED in CapCut: no real project holds one, so the unit of the centre and the stored layout are not confirmed'];
+    if (config.roundCorner > 0 && shape.shape !== 'rectangle') warnings.push(`round only has an effect on a rectangle mask (this is ${shape.shape})`);
+    const fields = { name: shape.name, resource_type: shape.resourceType, resource_id: shape.resourceId, path: shape.path, config };
+    const view = { shape: shape.shape, x: config.centerX, y: config.centerY, width: config.width, height: config.height, rotation: config.rotation, feather: config.feather, round: config.roundCorner, invert: config.invert };
+    const was = cur && { shape: Object.keys(MASK_SHAPES).find(k => MASK_SHAPES[k].resourceType === cur.material.resource_type) || cur.material.resource_type, x: old.centerX, y: old.centerY, width: old.width, height: old.height, rotation: old.rotation, feather: old.feather, round: old.roundCorner, invert: old.invert };
+    const result = () => ({ segmentId: segId, mask: view, ...(was && { was }), warnings });
+    if (cur) {
+      const m = cur.material, same = Object.keys(fields).every(k => JSON.stringify(m[k]) === JSON.stringify(fields[k]));
+      const listed = refList(s).filter(id => id === cur.id).length;
+      for (const extra of masks.slice(1)) removeExtra(c, s, extra.id);
+      if (same && masks.length === 1 && listed === 1) return { ...result(), changed: false };
+      const rep = replaceExtra(c, s, cur.id, o => Object.assign(o, fields));
+      const l = refList(s); for (let i = l.length - 1; i >= 0; i--) if (l[i] === rep.id && l.indexOf(rep.id) !== i) l.splice(i, 1);   // listed once
+      return { ...result(), changed: true, replaced: true, maskId: rep.id };
+    }
+    const r = attachExtra(c, s, 'common_mask', { type: 'mask', ...fields, position_info: '', platform: 'all', source_platform: 1 });
+    const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+    let at = refs.length; for (let i = 0; i < refs.length; i++) if (findMat(c, refs[i])[0] === 'canvases') { at = i; break; }
+    refs.splice(at, 0, r.id);
+    return { ...result(), changed: true, maskId: r.id };
   }
   // ---------- canvas background (CC-042) ----------
   // A clip's background is its `canvases` material, listed once in extra_material_refs. Real projects (13 projects, 209 clips,
