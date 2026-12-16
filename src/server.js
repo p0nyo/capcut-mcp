@@ -494,6 +494,19 @@ s.tool('capcut_set_fade', 'Set, change or remove the fade in and/or fade out of 
   { draft: z.string(), ...tlArg, segmentId: z.string(), inSec: z.number().optional().describe('fade in length, seconds (0 removes it, omit to keep)'), outSec: z.number().optional().describe('fade out length, seconds (0 removes it, omit to keep)') },
   wrap(async (a) => edit(a, 'set_fade', d => d.setFade(a.segmentId, { inUs: a.inSec == null ? undefined : a.inSec * US, outUs: a.outSec == null ? undefined : a.outSec * US }))));
 
+const soundIds = z.array(z.string()).min(1).max(500).describe('audio clips, or video clips with sound (see capcut_read_timeline)');
+const volumeTool = (label, run) => wrap(async a => {
+  if (a.dryRun) return { draft: a.draft, ...run(view(a.draft, a.timeline).d, a) };
+  return edit(a, label, d => ({ draft: a.draft, ...run(d, a) }));
+});
+s.tool('capcut_set_volume', 'Set the volume of one or more clips in decibels (0 = the file as it is, -60 to +20), or mute / unmute them. Give exactly one of db or mute. Stored as CapCut does (CC-101): volume is a linear factor, mute is volume 0 with the earlier level kept for mute: false. Fades stay. Refused with nothing changed: images, silent videos, text and other clips without sound, compound clips, clips with volume keyframes (clear them first). dryRun: true changes nothing. Session edit, one undo step; call capcut_save to persist.',
+  { draft: z.string(), ...tlArg, segmentIds: soundIds, db: z.number().optional().describe('new level in dB, -60 to 20'), mute: z.boolean().optional().describe('true mutes; false restores a muted clip'), dryRun: z.boolean().optional().describe('only report what would change') },
+  volumeTool('set_volume', (d, a) => d.setVolume(a.segmentIds, { db: a.db, mute: a.mute, dryRun: a.dryRun === true })));
+
+s.tool('capcut_level_loudness', 'Make clips equally loud (CC-101): ffmpeg measures the integrated loudness (LUFS, EBU R128; mono counts as both speakers) of the part of the file each clip uses, and each clip\'s volume is SET to the gain that brings it to target (default -14 LUFS), replacing its earlier volume. Returns the measured loudness, gain and peak after the gain (a warning says when it would clip; there is no limiter). Not measured: fades, speed changes, effects, and how CapCut mixes overlapping clips. Refused with nothing changed, naming every problem clip: no sound, silent, muted, under 0.4 s, reversed, compound, missing file, volume keyframes, or a gain above +20 dB. dryRun: true measures and changes nothing. Session edit, one undo step; call capcut_save to persist. No compression or EQ.',
+  { draft: z.string(), ...tlArg, segmentIds: soundIds, target: z.number().optional().describe('LUFS, -50 to -5, default -14'), dryRun: z.boolean().optional().describe('only measure and report') },
+  volumeTool('level_loudness', (d, a) => d.levelLoudness(a.segmentIds, { target: a.target, dryRun: a.dryRun === true })));
+
 let BLEND_LIST = ''; try { BLEND_LIST = ' The installed app offers: ' + blendNames(blendModes()).join(', ') + '.'; } catch { /* listed in the error when used */ }
 // capcut_set_text_effect / capcut_set_text_bubble (CC-084): the asset as this timeline already has it, else (effects only) CapCut's catalogue
 const removesAsset = v => {

@@ -5,7 +5,8 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { execFileSync } from 'child_process';
-import { applyMetaSwaps, inspectMedia } from './media.js';
+import { applyMetaSwaps, inspectMedia, resolveStored } from './media.js';
+import { measureLoudness, MIN_MEASURE_US } from './loudness.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
@@ -1229,6 +1230,10 @@ const KF_PROPS = {
   volume: { type: 'KFTypeVolume', min: 0, max: 10, ev: 'B', on: 'sound', unit: '1 = normal volume' },
 };
 export const KEYFRAME_PROPERTIES = Object.keys(KF_PROPS);
+export const VOLUME_MIN_DB = -60, VOLUME_MAX_DB = 20, LOUDNESS_TARGET = -14;
+const dbToGain = db => +(10 ** (db / 20)).toFixed(6);
+const gainToDb = g => (g > 0 ? +(20 * Math.log10(g)).toFixed(2) : null);
+const VOLUME_UNVERIFIED = 'UNVERIFIED in CapCut: volume is stored as a linear factor (real projects top out at 10 = +20 dB), but the dB CapCut shows and the loudness of its export have not been compared';
 export const MAX_KEYFRAMES = 100;
 const kfName = p => {
   if (typeof p !== 'string' || !Object.hasOwn(KF_PROPS, p)) {
@@ -2248,6 +2253,115 @@ export class CapCutDraft {
       return { segmentId: seg.id, videoSegmentId: segId, trackIndex: ti, trackCreated: created, atSec: +(t.start / US).toFixed(6), durSec: +(t.duration / US).toFixed(6),
         sourceStartSec: +(st.start / US).toFixed(6), speed: seg.speed, volume: seg.volume, videoVolumeWas: wasVolume ?? 1, videoVolume: 0, fadeCopied, volumeKeyframesMoved: volKf.reduce((n, g) => n + objs(g.keyframe_list).length, 0),
         ...(warnings.length && { warnings }) };
+    });
+  }
+  // ---------- volume and loudness (CC-101) ----------
+  // A clip's loudness is `volume`, a LINEAR amplitude factor (1 = unchanged). Real projects (16 timelines, read-only) hold values
+  // up to exactly 10 (98 audio clips), i.e. +20 dB, the top of CapCut's slider; mute is volume 0 (198 video clips) and
+  // `last_nonzero_volume` then holds the level to return to (it is otherwise left at 1 when the slider moves, so only muting writes
+  // it here). No real clip had volume keyframes or "normalize loudness" on (128 `loudnesses` materials, all enable false, left alone).
+  // Every clip is checked before any is changed.
+  _soundClips(segIds) {
+    if (!Array.isArray(segIds) || !segIds.length || segIds.some(x => typeof x !== 'string' || !x)) throw new Error('segmentIds must be a list of clip ids');
+    if (new Set(segIds).size !== segIds.length) throw new Error('segmentIds lists a clip twice');
+    return segIds.map(id => {
+      const { tr, s } = this._find(id), mats = this.content.materials || {};
+      let m = null;
+      if (tr.type === 'audio') m = (mats.audios || []).find(x => x.id === s.material_id);
+      else if (tr.type === 'video') {
+        if ((mats.drafts || []).some(d => d.id === s.material_id) || clipExtras(this.content, s).some(x => x.key === 'drafts')) throw new Error(`segment ${id} is a compound clip; change the clips inside it`);
+        m = (mats.videos || []).find(x => x.id === s.material_id);
+        if (m && (m.type === 'photo' || m.has_audio === false)) m = null;
+      }
+      // a video whose entry does not say whether it has sound: ask the file
+      let unchecked = false;
+      if (m && tr.type === 'video' && m.has_audio !== true) {
+        const r = typeof m.path === 'string' && m.path ? resolveStored(m.path, this.dir) : null;
+        try { if (!inspectMedia(r?.abs).hasAudio) m = null; } catch { unchecked = true; }
+      }
+      if (!m) throw new Error(`segment ${id} is a ${tr.type} clip without sound (only audio clips and videos with sound have a volume)`);
+      if (objs(s.common_keyframes).some(g => g.property_type === 'KFTypeVolume' && objs(g.keyframe_list).length)) throw new Error(`segment ${id} has volume keyframes, which override the clip's volume; remove them first (capcut_clear_keyframes with property "volume")`);
+      return { id, tr, s, m, unchecked, was: typeof s.volume === 'number' ? s.volume : 1 };
+    });
+  }
+  // the audio clip that carries a video clip's sound (capcut_detach_audio, or CapCut's "extract audio"): same file, overlapping source
+  _detachedAudio({ tr, s, m }) {
+    const a = s.source_timerange;
+    if (tr.type !== 'video' || !a || !m.path) return null;
+    const mats = new Map(objs(this.content.materials?.audios).filter(x => x.type === 'extract_music' && x.path === m.path).map(x => [x.id, x]));
+    for (const t of this.content.tracks) if (t.type === 'audio') for (const o of t.segments || []) {
+      const b = o.source_timerange;
+      if (mats.has(o.material_id) && b && b.start < a.start + a.duration && a.start < b.start + b.duration) return o.id;
+    }
+    return null;
+  }
+  _volumeNotes(clips, warnings) {
+    if (clips.some(k => k.unchecked)) warnings.push('a video file could not be checked and its project entry does not say it has sound');
+    const main = this.content.tracks.find(t => t.type === 'video');
+    if (clips.some(k => ((k.tr.attribute | 0) & 1) || (k.tr === main && this.content.config?.video_mute === true))) warnings.push('a listed clip is on a muted track, so it stays silent until the track is unmuted');
+    if (clips.some(k => clipExtras(this.content, k.s, 'loudnesses').some(x => x.material.enable === true))) warnings.push('UNVERIFIED: a clip has CapCut\'s loudness normalisation on, which may change the level again; turn it off in CapCut');
+  }
+  // db: the new level (0 = the file as it is); mute true silences, false brings a muted clip back to its earlier level
+  setVolume(segIds, { db, mute, dryRun = false } = {}) {
+    if ((db === undefined) === (mute === undefined)) throw new Error('give exactly one of db or mute');
+    if (db !== undefined && !(typeof db === 'number' && db >= VOLUME_MIN_DB && db <= VOLUME_MAX_DB)) throw new Error(`db must be from ${VOLUME_MIN_DB} to ${VOLUME_MAX_DB} (use mute for silence)`);
+    return this._dry(dryRun, () => {
+      const clips = this._soundClips(segIds), warnings = [];
+      const out = clips.map(({ id, s, was }) => {
+        let now = was;
+        if (db !== undefined) now = dbToGain(db);
+        else if (mute) { if (was > 0) s.last_nonzero_volume = was; now = 0; }
+        else if (was === 0) now = s.last_nonzero_volume > 0 ? s.last_nonzero_volume : 1;
+        if (now !== was) s.volume = now;
+        const detached = was === 0 && now > 0 && this._detachedAudio(clips.find(k => k.id === id));
+        if (detached) warnings.push(`segment ${id} has its sound on the detached audio clip ${detached}; with both audible it plays twice`);
+        return { segmentId: id, volumeWas: was, volume: now, db: gainToDb(now), muted: now === 0, changed: now !== was };
+      });
+      if (out.some(x => x.volume !== 0 && x.volume !== 1)) warnings.push(VOLUME_UNVERIFIED);
+      this._volumeNotes(clips, warnings);
+      return { clips: out, changed: out.filter(x => x.changed).length, ...(warnings.length && { warnings }) };
+    });
+  }
+  // Set each clip's volume so that the part of its file it uses has `target` integrated loudness (LUFS). The gain replaces the
+  // clip's volume (running again changes nothing). Fades, speed and effects are not part of the measurement.
+  levelLoudness(segIds, { target = LOUDNESS_TARGET, dryRun = false } = {}) {
+    if (!(typeof target === 'number' && target >= -50 && target <= -5)) throw new Error('target must be from -50 to -5 LUFS');
+    return this._dry(dryRun, () => {
+      const clips = this._soundClips(segIds), warnings = [], problems = [], cache = new Map();
+      const plan = clips.map(k => {
+        const { id, s, m, was } = k, st = s.source_timerange;
+        try {
+          if (was === 0) {
+            const detached = this._detachedAudio(k);
+            throw new Error(detached ? `it is muted because its sound is on the detached audio clip ${detached}; level that clip instead` : 'it is muted; unmute it first (capcut_set_volume mute false) or leave it out');
+          }
+          if (s.reverse === true) throw new Error('it is reversed, which is not supported');
+          if (!st || !(st.start >= 0) || !(st.duration >= MIN_MEASURE_US)) throw new Error(`it uses less than ${MIN_MEASURE_US / US} s of its file, too short to measure`);
+          const r = typeof m.path === 'string' && m.path ? resolveStored(m.path, this.dir) : null;
+          if (!r?.abs || !fs.existsSync(r.abs)) throw new Error('its media file is missing on this computer');
+          const key = `${r.abs}\n${st.start}\n${st.duration}`;
+          if (!cache.has(key)) cache.set(key, measureLoudness(r.abs, st.start, st.duration));
+          const { lufs, peakDb } = cache.get(key);
+          if (lufs === null) throw new Error('it is silent, so no volume can bring it to the target');
+          const gainDb = target - lufs;
+          if (gainDb > VOLUME_MAX_DB + 0.001) throw new Error(`it measures ${lufs} LUFS and would need +${gainDb.toFixed(1)} dB; CapCut's limit is +${VOLUME_MAX_DB} dB (target ${(lufs + VOLUME_MAX_DB).toFixed(1)} or lower would work)`);
+          if (gainDb < VOLUME_MIN_DB) throw new Error(`it would need ${gainDb.toFixed(1)} dB, below ${VOLUME_MIN_DB} dB`);
+          return { k, lufs, peakDb, gainDb, gain: dbToGain(Math.min(gainDb, VOLUME_MAX_DB)) };
+        } catch (e) { problems.push(`segment ${id}: ${e.message}`); return null; }
+      });
+      if (problems.length) throw new Error(`nothing changed. ${problems.join('; ')}`);
+      const out = plan.map(({ k: { id, s, was }, lufs, peakDb, gainDb, gain }) => {
+        if (gain !== was) s.volume = gain;
+        const peakAfterDb = peakDb === null ? null : +(peakDb + gainDb).toFixed(1);
+        return { segmentId: id, measuredLufs: lufs, gainDb: +gainDb.toFixed(2), volumeWas: was, volume: gain, peakAfterDb, changed: gain !== was };
+      });
+      const loud = out.filter(x => x.peakAfterDb > 0);
+      if (loud.length) warnings.push(`likely to clip (peak above 0 dBFS after the gain): ${loud.map(x => `${x.segmentId} +${x.peakAfterDb} dB`).join(', ')}; choose a lower target`);
+      if (clips.some(k => (typeof k.s.speed === 'number' && k.s.speed !== 1) || this._speedCurveOf(k.s))) warnings.push('a clip is not at speed 1: its loudness was measured on the file at normal speed, so what plays may differ a little');
+      if (clips.some(k => clipExtras(this.content, k.s).some(x => (x.key === 'audio_fades' && (x.material.fade_in_duration > 0 || x.material.fade_out_duration > 0)) || x.key === 'audio_effects' || (x.key === 'vocal_separations' && x.material.choice > 0)))) warnings.push('fades, voice effects and vocal separation are not part of the measurement');
+      if (out.some(x => x.volume !== 1)) warnings.push(VOLUME_UNVERIFIED);
+      this._volumeNotes(clips, warnings);
+      return { targetLufs: target, clips: out, changed: out.filter(x => x.changed).length, ...(warnings.length && { warnings }) };
     });
   }
   // Fade in / out on a clip that has sound. inUs / outUs: undefined keeps that side, 0 removes it, > 0 sets it.
