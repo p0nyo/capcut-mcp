@@ -431,11 +431,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: One of each shows in CapCut, and removing it brings back the plain style.
   - Result: Built and reviewed (1 review, 1 bug fixed). `capcut_set_text_effect` and `capcut_set_text_bubble` set or remove (null/"none"/"off"). Effects come from the project or a downloaded catalogue asset and are stored as the pair real projects use. No real project holds a bubble and the catalogue does not identify them, so only a bubble already on a timeline can be set. UNVERIFIED in CapCut: effect rendering, the look after removal (not necessarily exact; undo is), everything about bubbles. Awaiting Treyson's check.
 
-- [ ] **CC-085 · Text animations** · Size M · Evidence B · Needs CC-061
+- [~] **CC-085 · Text animations** · Size M · Evidence B · Needs CC-061
   - Tool: `set_animation` on text, with `in`, `out` and `loop`
   - Scope: Add, change and remove, for one text or all captions on a track.
   - Out of scope: Word-by-word timing (CC-090).
   - Done when: One of each type plays in CapCut.
+  - Result: Built and reviewed (2 reviews, fixes tested). `set_animation` / `clear_animation` take text clips (in, out, loop) or `trackIndex` for a whole caption track, all-or-nothing, with dryRun and one undo step. A loop follows pyCapCut: starts at 0 and lasts until the out; `durSec` is refused for loops; new captions start with no animations. Combo, word-by-word caption animations and templates are refused on text. UNVERIFIED in CapCut: no real project holds a text animation. Awaiting Treyson's check.
 
 - [ ] **CC-086 · Text templates** · Size L · Evidence C · Needs CC-007, CC-010
   - Tool: `add_text_template(draft, asset, texts, atSec, durSec)`

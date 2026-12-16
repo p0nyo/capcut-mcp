@@ -557,11 +557,11 @@ s.tool('capcut_set_background', 'Set the canvas background of a video or image c
 // ---- clip animations ----
 // Find the animation the caller named: first among the animations this project already uses (the full entry is reused), then in the
 // local catalogue. Returns the asset for CapCutDraft.setAnimation. Never downloads anything.
-async function resolveAnimation(content, query, kind, allowMissing) {
+async function resolveAnimation(content, query, kind, allowMissing, family) {
   const type = kind === 'combo' ? 'group' : kind, q = String(query).trim().normalize('NFKC').toLowerCase();
   if (!q) throw new Error('asset must be a name or an id');
   const mine = new Map();
-  for (const a of usedAnimations(content)) if (a.type === type && [a.id, a.resource_id, a.name].some(x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q)) mine.set(a.resource_id || a.id, a);
+  for (const a of usedAnimations(content, family)) if (a.type === type && [a.id, a.resource_id, a.name].some(x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q)) mine.set(a.resource_id || a.id, a);
   let asset, source;
   if (mine.size > 1) throw new Error(`"${query}" matches ${mine.size} ${kind} animations this project uses (${[...mine.values()].map(a => `${a.name} ${a.resource_id || a.id}`).join('; ')}); use the id`);
   if (mine.size === 1) {
@@ -569,11 +569,11 @@ async function resolveAnimation(content, query, kind, allowMissing) {
     asset = { id: t.id, resourceId: t.resource_id || t.id, name: t.name, template: t }; source = 'this project';
   } else {
     let r;
-    try { r = await findAnimation(query, kind); } catch (e) { throw new Error(`"${query}" is not an animation this project uses, and the catalogue could not be read: ${e.message}`); }
+    try { r = await findAnimation(query, kind, family); } catch (e) { throw new Error(`"${query}" is not an animation this project uses, and the catalogue could not be read: ${e.message}`); }
     if (r.ambiguous) throw new Error(`"${query}" matches several ${kind} animations (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.category ? ' in ' + a.category : ''}`).join('; ')}); use the id`);
     if (r.wrongKind) throw new Error(`"${query}" is ${/^[aeiou]/.test(r.wrongKind[0] || 'u') ? 'an' : 'a'} ${r.wrongKind.map(k => k || 'unknown').join('/')} animation, not ${kind}; ask for it with kind ${r.wrongKind.filter(Boolean).join(' or ') || '(unknown)'}`);
-    if (r.textAnimation) throw new Error(`"${query}" is a text animation; only video and image animations work on video and image clips`);
-    if (r.none) throw new Error(`no ${kind} animation "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type animation)`);
+    if (r.otherFamily) throw new Error(family === 'text' ? `"${query}" is a video animation; only text animations work on text clips` : `"${query}" is a text animation; only video and image animations work on video and image clips`);
+    if (r.none) throw new Error(`no ${kind} animation "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type ${family === 'text' ? 'text_animation' : 'animation'})`);
     const f = r.found;
     asset = { id: f.resourceId || f.id, resourceId: f.resourceId || f.id, name: f.name, categoryName: f.category || '', isPro: f.isPro }; source = 'catalogue';
   }
@@ -584,19 +584,31 @@ async function resolveAnimation(content, query, kind, allowMissing) {
   return { asset, source };
 }
 
-s.tool('capcut_set_animation', 'Set the in, out or combo animation of a video or image clip. asset: the animation\'s name or id; it is looked up among the animations this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type animation; a text animation is refused). durSec is on the timeline; omit it for the animation\'s own default length (cut down to fit). In plus out, or a combo, must fit inside the clip; longer is refused. A combo replaces any in/out, and setting an in or out removes a combo; the same kind is replaced. An animation CapCut has not downloaded is refused, unless allowMissing is true (nothing is downloaded either way). Text, audio and other clips are refused. Trimming, splitting or changing the speed later does not refit animations (capcut_validate warns). Session edit, one undo step; call capcut_save to persist.',
-  { draft: z.string(), ...tlArg, segmentId: z.string(), kind: z.enum(['in', 'out', 'combo']), asset: z.string().describe('animation name or id'),
-    durSec: z.number().positive().optional().describe('length in seconds on the timeline; default is the animation\'s own length'), allowMissing: z.boolean().optional().describe('write the animation even if CapCut has not downloaded it') },
+const TEXT_ANIMATION_UNVERIFIED = 'UNVERIFIED in CapCut: no real project with a text animation was available, so check it there';
+const LOOP_UNVERIFIED = 'UNVERIFIED in CapCut: a loop is written from the start of the clip to the start of the out animation, with no speed setting (as pyCapCut does); check it there';
+const animTarget = { segmentId: z.string().optional().describe('one video, image or text clip'), trackIndex: z.number().int().min(0).optional().describe('instead of segmentId: every clip of this text track (all captions); all or nothing') };
+
+s.tool('capcut_set_animation', 'Set an animation of a video or image clip (in, out or combo) or of a text clip (in, out or loop), or of every clip on a text track (trackIndex). asset: the animation\'s name or id; it is looked up among the animations this project already uses on that kind of clip (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type animation or text_animation; each is refused on the other kind of clip). durSec is on the timeline; omit it for the animation\'s own default length (cut down to fit). In plus out, or a combo, must fit inside the clip; longer is refused. A loop takes no durSec (refused): it runs from the start of the clip to the start of the out, and follows the out and the clip\'s length (refused when the out leaves no time; setting an out that leaves an existing loop none warns). A combo replaces any in/out, and setting an in or out removes a combo; a text can have in, out and loop together; the same kind is replaced. An animation CapCut has not downloaded is refused, unless allowMissing is true (nothing is downloaded either way). Audio, sticker, text template and compound clips are refused. With trackIndex one refusing clip changes nothing. Trimming or changing the speed later does not refit animations (capcut_validate warns); splitting a text keeps the in on the first half, the out on the second and the loop on both. Text animations are UNVERIFIED in CapCut. dryRun: true shows what would change. Session edit, one undo step; call capcut_save to persist.',
+  { draft: z.string(), ...tlArg, ...animTarget, kind: z.enum(['in', 'out', 'combo', 'loop']), asset: z.string().describe('animation name or id'),
+    durSec: z.number().positive().optional().describe('length in seconds on the timeline; default is the animation\'s own length. Not for loop'), allowMissing: z.boolean().optional().describe('write the animation even if CapCut has not downloaded it'), dryRun: z.boolean().optional().describe('only report what would change') },
   wrap(async a => {
-    const { asset, source } = await resolveAnimation(view(a.draft, a.timeline).d.content, a.asset, a.kind, !!a.allowMissing);
-    return edit(a, 'set_animation', d => ({ draft: a.draft, ...d.setAnimation(a.segmentId, { kind: a.kind, asset, durUs: a.durSec == null ? undefined : a.durSec * US }),
-      from: source, downloaded: asset.downloaded, ...(asset.isPro && { isPro: true, note: 'a Pro animation: CapCut may ask for a subscription' }),
-      ...(!asset.downloaded && { warning: 'not downloaded in CapCut on this computer; CapCut may show nothing until it is' }) }));
+    const d0 = view(a.draft, a.timeline).d, family = d0.animationFamily(a);
+    const { asset, source } = await resolveAnimation(d0.content, a.asset, a.kind, !!a.allowMissing, family);
+    const opts = { segmentId: a.segmentId, trackIndex: a.trackIndex, kind: a.kind, asset, durUs: a.durSec == null ? undefined : a.durSec * US };
+    const warnings = [...(family === 'text' ? [a.kind === 'loop' ? LOOP_UNVERIFIED : TEXT_ANIMATION_UNVERIFIED] : [])];
+    const out = r => ({ draft: a.draft, ...r, ...((r.loopHasNoTime || r.loopsWithNoTime) && warnings.push('the out animation leaves the loop animation no time (zero length); shorten the out or remove the loop') && {}), from: source, downloaded: asset.downloaded, ...(asset.isPro && { isPro: true, note: 'a Pro animation: CapCut may ask for a subscription' }),
+      ...(!asset.downloaded && { warning: 'not downloaded in CapCut on this computer; CapCut may show nothing until it is' }), ...(warnings.length && { warnings }) });
+    if (a.dryRun) return out(view(a.draft, a.timeline).d.animate('set', { ...opts, dryRun: true }));   // a read: no session is opened
+    return edit(a, 'set_animation', d => out(d.animate('set', opts)));
   }));
 
-s.tool('capcut_clear_animation', 'Remove the in, out or combo animation of a video or image clip (every animation when kind is left out). Like CapCut, the clip keeps its empty animation entry. A shared animation entry is copied first, so other clips keep theirs. Session edit, one undo step.',
-  { draft: z.string(), ...tlArg, segmentId: z.string(), kind: z.enum(['in', 'out', 'combo']).optional() },
-  wrap(async a => edit(a, 'clear_animation', d => ({ draft: a.draft, ...d.clearAnimation(a.segmentId, a.kind) }))));
+s.tool('capcut_clear_animation', 'Remove the in, out, combo or loop animation of a video, image or text clip, or of every clip on a text track (trackIndex; all or nothing). Every animation goes when kind is left out. Like CapCut, the clip keeps its empty animation entry. A shared animation entry is copied first, so other clips keep theirs. dryRun: true shows what would change. Session edit, one undo step.',
+  { draft: z.string(), ...tlArg, ...animTarget, kind: z.enum(['in', 'out', 'combo', 'loop']).optional(), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const opts = { segmentId: a.segmentId, trackIndex: a.trackIndex, kind: a.kind };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.animate('clear', { ...opts, dryRun: true }) };
+    return edit(a, 'clear_animation', d => ({ draft: a.draft, ...d.animate('clear', opts) }));
+  }));
 
 // ---- video effects (CC-062) ----
 // Find the effect the caller named: first among the effects this project already uses (reused as written), then in the local catalogue.

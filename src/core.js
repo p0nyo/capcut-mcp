@@ -401,15 +401,29 @@ export function removeExtra(content, clipOrId, id, { owns } = {}) {
   return { id, key, removed: true, deleted: d.deleted, stillUsedBy: [], ownedLeft };
 }
 
-// the animations a project already uses (one entry per distinct id and kind), as the full entries to copy from
-export function usedAnimations(content) {
-  const out = new Map();
+// the animations a project already uses (one entry per distinct id and kind), as the full entries to copy from. family "video"
+// or "text" keeps only the ones used by that kind of clip (an entry no clip lists is told apart by its material_type).
+export function usedAnimations(content, family) {
+  const users = new Map(), out = new Map();
+  for (const tr of content.tracks || []) for (const sg of tr?.segments || []) for (const id of Array.isArray(sg?.extra_material_refs) ? sg.extra_material_refs : []) (users.get(id) || users.set(id, new Set()).get(id)).add(tr.type);
   for (const m of content.materials?.material_animations || []) for (const a of objs(m?.animations)) {
+    if (family) { const t = users.get(m.id); if (t ? !t.has(family) : (a.material_type === 'video' || a.material_type === 'photo' ? 'video' : 'text') !== family) continue; }
     const k = `${a.type}\0${a.resource_id || a.id}`;
     if (typeof a.id === 'string' && !out.has(k)) out.set(k, clone(a));
   }
   return [...out.values()];
 }
+// Text animations (CC-085): "in" starts at 0, "out" ends with the clip, a "loop" starts where the in starts (0) and lasts until the out.
+function loopSpan(list, dur) {
+  return { start: 0, duration: Math.max(0, dur - (list.find(a => a.type === 'out')?.duration || 0)) };
+}
+function placeTextAnimations(list, dur) {
+  for (const a of list) if (a.type === 'in') a.start = 0; else if (a.type === 'out') a.start = Math.max(0, dur - a.duration);
+  for (const a of list) if (a.type === 'loop') Object.assign(a, loopSpan(list, dur));
+  return list;
+}
+const ANIM_ORDER = { in: 0, out: 1, group: 2, loop: 3 };
+const MAX_ANIM_REPORTED = 50;
 
 // ---- reusing assets ----
 // "Assets" here are the things a clip can borrow from another one: text effects, blend modes (CapCut's `mix_mode`),
@@ -1771,6 +1785,8 @@ export class CapCutDraft {
     seg.track_render_index = opts.trackRenderIndex != null ? opts.trackRenderIndex : this.content.tracks.indexOf(track);
     track.segments.push(seg);
     this.content.duration = Math.max(this.content.duration || 0, at + dur);
+    // the template caption's animations were placed for its own length; a new text starts without any (CapCut keeps the empty entry)
+    for (const x of clipExtras(this.content, seg, 'material_animations')) x.material.animations = [];
     let fontSkipped;
     if (opts.preset) {   // the saved look first, then what was asked for explicitly (fontSize, color, style win over it)
       ({ fontSkipped } = applyPreset(this.content, seg.id, opts.preset, { ignoreMissingFont: opts.ignoreMissingFont }));
@@ -2692,27 +2708,76 @@ export class CapCutDraft {
     const used = new Set((this.content.materials?.canvases || []).map(m => m?.image));
     return this.staged.filter(f => used.has(f.dest));
   }
-  // ---------- clip animations (video and image clips) ----------
+  // ---------- clip animations (video, image and text clips) ----------
   // Format, from one real project (an "in" animation on a video clip; everything else here follows CapCut's own panel and is
   // UNVERIFIED in CapCut, see README): a clip lists one `material_animations` material (type sticker_animation,
   // multi_language_current "none") in its extra_material_refs, right after `canvases`; real clips that have no animation still
-  // carry one with `animations: []`. Its `animations` list holds one entry per animation: { id (= resource_id), type
-  // "in" | "out" | "group" (group = the panel's "combo"), start, duration (microseconds, timeline time), path (the asset's folder
-  // in CapCut's effect cache), platform "all", resource_id, third_resource_id "0", source_platform 1, name, category_id,
+  // carry one with `animations: []` (text clips too). Its `animations` list holds one entry per animation: { id (= resource_id),
+  // type "in" | "out" | "group" (group = the panel's "combo"), start, duration (microseconds, timeline time), path (the asset's
+  // folder in CapCut's effect cache), platform "all", resource_id, third_resource_id "0", source_platform 1, name, category_id,
   // category_name, panel "video", material_type, anim_adjust_params null, request_id }. An "in" starts at 0; an "out" starts at
   // clip length - duration; a combo starts at 0 and replaces in/out (CapCut's panel offers either a combo or in and/or out).
   // The default length of an animation is in the asset's own extra.json (setting.animation_duration, seconds).
-  // Trimming, splitting or changing the speed of the clip afterwards does not refit its animations (validate warns).
+  // Text clips (CC-085, no real example): the same material and entry fields, types "in", "out" and "loop" (all three may be set
+  // together; no combo), panel "" and material_type "sticker". A loop has no length of its own: it starts at the in's start (0)
+  // and lasts until the "out" starts (the clip's end without one), so it is recomputed on set, clear, split and trim. Panel,
+  // material_type and the loop's span follow pyCapCut's behaviour and are UNVERIFIED in CapCut. The panel's "caption"
+  // animations (type "caption") are not handled; only clearing everything removes one.
+  // Trimming a text moves its out back to the end. Other trims and speed changes do not refit animations (validate warns).
   _animationTarget(segId) {
     const { tr, s } = this._find(segId);
-    if (tr.type === 'text') throw new Error(`segment ${segId} is a text clip; text animations are a separate feature (not built yet). Only video and image clips are supported`);
-    if (tr.type !== 'video') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips can have animations`);
-    const m = (this.content.materials?.videos || []).find(x => x.id === s.material_id);
-    if (!m) throw new Error(`segment ${segId} is ${(this.content.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; animate the clips inside it' : 'not a video or image clip'}`);
+    if (tr.type !== 'video' && tr.type !== 'text') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video, image and text clips can have animations`);
+    const text = tr.type === 'text';
+    let m;
+    if (text) m = this._textClip(segId).m;   // refuses templates and unreadable texts
+    else {
+      m = (this.content.materials?.videos || []).find(x => x.id === s.material_id);
+      if (!m) throw new Error(`segment ${segId} is ${(this.content.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; animate the clips inside it' : 'not a video or image clip'}`);
+    }
     if (!(s.target_timerange?.duration > 0)) throw new Error(`segment ${segId} has no length`);
     const mats = this.clipExtras(segId, 'material_animations');
     if (mats.length > 1) throw new Error(`segment ${segId} has ${mats.length} animation materials; fix that first (capcut_raw_patch)`);
-    return { s, m, dur: s.target_timerange.duration, mat: mats[0] || null, list: objs(mats[0]?.material.animations) };
+    return { s, m, text, dur: s.target_timerange.duration, mat: mats[0] || null, list: objs(mats[0]?.material.animations) };
+  }
+  _textTrack(trackIndex) {
+    const tr = this.content.tracks[trackIndex];
+    if (!tr) throw new Error(`no track at index ${trackIndex}`);
+    if (tr.type !== 'text') throw new Error(`track ${trackIndex} is a ${tr.type} track; trackIndex animates all captions of a text track (use segmentId for one clip)`);
+    const ids = (tr.segments || []).map(s => s.id);
+    if (!ids.length) throw new Error(`track ${trackIndex} has no clips`);
+    return ids;
+  }
+  // which animations the target takes: "text" or "video". Refuses a target that cannot be animated at all.
+  animationFamily({ segmentId, trackIndex, kind } = {}) {
+    if ((segmentId == null) === (trackIndex == null)) throw new Error('give either segmentId (one clip) or trackIndex (every clip of a text track)');
+    if (trackIndex != null) { const [first] = this._textTrack(trackIndex); if (kind != null) this._checkKind(kind, true, first); return 'text'; }
+    const { text } = this._animationTarget(segmentId);
+    if (kind != null) this._checkKind(kind, text, segmentId);
+    return text ? 'text' : 'video';
+  }
+  _checkKind(kind, text, segId) {
+    if (text && kind === 'combo') throw new Error(`segment ${segId} is a text clip; text clips have in, out and loop animations, not combo`);
+    if (!text && kind === 'loop') throw new Error(`segment ${segId} is a video or image clip; it has in, out and combo animations, not loop`);
+  }
+  // run `fn(segmentId)` on every clip of a text track: all of them or none (the session edit rolls back), naming the clips that refuse
+  _onTrack(trackIndex, fn) {
+    const results = [], failed = [];
+    for (const id of this._textTrack(trackIndex)) { try { results.push(fn(id)); } catch (e) { failed.push(`${id}: ${e.message}`); } }
+    if (failed.length) throw new Error(`nothing changed; ${failed.length} of ${failed.length + results.length} clips on track ${trackIndex} refuse: ${failed.slice(0, 5).join(' | ')}${failed.length > 5 ? ' | ...' : ''}`);
+    const changed = results.filter(r => r.changed);
+    const noTime = results.filter(r => r.loopHasNoTime).length;
+    return { trackIndex, changed: changed.length > 0, clips: results.length, clipsChanged: changed.length, ...(noTime && { loopsWithNoTime: noTime }), results: results.slice(0, MAX_ANIM_REPORTED), ...(results.length > MAX_ANIM_REPORTED && { resultsTruncated: true }) };
+  }
+  // one clip (segmentId) or every clip of a text track (trackIndex); dryRun works on a copy and changes nothing
+  animate(op, { segmentId, trackIndex, dryRun = false, ...opts } = {}) {
+    const real = this.content;
+    if (dryRun) this.content = clone(real);
+    try {
+      this.animationFamily({ segmentId, trackIndex, kind: opts.kind });
+      const one = id => op === 'set' ? this.setAnimation(id, opts) : this.clearAnimation(id, opts.kind);
+      const r = trackIndex == null ? one(segmentId) : this._onTrack(trackIndex, one);
+      return dryRun ? { dryRun: true, ...r } : r;
+    } finally { this.content = real; }
   }
   _writeAnimations(s, mat, list) {
     if (mat) { const r = replaceExtra(this.content, s, mat.id, m => { m.animations = list; }); return { id: r.id, copied: r.copied }; }
@@ -2722,47 +2787,72 @@ export class CapCutDraft {
     refs.splice(at, 0, r.id);
     return { id: r.id, copied: false };
   }
-  // Set (or replace) the in, out or combo animation of a clip. asset: { id, resourceId?, name, path?, categoryId?, categoryName?, defaultDurUs?, template? }
-  // (template: a full animation entry of this project to copy the other fields from). durUs omitted: the asset's default, cut
-  // down to what fits. In and out together, or a combo, must fit inside the clip. A combo removes in/out and the other way round.
+  // after a text clip's length changed: in, out and loop are placed again (their lengths stay, the loop follows the out)
+  _placeTextClip(s) {
+    for (const x of clipExtras(this.content, s, 'material_animations')) {
+      const next = placeTextAnimations(clone(objs(x.material.animations)), s.target_timerange.duration);
+      if (JSON.stringify(next) !== JSON.stringify(objs(x.material.animations))) replaceExtra(this.content, s, x.id, m => { m.animations = next; });
+    }
+  }
+  // a split text: the "in" stays with the first half, the "out" with the second, a loop with both; in and out are cut to their half and the loop fills it up to the out
+  _splitTextAnimations(left, right) {
+    for (const [s, gone] of [[left, 'out'], [right, 'in']]) for (const x of clipExtras(this.content, s, 'material_animations')) {
+      const list = objs(x.material.animations);
+      if (!list.length) continue;
+      const dur = s.target_timerange.duration;
+      const next = list.filter(a => a.type !== gone).map(a => ({ ...a, ...(a.duration > dur && { duration: dur }) }));
+      replaceExtra(this.content, s, x.id, m => { m.animations = placeTextAnimations(next, dur); });
+    }
+  }
+  // Set (or replace) the in, out, combo (video) or loop (text) animation of a clip. asset: { id, resourceId?, name, path?, categoryId?,
+  // categoryName?, defaultDurUs?, template? } (template: a full animation entry of this project to copy the other fields from).
+  // durUs omitted: the asset's default, cut down to what fits. In and out together, or a combo, must fit inside the clip. A loop
+  // takes no durUs: it gets the clip up to the out. A combo removes in/out and the other way round.
   setAnimation(segId, { kind, asset, durUs } = {}) {
-    if (!['in', 'out', 'combo'].includes(kind)) throw new Error('kind must be "in", "out" or "combo"');
+    if (!['in', 'out', 'combo', 'loop'].includes(kind)) throw new Error('kind must be "in", "out", "loop" (text) or "combo" (video and image)');
     if (!isPlain(asset) || typeof asset.id !== 'string' || !asset.id) throw new Error('asset needs an id');
     const type = kind === 'combo' ? 'group' : kind;
-    const { s, m, dur, mat, list } = this._animationTarget(segId);
+    const { s, m, text, dur, mat, list } = this._animationTarget(segId);
+    this._checkKind(kind, text, segId);
+    if (text && list.some(a => a.type === 'caption')) throw new Error(`segment ${segId} has a caption animation, which is not handled together with in, out or loop; remove it first (capcut_clear_animation without kind)`);
+    if (kind === 'loop' && durUs != null) throw new Error('a loop animation has no length of its own: it fills the clip up to the out animation; leave out durSec');
     if (durUs != null && (typeof durUs !== 'number' || !Number.isFinite(durUs) || Math.round(durUs) < 1)) throw new Error('durSec must be a positive number');
     const dropped = list.filter(a => kind === 'combo' ? a.type === 'in' || a.type === 'out' : a.type === 'group');
     const kept = list.filter(a => !dropped.includes(a) && a.type !== type);
-    const room = dur - kept.reduce((n, a) => n + (a.duration || 0), 0);
-    if (room < 1) throw new Error(`the clip (${dur / US}s) is already filled by its ${kept.map(a => a.type).join(' and ')} animation; shorten or clear it first`);
+    const timed = kept.filter(a => kind === 'loop' ? a.type === 'out' : a.type !== 'loop');   // what shares the clip with this one
+    const room = dur - timed.reduce((n, a) => n + (a.duration || 0), 0);
+    if (room < 1) throw new Error(`the clip (${dur / US}s) is already filled by its ${timed.map(a => a.type).join(' and ')} animation; shorten or clear it first`);
     let d, defaulted = false, clamped = false;
-    if (durUs != null) {
+    if (kind === 'loop') d = loopSpan(kept, dur).duration;
+    else if (durUs != null) {
       d = Math.round(durUs);
-      if (d > room) throw new Error(kind === 'combo' || !kept.length ? `a ${kind} animation of ${d / US}s is longer than the clip (${dur / US}s)` : `${kind} animation ${d / US}s plus the ${kept[0].type} animation ${(dur - room) / US}s is longer than the clip (${dur / US}s); at most ${room / US}s fits`);
+      if (d > room) throw new Error(kind === 'combo' || !timed.length ? `a ${kind} animation of ${d / US}s is longer than the clip (${dur / US}s)` : `${kind} animation ${d / US}s plus the ${timed[0].type} animation ${(dur - room) / US}s is longer than the clip (${dur / US}s); at most ${room / US}s fits`);
     } else {
-      d = Math.round(asset.defaultDurUs > 0 ? asset.defaultDurUs : (asset.template?.duration > 0 ? asset.template.duration : US)); defaulted = true;
+      d = Math.round(asset.defaultDurUs > 0 ? asset.defaultDurUs : (asset.template?.duration > 0 ? asset.template.duration : text ? US / 2 : US)); defaulted = true;
       if (d > room) { d = room; clamped = true; }
     }
-    const t = asset.template;
+    const t = asset.template, materialType = text ? 'sticker' : m.type === 'photo' ? 'photo' : 'video';
     const entry = isPlain(t) ? clone(t) : { id: asset.id, platform: 'all', resource_id: asset.resourceId || asset.id, third_resource_id: '0', source_platform: 1, name: asset.name || '',
-      category_id: asset.categoryId || '', category_name: asset.categoryName || '', panel: 'video', material_type: m.type === 'photo' ? 'photo' : 'video', anim_adjust_params: null, request_id: '' };
-    Object.assign(entry, { type, start: kind === 'out' ? dur - d : 0, duration: d, material_type: m.type === 'photo' ? 'photo' : 'video' });
+      category_id: asset.categoryId || '', category_name: asset.categoryName || '', panel: text ? '' : 'video', material_type: materialType, anim_adjust_params: null, request_id: '' };
+    Object.assign(entry, { type, start: kind === 'out' ? dur - d : 0, duration: d, material_type: materialType });
     if (typeof asset.path === 'string' && asset.path) entry.path = asset.path; else if (typeof entry.path !== 'string') entry.path = '';
-    const order = { in: 0, out: 1, group: 2 };
-    const next = [...kept, entry].sort((a, b) => (order[a.type] ?? 3) - (order[b.type] ?? 3));
+    const next = [...clone(kept), entry].sort((a, b) => (ANIM_ORDER[a.type] ?? 9) - (ANIM_ORDER[b.type] ?? 9));
+    if (text) placeTextAnimations(next, dur);
     const before = list.find(a => a.type === type);
-    if (!dropped.length && before && JSON.stringify(before) === JSON.stringify(entry)) return { segmentId: segId, kind, name: entry.name, durSec: d / US, changed: false };
+    if (JSON.stringify(next) === JSON.stringify(list)) return { segmentId: segId, kind, name: entry.name, durSec: d / US, changed: false };
     const w = this._writeAnimations(s, mat, next);
-    return { segmentId: segId, kind, assetId: entry.resource_id, name: entry.name, startSec: entry.start / US, durSec: d / US, changed: true, ...(defaulted && { defaultLength: clamped ? 'cut to fit the clip' : 'asset default' }),
+    return { segmentId: segId, kind, assetId: entry.resource_id, name: entry.name, startSec: entry.start / US, durSec: entry.duration / US, changed: true, ...(next.some(a => a.type === 'loop' && !a.duration) && { loopHasNoTime: true }), ...(defaulted && { defaultLength: clamped ? 'cut to fit the clip' : 'asset default' }),
       ...(before && { replaced: before.name || type }), ...(dropped.length && { removed: dropped.map(a => a.type === 'group' ? 'combo' : a.type) }), ...(w.copied && { ownCopyMade: true }) };
   }
-  // Remove the in, out or combo animation of a clip (all of them without kind). CapCut keeps the empty animation material, so does this.
+  // Remove one kind of animation of a clip (all of them without kind). CapCut keeps the empty animation material, so does this.
   clearAnimation(segId, kind) {
-    if (kind != null && !['in', 'out', 'combo'].includes(kind)) throw new Error('kind must be "in", "out" or "combo"');
-    const { s, mat, list } = this._animationTarget(segId);
+    if (kind != null && !['in', 'out', 'combo', 'loop'].includes(kind)) throw new Error('kind must be "in", "out", "loop" (text) or "combo" (video and image)');
+    const { s, text, dur, mat, list } = this._animationTarget(segId);
+    if (kind != null) this._checkKind(kind, text, segId);
     const gone = list.filter(a => kind == null || a.type === (kind === 'combo' ? 'group' : kind));
     if (!gone.length) return { segmentId: segId, ...(kind && { kind }), changed: false, message: 'nothing to remove' };
-    const w = this._writeAnimations(s, mat, list.filter(a => !gone.includes(a)));
+    const rest = clone(list.filter(a => !gone.includes(a)));
+    const w = this._writeAnimations(s, mat, text ? placeTextAnimations(rest, dur) : rest);
     return { segmentId: segId, changed: true, removed: gone.map(a => ({ kind: a.type === 'group' ? 'combo' : a.type, name: a.name })), ...(w.copied && { ownCopyMade: true }) };
   }
   // ---------- keyframes ----------
@@ -2832,6 +2922,7 @@ export class CapCutDraft {
     if (atUs != null) s.target_timerange.start = atUs;
     if (durUs != null) { if (durUs < s.target_timerange.duration) cutKeyframes(s, 0, durUs); s.target_timerange.duration = durUs; if (s.source_timerange) s.source_timerange.duration = Math.round(durUs * (s.speed || 1)); }
     if (srcStartUs != null && s.source_timerange) s.source_timerange.start = srcStartUs;
+    if (durUs != null && this._find(segId).tr.type === 'text') this._placeTextClip(s);
     this._recalcDuration(); return { segmentId: segId };
   }
   splitSegment(segId, atUs) {
@@ -2856,11 +2947,12 @@ export class CapCutDraft {
     // keyframes: each half keeps the part of the curve inside its range, re-based to its own start
     cutKeyframes(right, left, d); freshKeyframeIds(right); cutKeyframes(s, 0, left);
     tr.segments.push(right);
+    if (tr.type === 'text') this._splitTextAnimations(s, right);
     return { left: segId, right: right.id };
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial)].map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial), ...(c.materials?.material_animations || [])].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -3443,12 +3535,17 @@ export class CapCutDraft {
     }
     // animations that no longer fit their clip (after a trim, split or speed change): CapCut may drop or distort them
     const animMats = new Map((c.materials?.material_animations || []).map(m => [m.id, m]));
-    for (const tr of c.tracks || []) if (tr.type === 'video') for (const sg of tr.segments || []) {
+    for (const tr of c.tracks || []) if (tr.type === 'video' || tr.type === 'text') for (const sg of tr.segments || []) {
       const dur = sg.target_timerange?.duration;
       for (const id of new Set(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])) {
         const list = objs(animMats.get(id)?.animations);
         if (!list.length || !(dur > 0)) continue;
-        const total = list.reduce((n, a) => n + (a.duration || 0), 0);
+        const total = list.reduce((n, a) => n + (a.type === 'loop' ? 0 : a.duration || 0), 0);   // a loop fills the time between the others
+        for (const a of list) if (tr.type === 'text' && a.type === 'loop') {
+          const want = loopSpan(list, dur);
+          if (!want.duration) warnings.push(`segment ${sg.id}: the out animation leaves no time for the loop animation; shorten it (capcut_set_animation) or remove it (capcut_clear_animation)`);
+          else if (a.start !== want.start || a.duration !== want.duration) warnings.push(`segment ${sg.id}: the loop animation does not fill the clip up to the out animation; set it again (capcut_set_animation)`);
+        }
         if (total > dur) warnings.push(`segment ${sg.id}: its animations last ${total / US}s but the clip is ${dur / US}s; set them again (capcut_set_animation)`);
         else for (const a of list) if (a.type === 'out' && typeof a.start === 'number' && a.start !== dur - a.duration) warnings.push(`segment ${sg.id}: the out animation does not end with the clip any more; set it again (capcut_set_animation)`);
       }

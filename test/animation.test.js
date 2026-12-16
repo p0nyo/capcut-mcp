@@ -1,4 +1,5 @@
-// capcut_set_animation / capcut_clear_animation: in, out and combo animations on video and image clips.
+// capcut_set_animation / capcut_clear_animation: in, out and combo animations on video and image clips
+// (text clips: text-animation.test.js).
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -182,9 +183,8 @@ for (const style of ['mac', 'windows']) describe(`set_animation: ${style} projec
 
   test('refusals change nothing: text, audio, text animations, wrong kind, unknown, ambiguous, not downloaded, bad length', async t => {
     const w = await world(t, { style });
-    await refuses(w, 'set_animation', { segmentId: 'SEG-TEXT', kind: 'in', asset: '7001' }, /text clip/);
+    await refuses(w, 'set_animation', { segmentId: 'SEG-TEXT', kind: 'in', asset: '7001' }, /video animation; only text animations work on text clips/);
     await refuses(w, 'set_animation', { segmentId: 'SEG-AUDIO', kind: 'in', asset: '7001' }, /an audio clip/);
-    await refuses(w, 'clear_animation', { segmentId: 'SEG-TEXT' }, /text clip/);
     await refuses(w, 'set_animation', { segmentId: 'SEG-VIDEO', kind: 'in', asset: 'Text Pop' }, /text animation/);
     await refuses(w, 'set_animation', { segmentId: 'SEG-VIDEO', kind: 'in', asset: 'Blurry Effect' }, /no in animation/);
     await refuses(w, 'set_animation', { segmentId: 'SEG-VIDEO', kind: 'out', asset: 'Wobble In' }, /is an in animation, not out/);
