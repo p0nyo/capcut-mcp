@@ -424,11 +424,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: A saved style looks the same in a new project, even if the source project is gone.
   - Result: Built and reviewed. One JSON per style in CAPCUT_STYLE_DIR (default ~/.capcut-mcp/text-styles, 0600 files in a 0700 folder); holds the look, first style range, text effect and font, not the text or ids. Clip effects (bloom), text animations and bubbles are not saved. Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-084 · Text effects and bubbles** · Size M · Evidence A/B · Needs CC-010, CC-081
+- [~] **CC-084 · Text effects and bubbles** · Size M · Evidence A/B · Needs CC-010, CC-081
   - Tool: `set_text_effect(draft, segmentId, asset)`, `set_text_bubble`
   - Scope: Apply or remove ready-made text effects (A) and bubbles (B).
   - Out of scope: AI text effects.
   - Done when: One of each shows in CapCut, and removing it brings back the plain style.
+  - Result: Built and reviewed (1 review, 1 bug fixed). `capcut_set_text_effect` and `capcut_set_text_bubble` set or remove (null/"none"/"off"). Effects come from the project or a downloaded catalogue asset and are stored as the pair real projects use. No real project holds a bubble and the catalogue does not identify them, so only a bubble already on a timeline can be set. UNVERIFIED in CapCut: effect rendering, the look after removal (not necessarily exact; undo is), everything about bubbles. Awaiting Treyson's check.
 
 - [ ] **CC-085 · Text animations** · Size M · Evidence B · Needs CC-061
   - Tool: `set_animation` on text, with `in`, `out` and `loop`

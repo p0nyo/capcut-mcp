@@ -267,6 +267,21 @@ function addMaterial(content, key, material, mk) {
   (content.materials[key] = content.materials[key] || []).push(m);
   return m;
 }
+// a text effect is two identical definitions under one id, listed twice: a copy of one must stay that way
+const isEffectPair = (key, m, times) => key === 'effects' && m.type === 'text_effect' && times > 1;
+function addExtraCopy(content, key, material, mk, times) {
+  const m = addMaterial(content, key, material, mk);
+  if (isEffectPair(key, m, times)) content.materials[key].push(clone(m));
+  return m.id;
+}
+// the extras of a template clip (see harvest) for a new clip: entries that name one material keep naming one
+function templateExtras(content, refs, mk) {
+  const made = new Map();
+  return refs.map(({ k, m }) => {
+    if (!made.has(m.id)) made.set(m.id, addExtraCopy(content, k, m, mk, refs.filter(r => r.m.id === m.id).length));
+    return made.get(m.id);
+  });
+}
 // Give a new clip its own copy of each extra in `ids` (the template's or the original clip's), read from `source`
 // and written into `target` (the same content by default; pass another project's content to copy between
 // projects). An id listed twice maps to one copy. An id with no material is kept as it is within one content and
@@ -274,7 +289,7 @@ function addMaterial(content, key, material, mk) {
 export function copyExtras(source, ids, target = source, mk = idMaker(target)) {
   const made = new Map();
   return ids.flatMap(id => {
-    if (!made.has(id)) { const [k, m] = findMat(source, id); made.set(id, m ? addMaterial(target, k, m, mk).id : (target === source ? id : null)); }
+    if (!made.has(id)) { const [k, m] = findMat(source, id); made.set(id, m ? addExtraCopy(target, k, m, mk, ids.filter(x => x === id).length) : (target === source ? id : null)); }
     return made.get(id) === null ? [] : [made.get(id)];
   });
 }
@@ -404,12 +419,13 @@ export function usedAnimations(content) {
 //  - a text effect is TWO identical materials in materials.effects (same id, side by side), listed twice in the clip's
 //    extra_material_refs; the text material also carries it in content.styles[].effectStyle (+ a texture fill) and
 //    use_effect_default_color. A clip has at most one.
+//  - a bubble is one `text_shape` material in materials.effects, listed once on a text clip (UNVERIFIED, see textfx.js).
 //  - a blend mode is one `mix_mode` material in materials.effects, listed once on a video clip. A clip has at most one.
 //  - a shape is the main material (materials.shapes) of a clip on a sticker track.
 //  - a sound is the main material (materials.audios, type sound or music) of a clip on an audio track.
-export const ASSET_TYPES = ['text_effect', 'blend_mode', 'effect', 'text_style', 'sticker', 'shape', 'sound'];
-const ASSET_LABEL = { text_effect: 'text effect', blend_mode: 'blend mode', effect: 'effect', text_style: 'text style', sticker: 'sticker', shape: 'shape', sound: 'sound' };
-const ASSET_NEEDS = { text_effect: 'text', text_style: 'text', blend_mode: 'video', shape: 'sticker', sound: 'audio' };   // track type of the target clip
+export const ASSET_TYPES = ['text_effect', 'text_bubble', 'blend_mode', 'effect', 'text_style', 'sticker', 'shape', 'sound'];
+const ASSET_LABEL = { text_effect: 'text effect', text_bubble: 'text bubble', blend_mode: 'blend mode', effect: 'effect', text_style: 'text style', sticker: 'sticker', shape: 'shape', sound: 'sound' };
+const ASSET_NEEDS = { text_effect: 'text', text_bubble: 'text', text_style: 'text', blend_mode: 'video', shape: 'sticker', sound: 'audio' };   // track type of the target clip
 const STICKER_NOTE = 'not supported yet: no real sticker example was available, so the format is unknown';
 // the visual settings of a text material (never its text, its id, or anything about speech or captions)
 const TEXT_STYLE_KEYS = ['letter_spacing', 'line_spacing', 'has_shadow', 'shadow_color', 'shadow_alpha', 'shadow_smoothing', 'shadow_distance', 'shadow_point', 'shadow_angle',
@@ -434,7 +450,7 @@ function classifyAsset(content, seg, id) {
     if (key === 'video_effects') return { type: 'effect', material: m, key, main, whole: true };   // an effect-track clip
     return null;
   }
-  if (key === 'effects') return { type: m.type === 'text_effect' ? 'text_effect' : m.type === 'mix_mode' ? 'blend_mode' : 'effect', material: m, key, main };
+  if (key === 'effects') return { type: m.type === 'text_effect' ? 'text_effect' : m.type === 'text_shape' ? 'text_bubble' : m.type === 'mix_mode' ? 'blend_mode' : 'effect', material: m, key, main };
   if (key === 'video_effects' || key === 'audio_effects') return { type: 'effect', material: m, key, main };
   if (key === 'stickers') return { type: 'sticker', material: m, key, main };
   return null;
@@ -896,6 +912,7 @@ function describeExtra({ id, key, material: m }, cap = 200) {
     case 'material_animations': return { kind: 'animation', ...base, animations: objs(m.animations).slice(0, 10).map(a => prune({ type: short(a.type, cap), name: short(a.name, cap), startSec: typeof a.start === 'number' ? sec3(a.start) : undefined, durSec: sec3(a.duration) })) };
     case 'audio_fades': return { kind: 'audio_fade', ...base, fadeInSec: sec3(m.fade_in_duration) ?? 0, fadeOutSec: sec3(m.fade_out_duration) ?? 0 };
     case 'effects': if (isAdjustMaterial(m)) return { kind: 'adjust', ...base, name: byType(m.type).name, value: adjustValue(m) };
+    if (m.type === 'text_effect' || m.type === 'text_shape') return { kind: m.type === 'text_effect' ? 'text_effect' : 'text_bubble', ...base, name: nm };
     // falls through
     case 'video_effects': return { kind: 'effect', ...base, name: nm, ...(m.value !== undefined && { value: m.value }),
       ...(objs(m.adjust_params).length && { params: objs(m.adjust_params).slice(0, 10).map(p => prune({ name: short(p.name, cap), value: p.value })) }) };
@@ -1605,7 +1622,7 @@ export class CapCutDraft {
     ['local_material_id', 'origin_material_id', 'local_id', 'request_id', 'aigc_history_id', 'aigc_item_id'].forEach(k => { if (k in mat) mat[k] = ''; });
     const matKey = kind === 'audio' ? 'audios' : (kind === 'image' ? 'videos' : 'videos'); // CapCut stores images in videos[]
     this._mats(matKey).push(mat);
-    const mk = idMaker(this.content), refs = tpl.refs.map(({ k, m }) => addMaterial(this.content, k, m, mk).id);
+    const mk = idMaker(this.content), refs = templateExtras(this.content, tpl.refs, mk);
     const seg = clone(tpl.seg); seg.id = uid(); seg.material_id = mat.id; seg.extra_material_refs = refs;
     const at = opts.atUs || 0;
     seg.target_timerange = { start: at, duration: dur };
@@ -1744,7 +1761,7 @@ export class CapCutDraft {
       if (typeof mat.base_content === 'string' && mat.base_content !== '') mat.base_content = mat.content;
     }
     this._mats('texts').push(mat);
-    const mk = idMaker(this.content), refs = tpl.refs.map(({ k, m }) => addMaterial(this.content, k, m, mk).id);
+    const mk = idMaker(this.content), refs = templateExtras(this.content, tpl.refs, mk);
     const seg = clone(tpl.seg); seg.id = uid(); seg.material_id = mat.id; seg.extra_material_refs = refs;
     const at = opts.atUs || 0, dur = opts.durUs || 3 * US;
     seg.target_timerange = { start: at, duration: dur };
@@ -1928,6 +1945,89 @@ export class CapCutDraft {
     return { dryRun: !!dryRun, segmentId: segId, changed, parts: spans.map(([a, b]) => ({ text: cut(chars.slice(a, b).join(''), 60), range: [a, b] })), ...(found !== undefined && { matches: found }),
       style: { ...st, ...(font && { font: font.name }) }, ...(font?.partial && { fontMatched: `"${font.asked}" was not an exact font name; matched "${font.partial}"` }),
       styleRanges: (changed ? next.styles : styles).length, ...(covers && { wholeText: true }), ...(copied && { ownCopyMade: true }), ...(warnings.length && { warnings }) };
+  }
+
+  // ---------- ready-made text effects and bubbles (CC-084) ----------
+  // Layouts: see src/textfx.js. `asset` is null (remove) or what the tool resolved: for an effect { material, fill, pro? },
+  // for a bubble { material }. One of each per clip; a text or a material shared with another clip is copied first.
+  _textClip(segId) {
+    const loc = locate(this.content, segId), { m, c } = textOf(this.content, loc.seg);
+    if (Array.isArray(m.combo_info?.text_templates) && m.combo_info.text_templates.length) throw new Error(`segment ${segId} is a text template; its look belongs to the template; nothing changed`);
+    return { loc, m, c, track: this.content.tracks[loc.ti] };
+  }
+  // take the clip's extras of this material type off it; returns { names, at } (at = where the first one was listed)
+  _takeTextExtras(seg, type, noun) {
+    const names = []; let at = -1;
+    for (const x of clipExtras(this.content, seg, 'effects').filter(x => x.material.type === type)) {
+      const i = seg.extra_material_refs.indexOf(x.id);
+      if (!removeExtra(this.content, seg, x.id).removed) throw new Error(`the ${noun} ${x.id} of segment ${seg.id} is used by something else and cannot be taken off; nothing changed`);
+      names.push(short(x.material.name, 80) || x.id); if (at < 0) at = i;
+    }
+    return { names, at };
+  }
+  // add `material` under a new id, `times` identical definitions, listed `times` on the clip
+  _addTextExtra(seg, material, times, at) {
+    const c = this.content, id = idMaker(c)(), list = (seg.extra_material_refs = refList(seg));
+    for (let i = 0; i < times; i++) (c.materials.effects = c.materials.effects || []).push({ ...clone(material), id });
+    list.splice(at < 0 || at > list.length ? list.length : at, 0, ...Array(times).fill(id));
+    return id;
+  }
+  setTextEffect(segId, { asset, dryRun = false }) {
+    return this._dry(dryRun, () => {
+      const { loc, m, c } = this._textClip(segId), seg = loc.seg, styles = c.styles || [];
+      const mine = clipExtras(this.content, seg, 'effects').filter(x => x.material.type === 'text_effect');
+      const styled = styles.some(st => st.effectStyle), warnings = [];
+      const plainColour = () => hexToRgb(/^#[0-9a-f]{6}/i.test(m.text_color) ? m.text_color.slice(0, 7) : '#ffffff');
+      if (!asset) {
+        if (!mine.length && !styled) throw new Error(`segment ${segId} has no text effect; nothing changed`);
+      } else {
+        if (!styles.length) throw new Error(`segment ${segId}: the text has no style range to carry the effect; nothing changed`);
+        const e = asset.material.effect_id;
+        if (mine.length === 1 && mine[0].material.effect_id === e && styles.every(st => st.effectStyle?.id === e)) return { segmentId: segId, changed: false, textEffect: short(mine[0].material.name, 80) };
+        if (new Set(styles.map(st => JSON.stringify(st.fill ?? null))).size > 1) warnings.push('the differently coloured parts of this text now all show the effect; removing it gives them one colour (capcut_undo brings them back)');
+      }
+      const wasBase = typeof m.base_content === 'string' && m.base_content !== '' && m.base_content === m.content;
+      const own = ownText(this.content, loc), ownCopyMade = own !== m;
+      const old = this._takeTextExtras(seg, 'text_effect', 'text effect');
+      let newId;
+      if (asset) {
+        newId = this._addTextExtra(seg, asset.material, 2, old.at);
+        for (const st of styles) {
+          const alpha = st.fill?.alpha;   // the text's opacity is the text's own, not the effect's
+          st.effectStyle = { path: asset.material.path, id: asset.material.effect_id }; st.fill = clone(asset.fill); delete st.useLetterColor;
+          delete st.fill.alpha; if (typeof alpha === 'number') st.fill.alpha = alpha;
+        }
+        if (styles.some(st => typeof st.fill.alpha === 'number' && st.fill.alpha !== 1)) warnings.push('the text is partly transparent; that opacity is kept, but UNVERIFIED whether CapCut applies it to an effect');
+        own.use_effect_default_color = true;
+        warnings.push('UNVERIFIED in CapCut: open the project and check that the text effect shows');
+        if (asset.pro) warnings.push(`"${asset.material.name}" is a Pro asset; CapCut may ask for Pro when exporting`);
+      } else {
+        const rgb = plainColour();
+        for (const st of styles) {
+          if (!st.effectStyle && st.fill?.content?.render_type !== 'texture') continue;
+          const alpha = st.fill?.alpha;
+          delete st.effectStyle; st.fill = { content: { render_type: 'solid', solid: { color: rgb } }, ...(typeof alpha === 'number' && { alpha }) }; st.useLetterColor = true;
+        }
+        own.use_effect_default_color = false;
+        warnings.push("the text is back to a plain fill in the text's own colour (white when it has none); colours of single parts from before the effect are not kept");
+        warnings.push('removing may not restore the text exactly: use_effect_default_color is set to false, and the colour comes from text_color, which can differ from the fill the text had');
+        warnings.push('UNVERIFIED in CapCut: open the project and check that the plain style is back');
+      }
+      own.content = JSON.stringify(c); if (wasBase) own.base_content = own.content;
+      return { segmentId: segId, changed: true, textEffect: asset ? short(asset.material.name, 80) : null, ...(newId && { materialId: newId }), ...(old.names.length && { removed: old.names }), ...(ownCopyMade && { ownCopyMade: true }), warnings };
+    });
+  }
+  setTextBubble(segId, { asset, dryRun = false }) {
+    return this._dry(dryRun, () => {
+      const { loc } = this._textClip(segId), seg = loc.seg;
+      const mine = clipExtras(this.content, seg, 'effects').filter(x => x.material.type === 'text_shape');
+      if (!asset && !mine.length) throw new Error(`segment ${segId} has no text bubble; nothing changed`);
+      if (asset && mine.length === 1 && (mine[0].material.resource_id || mine[0].material.effect_id) === (asset.material.resource_id || asset.material.effect_id)) return { segmentId: segId, changed: false, textBubble: short(mine[0].material.name, 80) || mine[0].id };
+      const old = this._takeTextExtras(seg, 'text_shape', 'text bubble');
+      const newId = asset ? this._addTextExtra(seg, asset.material, 1, old.at) : undefined;
+      return { segmentId: segId, changed: true, textBubble: asset ? short(asset.material.name, 80) || newId : null, ...(newId && { materialId: newId }), ...(old.names.length && { removed: old.names }),
+        warnings: [`UNVERIFIED: no real project with a bubble was available to copy the layout from; open the project in CapCut and check that the bubble ${asset ? 'shows' : 'is gone'}`] };
+    });
   }
 
   // ---------- edit the words of a text clip ----------
@@ -2760,7 +2860,7 @@ export class CapCutDraft {
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(isAdjustMaterial), ...(c.materials?.hsl || []).filter(isHslMaterial)].map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial)].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -3304,6 +3404,10 @@ export class CapCutDraft {
       else if (refCount.get(id) !== 2) warnings.push(`text effect ${id} is stored as a pair but ${refCount.get(id) ? 'listed by a clip ' + refCount.get(id) + ' time(s) (CapCut lists it twice)' : 'not used by any clip'}`);
     }
     if (dupMat) issues.push(`${dupMat} duplicate material id(s)`);
+    for (const tr of c.tracks || []) for (const sg of tr.segments || []) for (const [type, noun] of [['text_effect', 'text effects'], ['text_shape', 'text bubbles']]) {
+      const n = new Set((Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []).filter(r => byId.get(r)?.[0].m.type === type)).size;
+      if (n > 1) warnings.push(`segment ${sg.id} has ${n} ${noun}; a clip can have one`);
+    }
     let overlaps = 0;
     const ris = new Map();                                   // render_index -> [ {start,end} ] across all tracks
     for (const tr of c.tracks) {
