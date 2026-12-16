@@ -18,6 +18,7 @@ import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords
 import { installModel, MODELS } from './modelinstall.js';
 import { restrictedReason, paramsOfMaterial } from './effects.js';
 import { findSource, ADJUSTS } from './adjust.js';
+import { HSL_BANDS } from './hsl.js';
 import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
@@ -650,11 +651,11 @@ s.tool('capcut_remove_filter', 'Remove a filter (CC-064): a filter clip on its o
   }));
 
 // ---- basic adjustments (CC-065) ----
-const ADJUST_SETTING = z.number().describe('the slider value');
-s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video or image clip (CC-065). settings: named values in the sliders' units, only the ones given change; names and ranges: ${ADJUSTS.map(a => `${a.name} ${a.min}..${a.max}`).join(', ')}. Out of range or unknown names are refused. reset: true takes every adjustment off the clip, or a list of names takes just those off (the entries are deleted); give settings or reset, not both. An entry shared with another clip is copied first; deleting, splitting and copying clips handle them like other extras. HSL, curves, wheels and LUTs are not here. The stored scale (slider / 100) and the entry types are UNVERIFIED in CapCut: every real adjust entry on this computer still has value 0, and the answer says so. dryRun: true shows the result. Session edit, one undo step.`,
+const ADJUST_SETTING = z.union([z.number(), z.record(z.string(), z.record(z.string(), z.number()))]).describe('the slider value; under the name "hsl": { colour: { hue, saturation, lightness } }');
+s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video or image clip (CC-065). settings: named values in the sliders' units, only the ones given change; names and ranges: ${ADJUSTS.map(a => `${a.name} ${a.min}..${a.max}`).join(', ')}. Out of range or unknown names are refused. reset: true takes every adjustment off the clip, or a list of names takes just those off (the entries are deleted); give settings or reset, not both. An entry shared with another clip is copied first; deleting, splitting and copying clips handle them like other extras. The stored scale of these sliders (slider / 100) and the entry types are UNVERIFIED in CapCut: every real adjust entry on this computer still has value 0, and the answer says so. HSL (CC-067): settings.hsl = { colour: { hue?, saturation?, lightness? } } with colour ${HSL_BANDS.map(b => b.name).join(', ')} and whole numbers -100..100, one entry per colour, only what is given changes; reset "hsl" takes all of them off (colours picked by hand in CapCut too), "hsl.red" one colour; reset: true includes HSL. No moved HSL slider exists in a real project: UNVERIFIED in CapCut. HSL curves, colour curves, wheels and LUTs are not here. dryRun: true shows the result. Session edit, one undo step.`,
   { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video or image clip (see capcut_read_timeline)'),
-    settings: z.record(z.string(), ADJUST_SETTING).optional().describe(`{ ${ADJUSTS.slice(0, 3).map(a => `"${a.name}": 20`).join(', ')} }`),
-    reset: z.union([z.boolean(), z.array(z.string())]).optional().describe('true = all adjustments of the clip, or a list of names'),
+    settings: z.record(z.string(), ADJUST_SETTING).optional().describe(`{ ${ADJUSTS.slice(0, 3).map(a => `"${a.name}": 20`).join(', ')}, "hsl": { "red": { "saturation": 20 } } }`),
+    reset: z.union([z.boolean(), z.array(z.string())]).optional().describe('true = all adjustments of the clip (HSL too), or a list of names, "hsl", "hsl.<colour>"'),
     dryRun: z.boolean().optional().describe('only report what would change') },
   wrap(async a => {
     const live = view(a.draft, a.timeline).d;

@@ -369,11 +369,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Masks on the layer.
   - Done when: Only clips below and inside the range change.
 
-- [ ] **CC-067 · HSL** · Size S · Evidence A · Needs CC-065
+- [~] **CC-067 · HSL** · Size S · Evidence A · Needs CC-065
   - Tool: `hsl` settings on `adjust`
   - Scope: Hue, saturation and lightness for each colour band.
   - Out of scope: HSL curves.
   - Done when: Changing one colour leaves the others alone and matches CapCut's sliders.
+  - Result: Built and reviewed (1 review, no product defect; test gaps fixed). `capcut_adjust` takes `settings.hsl` with hue, saturation and lightness (-100..100) for eight colours, and `reset` "hsl" / "hsl.<colour>"; one `materials.hsl` entry per colour, other colours and fields untouched. Entry layout matches real entries; colour numbers, range and swatches come from the app's own files. UNVERIFIED in CapCut: no real project has a moved HSL slider or a non-red entry. Awaiting Treyson's check.
 
 - [ ] **CC-068 · Curves and colour wheels** · Size L · Evidence C · Needs CC-007, CC-065
   - Tool: `set_curves`, `set_color_wheels`
