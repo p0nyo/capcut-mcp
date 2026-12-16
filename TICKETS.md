@@ -275,11 +275,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Mask tracking.
   - Done when: Each type either works in CapCut or is listed as copy-only.
 
-- [ ] **CC-045 · Chroma key** · Size M · Evidence B · Needs CC-004
+- [~] **CC-045 · Chroma key** · Size M · Evidence B · Needs CC-004
   - Tool: `set_chroma_key(draft, segmentId, color, strength, shadow)`
   - Scope: Remove a chosen colour, with the edge settings CapCut stores. Suggest the colour from a frame.
   - Out of scope: Removing backgrounds that are not one colour (CC-124).
   - Done when: A green-screen test clip shows the layer below.
+  - Result: Built and reviewed (1 review, fixes tested). `set_chroma_key(draft, segmentId, color, strength, shadow, remove)` writes a `chromas` material (version v2, Chroma2 path, colour `#RRGGBBFF` per the app's own CLI help, strength/shadow 0..100 stored /100; defaults 50/0); `suggest_chroma_color(draft, segmentId, atSec)` reads one frame and returns the dominant saturated colour. No real project holds a chroma key, so field values are UNVERIFIED (every result warns); edge smoothing/spill not exposed. A main-track clip shows black behind it (warned). Awaiting Treyson's check.
 
 - [ ] **CC-046 · Stabilize** · Size M · Evidence C · Needs CC-007
   - Tool: `stabilize(draft, segmentId, level)`

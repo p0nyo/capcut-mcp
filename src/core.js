@@ -10,6 +10,7 @@ import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
 import { MASK_RANGES, MASK_SHAPES } from './mask.js';
+import { chromaPath, CHROMA_RANGES, CHROMA_DEFAULTS, CHROMA_NAME, parseHexColor, toStored, fromStored, readFrame, dominantColor } from './chroma.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -879,6 +880,7 @@ function describeExtra({ id, key, material: m }, cap = 200) {
     case 'audio_fades': return { kind: 'audio_fade', ...base, fadeInSec: sec3(m.fade_in_duration) ?? 0, fadeOutSec: sec3(m.fade_out_duration) ?? 0 };
     case 'effects': case 'video_effects': return { kind: 'effect', ...base, name: nm, ...(m.value !== undefined && { value: m.value }),
       ...(objs(m.adjust_params).length && { params: objs(m.adjust_params).slice(0, 10).map(p => prune({ name: short(p.name, cap), value: p.value })) }) };
+    case 'chromas': return { kind: 'chroma_key', ...base, name: nm, settings: scalars(m, [], 12) };
     case 'masks': case 'common_mask': return { kind: 'mask', ...base, name: nm, settings: { ...(m.resource_type && { resource_type: m.resource_type }), ...scalars(isPlain(m.config) ? m.config : {}, [], 8) } };
     default:
       if (own(GENERIC, key)) return { kind: GENERIC[key], ...base, ...(m.name && { name: nm }), settings: scalars(m) };
@@ -2119,6 +2121,73 @@ export class CapCutDraft {
     let at = refs.length; for (let i = 0; i < refs.length; i++) if (findMat(c, refs[i])[0] === 'canvases') { at = i; break; }
     refs.splice(at, 0, r.id);
     return { ...result(), changed: true, maskId: r.id };
+  }
+  // ---------- chroma key (CC-045) ----------
+  // A chroma key is one `chromas` material, listed once in a video / image clip's extra_material_refs (before the canvas, like the
+  // mask). NO real project holds one (13 projects: every `chromas` list is empty), so the layout is Evidence B, built from the
+  // installed app's schema for the material (name, color string, intensity_value, shadow_value, edge_smooth_value, spill_value,
+  // should_transfer_color, version, path, resource_id, effect_id) its downgrade script (version "v2" = Chroma2) and its Chroma2 effect (INTENSITY and SHADOW sliders 0..1); the app's command line
+  // tool (`draft algo chroma_color_matting`) says the colour is "#RRGGBBAA" and the values 0..1 or 0-100%. The tool takes strength and shadow as the panel shows them (0..100) and stores
+  // value / 100. The colour is written as "#RRGGBBFF" (the CLI's form; alpha other than FF refused); version "v2"; path = the Chroma2 folder (project's root, else the app's; UNVERIFIED whether CapCut needs it). The clip's
+  // own fields are untouched. color null / remove true removes the key and its material. A clip has one key: setting another
+  // changes it in place (a shared one is copied first); extra ones from raw edits are removed. Only video and image clips.
+  setChromaKey(segId, { color, strength, shadow, remove = false } = {}) {
+    const { tr, s } = this._find(segId), c = this.content;
+    if (tr.type !== 'video') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips can have a chroma key`);
+    if (!(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; set the chroma key on the clips inside it' : 'not a video or image clip'}`);
+    for (const [k, v] of [['strength', strength], ['shadow', shadow]]) {
+      if (v == null) continue;
+      const [lo, hi] = CHROMA_RANGES[k];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`${k} must be a number from ${lo} to ${hi}`);
+    }
+    const hexColor = color == null ? null : parseHexColor(color);
+    const keys = this.clipExtras(segId, 'chromas');
+    if (remove || color === null) {
+      if (color != null || strength != null || shadow != null) throw new Error('chroma key settings only go with a key; to remove it leave them out');
+      if (!keys.length) return { segmentId: segId, chroma: null, changed: false };
+      const removed = [];
+      for (const k of keys) { const r = removeExtra(c, s, k.id); if (!r.removed) throw new Error(`the chroma key ${k.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`); removed.push(k.material.name || k.id); }
+      return { segmentId: segId, chroma: null, changed: true, removed };
+    }
+    const cur = keys[0], old = cur?.material || {};
+    if (!cur && !hexColor) throw new Error('a new chroma key needs color (for example "#00ff00"; capcut_suggest_chroma_color can find it); to remove one pass color null');
+    const val = (v, d, k) => v ?? (typeof old[k] === 'number' ? fromStored(old[k]) : d);
+    const view = { color: hexColor || (typeof old.color === 'string' ? old.color : ''), strength: val(strength, CHROMA_DEFAULTS.strength, 'intensity_value'), shadow: val(shadow, CHROMA_DEFAULTS.shadow, 'shadow_value') };
+    const fields = { name: CHROMA_NAME, color: view.color, intensity_value: toStored(view.strength), shadow_value: toStored(view.shadow) };
+    view.strength = fromStored(fields.intensity_value); view.shadow = fromStored(fields.shadow_value);   // echo what is stored
+    const was = cur && { color: old.color, strength: typeof old.intensity_value === 'number' ? fromStored(old.intensity_value) : undefined, shadow: typeof old.shadow_value === 'number' ? fromStored(old.shadow_value) : undefined };
+    const warnings = ['the chroma key is UNVERIFIED in CapCut: no real project holds one; the layout and the "#RRGGBBFF" colour come from the app\'s schema and command line tool, and the empty or Chroma2 path / resource_id / effect_id are unproven'];
+    if (c.tracks.indexOf(tr) === 0) warnings.push('this clip is on the main track (index 0): nothing is below it, so the keyed-out area shows black (only a clip placed above another one shows it)');
+    if (view.strength === 0) warnings.push('strength 0 removes nothing (the app shows the picture unchanged)');
+    const result = () => ({ segmentId: segId, chroma: view, ...(was && { was }), warnings });
+    if (cur) {
+      const m = cur.material, same = Object.keys(fields).every(k => JSON.stringify(m[k]) === JSON.stringify(fields[k]));
+      const listed = refList(s).filter(id => id === cur.id).length;
+      for (const extra of keys.slice(1)) { const r = removeExtra(c, s, extra.id); if (!r.removed) throw new Error(`the chroma key ${extra.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`); }
+      if (same && keys.length === 1 && listed === 1) return { ...result(), changed: false };
+      const rep = replaceExtra(c, s, cur.id, o => Object.assign(o, fields));
+      const l = refList(s); for (let i = l.length - 1; i >= 0; i--) if (l[i] === rep.id && l.indexOf(rep.id) !== i) l.splice(i, 1);   // listed once
+      return { ...result(), changed: true, replaced: true, chromaId: rep.id };
+    }
+    const r = attachExtra(c, s, 'chromas', { type: 'chroma', ...fields, edge_smooth_value: 0, spill_value: 0, should_transfer_color: false, version: 'v2', path: chromaPath(c), resource_id: '', effect_id: '' });
+    const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+    let at = refs.length; for (let i = 0; i < refs.length; i++) if (findMat(c, refs[i])[0] === 'canvases') { at = i; break; }
+    refs.splice(at, 0, r.id);
+    return { ...result(), changed: true, chromaId: r.id };
+  }
+  // The colour most likely to be keyed out: reads ONE frame of the clip's own media (never a path from the caller) and returns the
+  // dominant saturated colour (method: see chroma.js). Read-only: nothing is staged or changed. atSec is a TIMELINE time inside the clip.
+  suggestChromaColor(segId, { atSec } = {}) {
+    const { tr } = this._find(segId);
+    if (tr.type !== 'video') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; a colour can only be suggested for a video or image clip`);
+    if (atSec !== undefined && !(Number.isFinite(atSec) && atSec >= 0)) throw new Error('atSec must be 0 or more');
+    const picked = pickClip(this.content, { atUs: atSec === undefined ? undefined : Math.round(atSec * US), segmentId: segId });
+    const f = frameSource(this.content, picked, this.dir);
+    const info = inspectMedia(f.file);
+    if (info.kind !== f.kind) throw new Error(`the media file of clip ${segId} is ${info.kind === 'audio' ? 'sound only' : 'a ' + info.kind}, not ${f.kind === 'video' ? 'a video' : 'an image'}`);
+    if (f.kind === 'video' && info.durationUs && f.sourceUs > info.durationUs) throw new Error(`the time maps to ${sec3(f.sourceUs)} s of the file, which is only ${sec3(info.durationUs)} s long`);
+    const found = dominantColor(readFrame(f.file, f.kind === 'video' ? f.sourceUs : 0));
+    return { segmentId: segId, color: found.color, share: found.share, saturated: found.saturated, atSec: sec3(picked.atUs), method: 'most common hue (12 bins, saturation >= 0.3, brightness >= 0.2) in a 64-pixel-wide frame; mean colour of that bin', ...(!found.saturated && { warnings: ['the frame has no saturated colour (grey, black or white); the most common colour is given, which is probably not a screen'] }) };
   }
   // ---------- canvas background (CC-042) ----------
   // A clip's background is its `canvases` material, listed once in extra_material_refs. Real projects (13 projects, 209 clips,
