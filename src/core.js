@@ -480,6 +480,143 @@ function copyMaterialTree(src, rootId, dst, mk) {
   for (const { key, m } of copies) (dst.materials[key] = dst.materials[key] || []).push(m);
   return { id: map.get(rootId), made: [...map.values()] };
 }
+// ---- copying whole clips (CC-021) ----
+// What a copy is. A clip is copied with everything it owns, and nothing the original keeps is shared with it:
+//  - the main material (the media) is CLONED under a new id even inside one project, with the same file path. Real
+//    projects do this: CapCut stores a copied or split clip's media as a second material with the same path and every
+//    field equal but the id (57 such pairs in the projects looked at; sharing one material is rare). Cloning also keeps a
+//    fade's embedded copy (materials.videos[i].audio_fade) and any later replace_media per clip.
+//  - every extra (speed, canvas, animations, fades, effects, masks ...) and every material those name is cloned with a
+//    new id (within one project and between projects alike); ids inside the clones that name a cloned material are
+//    pointed at the clone, which also fixes the embedded fade copy. A text effect stored as a pair under one id stays a pair.
+//  - keyframes (segment common_keyframes and those inside cloned materials) get new ids; their times are relative to the clip.
+//  - the clip's own times, speed, source range, transform, volume ... are copied as they are.
+// Not carried: group membership (group_id is cleared and group_container untouched: a copy is never grouped), the
+// media list in draft_meta_info.json (like add_video, it is not touched), anything the timeline stores about time
+// ranges or markers (time_marks, keyframes at project level), track settings (a new track is plain: not locked, hidden or muted).
+// Refused: compound clips (CC-026), clips of kinds not verified in real projects, text templates, clips naming other clips.
+const COPY_KINDS = { video: ['videos'], audio: ['audios'], text: ['texts'], sticker: ['shapes'], effect: ['video_effects'] };   // track type -> the main material kinds checked against real projects
+export const MAX_COPY_CLIPS = 500;
+const isKeyframeGroup = g => isPlain(g) && Array.isArray(g.keyframe_list);
+function freshIdsIn(m, mk) { if (Array.isArray(m.common_keyframes)) for (const g of m.common_keyframes) if (isKeyframeGroup(g)) { g.id = mk(); for (const p of g.keyframe_list) if (isPlain(p)) p.id = mk(); } }
+
+// Copy clips `ids` of content `src` into content `dst` (the same object is fine) so that the earliest copied clip starts
+// at `atUs`. Returns what was done; throws, having changed nothing in dst, when anything is refused.
+// opts: atUs (default: dst === src ? right after the latest end of the selected clips : 0), toTrackIndex (one source track only; refused rather than overlapped).
+export function copySegments(src, ids, dst, { atUs, toTrackIndex } = {}) {
+  const same = src === dst;
+  if (!Array.isArray(ids) || !ids.length) throw new Error('give at least one segment id to copy');
+  if (ids.length > MAX_COPY_CLIPS) throw new Error(`too many clips (${ids.length}); copy at most ${MAX_COPY_CLIPS} at a time`);
+  if (new Set(ids).size !== ids.length) throw new Error('a segment id is listed twice');
+  if (ids.some(i => typeof i !== 'string' || !i)) throw new Error('segment ids must be non-empty strings');
+  const picked = [], missing = [];
+  for (const id of ids) { try { const l = locate(src, id); picked.push({ ...l, id }); } catch { missing.push(id); } }
+  if (missing.length) throw new Error(`segment not found: ${missing.join(', ')}`);
+  const defs = materialDefs(src), segMains = new Map();
+  for (const tr of src.tracks || []) for (const s of tr?.segments || []) if (s && typeof s.material_id === 'string') segMains.set(s.material_id, s);
+  // ---- what may be copied
+  for (const p of picked) {
+    const { seg, ti } = p, tr = src.tracks[ti], what = `segment ${seg.id}`;
+    const kinds = COPY_KINDS[tr.type];
+    const [key, main] = findMat(src, seg.material_id);
+    if (!main) throw new Error(`${what} has no main material (${seg.material_id}); nothing to copy`);
+    if ((typeof seg.raw_segment_id === 'string' && seg.raw_segment_id) || clipExtras(src, seg).some(x => x.key === 'drafts')) throw new Error(`${what} is a compound clip; copying compound clips is not supported (CC-026)`);
+    if (!kinds || !kinds.includes(key)) throw new Error(`${what} is a ${tr.type}-track clip whose material is in materials.${key}; only ${Object.entries(COPY_KINDS).map(([t, k]) => `${t} clips (materials.${k.join('/')})`).join(', ')} are copied, other kinds are not verified`);
+    if (Array.isArray(main.combo_info?.text_templates) && main.combo_info.text_templates.length) throw new Error(`${what} is a text template; copying text templates is not supported`);
+    if (Array.isArray(seg.keyframe_refs) && seg.keyframe_refs.length) throw new Error(`${what} has keyframe_refs; copying that is not verified`);
+    refList(seg);
+    p.src = seg.source_timerange;
+    const t = seg.target_timerange;
+    if (!isPlain(t) || !Number.isSafeInteger(t.start) || !Number.isSafeInteger(t.duration) || !(t.duration > 0) || t.start < 0) throw new Error(`${what} has no valid time range`);
+  }
+  const earliest = Math.min(...picked.map(p => p.seg.target_timerange.start)), latestEnd = Math.max(...picked.map(p => p.seg.target_timerange.start + p.seg.target_timerange.duration));
+  const at = atUs === undefined || atUs === null ? (same ? latestEnd : 0) : atUs;
+  if (!Number.isSafeInteger(at) || at < 0) throw new Error('the time to copy to must be zero or later');
+  const shift = at - earliest;
+  if (!Number.isSafeInteger(latestEnd + shift)) throw new Error('that time is out of range');
+  // ---- which track each source track's clips go to (planned before anything is written)
+  const groups = [...new Set(picked.map(p => p.ti))].sort((a, b) => a - b).map(ti => ({ ti, type: src.tracks[ti].type, clips: picked.filter(p => p.ti === ti) }));
+  if (toTrackIndex !== undefined && toTrackIndex !== null) {
+    if (groups.length > 1) throw new Error('toTrackIndex needs the clips to come from one track; a selection over several tracks keeps its layout, so copy track by track');
+    if (!Number.isInteger(toTrackIndex) || !dst.tracks?.[toTrackIndex]) throw new Error(`no track at index ${toTrackIndex}`);
+    if (dst.tracks[toTrackIndex].type !== groups[0].type) throw new Error(`track ${toTrackIndex} is a ${dst.tracks[toTrackIndex].type} track; these are ${groups[0].type} clips`);
+  }
+  const span = c => [c.seg.target_timerange.start + shift, c.seg.target_timerange.start + shift + c.seg.target_timerange.duration];
+  const clash = (track, g) => { for (const c of g.clips) { const [a, b] = span(c); const hit = (track.segments || []).find(x => x?.target_timerange && x.target_timerange.start < b && a < x.target_timerange.start + x.target_timerange.duration); if (hit) return { copy: c.seg.id, with: hit.id, atSec: +(a / US).toFixed(3) }; } return null; };
+  const taken = new Set();
+  for (const g of groups) {
+    const cand = toTrackIndex != null ? [toTrackIndex] : same ? [g.ti] : (dst.tracks || []).flatMap((t, i) => (t?.type === g.type ? [i] : []));
+    if (toTrackIndex != null) {
+      const k = clash(dst.tracks[toTrackIndex], g);
+      if (k) throw new Error(`cannot copy onto track ${toTrackIndex}: the copy of ${k.copy} at ${k.atSec} s would overlap clip ${k.with}. Pick another time or leave the track out to get a new track`);
+    }
+    g.to = cand.find(i => !taken.has(i) && !clash(dst.tracks[i], g)) ?? null;   // null: a new track is made
+    if (g.to !== null) taken.add(g.to);
+  }
+  // ---- the materials of every clip are read before anything is written
+  const mk = idMaker(dst);
+  const reads = picked.map(p => {
+    const { seg } = p, roots = [seg.material_id, ...refList(seg)].filter(id => typeof id === 'string' && defs.has(id));
+    const dropped = refList(seg).filter(id => !defs.has(id));
+    const order = [...new Set(roots)], seen = new Set(order);
+    for (let i = 0; i < order.length; i++) for (const d of defs.get(order[i])) walkStrings(d.material, [], s => {
+      if (seen.has(s) || !defs.has(s)) return;
+      const other = segMains.get(s);   // the media of another clip is never pulled in by name
+      if (other && other !== seg) { if (!same) throw new Error(`segment ${seg.id} names material ${s}, the media of clip ${other.id}; copying that between projects is not supported`); return; }
+      seen.add(s); order.push(s);
+    });
+    return { p, order, dropped, copies: order.flatMap(id => { const l = defs.get(id), pair = l.length === 2 && l.every(d => d.key === 'effects' && d.material.type === 'text_effect') && JSON.stringify(l[0].material) === JSON.stringify(l[1].material); return (pair ? l : l.slice(0, 1)).map(d => ({ id, key: d.key, m: clone(d.material) })); }) };   // a text effect is a pair under one id; any other repeated id is a fault in the project and is not repeated in the copy
+  });
+  for (const r of reads) {
+    for (const c of r.copies) if (typeof c.m.bind_segment_id === 'string' && c.m.bind_segment_id) throw new Error(`segment ${r.p.seg.id}: material ${c.id} is bound to a clip (bind_segment_id); copying that is not verified`);
+  }
+  // ---- write
+  const made = [], warnings = [], kinds = {}, tracksCreated = [];
+  dst.materials = dst.materials || {};
+  const typeMax = type => { let m = -1; for (const tr of dst.tracks || []) if (tr?.type === type) for (const s of tr.segments || []) if (typeof s?.render_index === 'number' && s.render_index > m) m = s.render_index; return m; };
+  const busy = (ri, a, b) => (dst.tracks || []).some(tr => (tr.segments || []).some(x => x?.render_index === ri && x.target_timerange.start < b && a < x.target_timerange.start + x.target_timerange.duration));
+  for (const g of groups) {
+    let track;
+    if (g.to === null) {
+      const o = src.tracks[g.ti];
+      track = { ...clone(o), id: mk(), segments: [], attribute: 0, flag: 0 };   // a plain new track
+      dst.tracks.push(track); tracksCreated.push({ index: dst.tracks.length - 1, type: g.type });
+    } else track = dst.tracks[g.to];
+    const ti = dst.tracks.indexOf(track), sorted = (track.segments || []).every((s, i, a) => !i || a[i - 1].target_timerange.start <= s.target_timerange.start);
+    track.segments = track.segments || [];
+    const tri = track.segments.find(x => typeof x?.track_render_index === 'number')?.track_render_index ?? ti;
+    for (const c of g.clips) {
+      const r = reads.find(x => x.p === c), map = new Map(r.order.map(id => [id, mk()]));
+      const swap = v => { for (const k of Object.keys(v)) { const x = v[k]; if (typeof x === 'string') { if (map.has(x)) v[k] = map.get(x); } else if (x && typeof x === 'object') swap(x); } };
+      for (const { key, m } of r.copies) { swap(m); freshIdsIn(m, mk); (dst.materials[key] = dst.materials[key] || []).push(m); kinds[key] = (kinds[key] || 0) + 1; }
+      const n = clone(c.seg); n.id = mk();
+      n.material_id = map.get(c.seg.material_id);
+      n.extra_material_refs = refList(c.seg).filter(id => map.has(id)).map(id => map.get(id));
+      if (r.dropped.length) warnings.push(`segment ${c.seg.id} listed ${r.dropped.length} extra(s) with no material (${r.dropped.join(', ')}); they are not carried to the copy`);
+      for (const f of ['group_id']) if (typeof n[f] === 'string') n[f] = '';
+      freshIdsIn(n, mk);
+      const [a, b] = span(c);
+      n.target_timerange = { start: a, duration: c.seg.target_timerange.duration };
+      n.track_render_index = tri;
+      const own = track.segments.filter(x => typeof x?.render_index === 'number').map(x => x.render_index);
+      let ri = g.to === null ? typeMax(g.type) + 1 : same && g.to === g.ti && typeof c.seg.render_index === 'number' ? c.seg.render_index : own.length ? Math.max(...own) : typeMax(g.type) + 1;
+      ri = Math.max(ri, 0);
+      while (busy(ri, a, b)) ri++;   // never the same layer as a clip it overlaps in time
+      n.render_index = ri;
+      if (sorted) { let i = track.segments.length; while (i > 0 && track.segments[i - 1].target_timerange.start > a) i--; track.segments.splice(i, 0, n); } else track.segments.push(n);
+      made.push({ from: c.seg.id, to: n.id, trackIndex: ti, atSec: +(a / US).toFixed(6), durSec: +(n.target_timerange.duration / US).toFixed(6), materialId: n.material_id });
+    }
+  }
+  let max = 0; for (const tr of dst.tracks) for (const s of tr.segments || []) max = Math.max(max, s.target_timerange.start + s.target_timerange.duration);
+  dst.duration = Math.max(dst.duration || 0, max);
+  if (!same) {
+    const cs = src.canvas_config, cd = dst.canvas_config;
+    if (cs && cd && (cs.width !== cd.width || cs.height !== cd.height)) warnings.push(`the canvas differs (${cs.width}x${cs.height} to ${cd.width}x${cd.height}); the clips keep their scale and position, so the framing may differ`);
+    if (typeof src.fps === 'number' && typeof dst.fps === 'number' && src.fps !== dst.fps) warnings.push(`the frame rate differs (${src.fps} to ${dst.fps}); times are kept as they are`);
+  }
+  return { copied: made, atSec: +(at / US).toFixed(6), shiftSec: +(shift / US).toFixed(6), tracksCreated, materialsCopied: kinds, ...(warnings.length && { warnings: [...new Set(warnings)] }) };
+}
+
 // the clip's own copy of its text material, ready to edit (a text material shared with another clip is copied first)
 const an = w => (/^[aeiou]/i.test(w) ? 'an ' : 'a ') + w;
 function ownText(content, loc) {
@@ -1465,6 +1602,10 @@ export class CapCutDraft {
     const r = copyAsset(source.content, fromSeg, assetId, this.content, toSeg);
     if (r.trimmedToSec !== undefined) this._recalcDuration();   // a shorter sound shortens its clip
     return r;
+  }
+  // Copy whole clips of `source` (another session, or this one) into this timeline; see copySegments. Call inside edit().
+  copySegmentsFrom(source, segmentIds, opts = {}) {
+    return copySegments(source.content, segmentIds, this.content, opts);
   }
   // Fade in / out on a clip that has sound. inUs / outUs: undefined keeps that side, 0 removes it, > 0 sets it.
   // Fades live in an `audio_fade` extra (materials.audio_fades: fade_in_duration / fade_out_duration, microseconds,

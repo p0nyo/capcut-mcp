@@ -153,12 +153,13 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Later clips move by exactly the right amount, with no overlaps.
   - Result: Built and reviewed (2 reviews, approved). ripple_delete, insert_gap, close_gaps; only the chosen track(s) shift (scope all = every track except skipTracks); whole call refused if it would create an overlap or flip clip order; refused when markers or other time-anchored data exist; subtitle_fragment_info_list is not shifted (warning). Track locks are unknown in the file format, so skipTracks is used instead. Huge/unsafe times are now refused in all time-taking tools. Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-021 · Duplicate and copy clips** · Size M · Evidence A · Needs CC-004
+- [~] **CC-021 · Duplicate and copy clips** · Size M · Evidence A · Needs CC-004
   - Tool: `copy_segments(fromDraft, segmentIds, toDraft, atSec)`
   - Scope: Copy clips with all their extras, within or between projects, keeping relative timing.
   - Out of scope: Copying media files; compound clips (CC-026).
   - Done when: The copy matches the original, and editing it does not affect the original.
   - Note from CC-004: `copyExtras` gives the copy new extra ids but does not update an embedded copy inside a duplicated main material (the audio fade case). Repoint those here; returning an id map from `copyExtras` would help.
+  - Result: Built and reviewed (1 review, approved; survivor tests added). `copy_segments` clones the media material and every extra per copy (new ids, audio_fade copy and keyframe ids repointed), same path across projects. Default atSec: end of the selection in the same timeline, 0 elsewhere. Same track if free, else new track; overlaps refused. Compound clips, templates, stickers and unknown kinds refused. Real sweep: 5203 copies, no dangling refs or orphans, source unchanged. Not yet opened in CapCut. Awaiting Treyson's check.
 
 - [~] **CC-022 · Replace media** · Size S · Evidence A · Needs CC-004
   - Tool: `replace_media(draft, segmentId, file, srcStartSec)`

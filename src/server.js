@@ -99,6 +99,17 @@ s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_asse
     });
   }));
 
+s.tool('capcut_copy_segments', 'Copy whole clips with everything they carry (speed, effects, animations, fades, masks, keyframes, text and its style), within one timeline or into another timeline or project. The earliest copied clip starts at atSec and the others keep their distance in time and their track layout (clips from several tracks go to several tracks, in order). atSec defaults to right after the end of the latest copied clip when copying within one timeline, and to 0 when copying elsewhere. Each source track goes to a track of the same type: within one timeline the same track when the span is free, otherwise a new track; into another timeline the first free track of that type, otherwise a new one. Nothing is ever put on top of an existing clip: with toTrackIndex (one source track only) a clash is refused instead of moved to a new track. The copy never shares anything with the original: the media material is cloned (same file path, new id, as CapCut does for a copy; no media file is copied) and so are all extras, with new ids, and keyframes get new ids. Not carried: group membership (copies are never grouped), the media list in draft_meta_info.json, track settings (a new track is plain). Refused with nothing changed: compound clips (CC-026), text templates, clip kinds not checked against real projects (video, image, audio, text, shape, video effect clips are supported), unknown segment ids, a time or track that does not fit. Session edit on the target (one undo step on toDraft; call capcut_save for it); the source is only read and never changed.',
+  { fromDraft: z.string(), fromTimeline: z.string().optional().describe('timeline name or ID of the source; default is the main timeline'), segmentIds: z.array(z.string()).min(1).max(500),
+    toDraft: z.string(), toTimeline: z.string().optional().describe('timeline name or ID of the target; default is the main timeline'),
+    atSec: z.number().min(0).optional().describe('where the earliest copied clip starts; default: just after the selection (same timeline) or 0 (elsewhere)'),
+    toTrackIndex: z.number().int().min(0).optional().describe('put the copies on this track of the target (needs clips from one track, same track type); refused if it would overlap') },
+  wrap(async a => {
+    const same = keyOf(a.fromDraft, a.fromTimeline) === keyOf(a.toDraft, a.toTimeline);
+    const read = same ? null : view(a.fromDraft, a.fromTimeline).d;
+    return edit({ draft: a.toDraft, timeline: a.toTimeline }, 'copy_segments', d => ({ draft: a.toDraft, ...d.copySegmentsFrom(same ? d : read, a.segmentIds, { atUs: sec(a.atSec), toTrackIndex: a.toTrackIndex }) }));
+  }));
+
 // Media tools work on every timeline of the project (a material can be used by several), so they take no `timeline`.
 const mediaTimelines = (draft, live) => listTimelines(draft).timelines.filter(t => t.present).map(t => {
   const id = t.id ?? undefined, { d, unsaved } = live ? { d: get(draft, id), unsaved: false } : view(draft, id);
