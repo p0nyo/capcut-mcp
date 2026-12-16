@@ -9,6 +9,7 @@ import { applyMetaSwaps, inspectMedia, resolveStored } from './media.js';
 import { measureLoudness, MIN_MEASURE_US } from './loudness.js';
 import { DUCK, speechInFile, mergeRanges, duckPoints, duckState, duckRecord, signPoints, keepDuckMark } from './duck.js';
 import { clipFacts } from './transcribe.js';
+import { cutTimes } from './beats.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
@@ -2494,6 +2495,144 @@ export class CapCutDraft {
         speechCount: speech.length, speechSec: speech.slice(0, 200).map(([a, b]) => [+(a / US).toFixed(2), +(b / US).toFixed(2)]),
         clips, changed: clips.filter(k => k.changed).length, ...(warnings.length && { warnings }),
       };
+    });
+  }
+  // ---------- beats (CC-105) ----------
+  // What the 70 real timeline files surveyed hold (read only): audio clips list one `materials.beats` entry (all but 2 of them), no
+  // other clip does. It has user_beats [], user_delete_ai_beats null, enable_ai_beats false, mode 404, gear 404, gear_count 0 and ai_beats
+  // (paths of CapCut's own beat files, empty until CapCut makes them). user_beats is EMPTY in all of them, so what CapCut
+  // expects in it is UNVERIFIED: written here as whole microseconds of the SOURCE file, ascending. CapCut's own .beat files
+  // are never written or referenced.
+  beatClip(segId) {
+    const { tr, s } = this._find(segId), ti = this.content.tracks.indexOf(tr);
+    try { return { ...clipFacts(this.content, this.dir, tr, ti, s), trackType: tr.type }; }
+    catch (e) { throw new Error(e.message.replace('have speech', 'have sound').replace('it has no speech', 'it has no sound').replace('the speech cannot be placed exactly', 'its beats cannot be placed exactly').replace('its speech cannot be transcribed', 'its beats cannot be placed')); }
+  }
+  // the times in a clip's beats entries; anything but a list of numbers is a layout we must neither read nor overwrite
+  _userBeats(s, segId) {
+    const all = clipExtras(this.content, s, 'beats').flatMap(x => x.material.user_beats ?? []);
+    if (!all.every(Number.isFinite)) throw new Error(`segment ${segId}: its saved beats are in a layout this tool does not know, so they are left as they are; pass the times to capcut_cut_to_beats as beats instead`);
+    return all;
+  }
+  // the saved beats of an audio clip that fall inside the part it uses, as timeline times (µs)
+  savedBeats(segId) {
+    const clip = this.beatClip(segId), { s } = this._find(segId);
+    const all = this._userBeats(s, segId);
+    return all.filter(t => t >= clip.srcStartUs && t <= clip.srcStartUs + clip.srcDurUs).map(t => Math.round(clip.targetStartUs + (t - clip.srcStartUs) / clip.speed));
+  }
+  // put beats (source µs) on an audio clip; saved beats outside [fromUs, toUs] (parts of the file not analysed) stay
+  saveBeats(segId, sourceUs, { fromUs, toUs }) {
+    const { tr, s } = this._find(segId);
+    if (tr.type !== 'audio') throw new Error(`beats are saved on audio clips only (no real project has them on a ${tr.type} clip); detach the sound first (capcut_detach_audio) or pass the times to capcut_cut_to_beats`);
+    const had = clipExtras(this.content, s, 'beats')[0];
+    this._userBeats(s, segId);
+    const old = had?.material.user_beats ?? [];
+    const kept = old.filter(t => t < fromUs || t > toUs), list = [...new Set([...kept, ...sourceUs])].sort((a, b) => a - b);
+    const put = m => { m.user_beats = list; };
+    if (had) replaceExtra(this.content, s, had.id, put);
+    else attachExtra(this.content, s, 'beats', { type: 'beats', ai_beats: { beat_speed_infos: [], beats_path: '', beats_url: '', melody_path: '', melody_percents: [0], melody_url: '' },
+      enable_ai_beats: false, gear: 404, gear_count: 0, mode: 404, user_beats: list, user_delete_ai_beats: null });
+    return { saved: sourceUs.length, replaced: old.length - kept.length, keptOutsideClip: kept.length,
+      warnings: ['UNVERIFIED in CapCut: no real project holds saved beats (user_beats); check that the marks show on the clip and sit on the beat',
+        ...(had?.material.enable_ai_beats ? ['CapCut\'s automatic beats are switched on for this clip and were left as they are'] : [])] };
+  }
+  // Cut a video track to the beat. Cut points are every Nth beat, on the nearest frame.
+  // mode "trim": the track's clips, in order, are laid back to back from where the first one starts (gaps are closed); each
+  //   ends on the next cut point at least minUs after its start, by trimming its END. A clip is never stretched: one that
+  //   ends before that point keeps its whole length (reported in tooShort; the cut after it is off the beat). Clips after
+  //   the last cut point keep their length (noBeatLeft). Other tracks do not move.
+  // mode "split": nothing moves; every clip is split at each cut point inside it (at least minUs from its edges).
+  cutToBeats(trackIndex, beatsUs, { every = 1, startBeat = 1, mode = 'trim', minUs = 100000, dryRun = false } = {}) {
+    if (!Number.isInteger(every) || every < 1) throw new Error('every must be a whole number from 1 (1 = every beat)');
+    if (!Number.isInteger(startBeat) || startBeat < 1) throw new Error('startBeat must be a whole number from 1');
+    if (mode !== 'trim' && mode !== 'split') throw new Error('mode must be "trim" or "split"');
+    if (!(minUs > 0)) throw new Error('minClipSec must be more than 0');
+    if (!Array.isArray(beatsUs) || !beatsUs.length || !beatsUs.every(t => Number.isSafeInteger(t) && t >= 0)) throw new Error('there are no beats to cut to (times must be zero or later)');
+    return this._dry(dryRun, () => {
+      const c = this.content, tr = this._trackAt(trackIndex), fps = typeof c.fps === 'number' && c.fps > 0 ? c.fps : 30;
+      if (tr.type !== 'video') throw new Error(`track ${trackIndex} is a ${tr.type} track; only video tracks are cut to the beat`);
+      const clips = [...(tr.segments || [])].sort((a, b) => a.target_timerange.start - b.target_timerange.start);
+      if (!clips.length) throw new Error(`track ${trackIndex} has no clips`);
+      const cuts = cutTimes(beatsUs, { every, startBeat, fps });
+      if (!cuts.length) throw new Error(`there are fewer than ${startBeat} beats`);
+      const end = s => s.target_timerange.start + s.target_timerange.duration;
+      for (let i = 1; i < clips.length; i++) if (clips[i].target_timerange.start < end(clips[i - 1])) throw new Error(`clips ${clips[i - 1].id} and ${clips[i].id} overlap on track ${trackIndex}; nothing changed`);
+      const mustBeCuttable = s => {
+        if (s.reverse === true) throw new Error(`refused, nothing changed: clip ${s.id} is reversed, so which end of its file a cut removes is not known`);
+        if ((findMat(c, s.material_id)[0] !== 'videos') || (typeof s.raw_segment_id === 'string' && s.raw_segment_id) || clipExtras(c, s).some(x => x.key === 'drafts')) throw new Error(`refused, nothing changed: clip ${s.id} is not a plain video or image clip (a compound clip?)`);
+        if (this._speedCurveOf(s)) throw new Error(`refused, nothing changed: clip ${s.id} has a speed curve; remove it first (capcut_set_speed_curve remove)`);
+      };
+      const transitionUs = s => Math.max(0, ...clipExtras(c, s, 'transitions').map(x => x.material.duration || 0));
+      const fadeOf = s => clipExtras(c, s, 'audio_fades')[0]?.material;
+      const warnings = [], durBefore = c.duration;
+      const report = { trackIndex, mode, every, ...(startBeat > 1 && { startBeat }) };
+      if (mode === 'split') {
+        const made = [];
+        for (const s of clips) {
+          let left = s;
+          const had = { ...fadeOf(s) };
+          for (const at of cuts) {
+            if (at - left.target_timerange.start < minUs || end(left) - at < minUs) continue;
+            mustBeCuttable(left);
+            const fade = fadeOf(left), transitions = clipExtras(c, left, 'transitions');
+            const { right } = this.splitSegment(left.id, at), r = this._find(right).s;
+            // what belongs to the clip's two ends stays at its own end only
+            for (const x of transitions) removeExtra(c, left, x.id);
+            // and neither may be longer than its piece
+            if (fade?.fade_in_duration > 0 || fade?.fade_out_duration > 0) {
+              this.setFade(left.id, { inUs: Math.min(fade.fade_in_duration || 0, left.target_timerange.duration), outUs: 0 });
+              this.setFade(right, { inUs: 0, outUs: Math.min(fade.fade_out_duration || 0, r.target_timerange.duration) });
+            }
+            this._splitTextAnimations(left, r);
+            made.push({ atSec: at / US, segmentId: left.id, newSegmentId: right });
+            left = r;
+          }
+          const short = [['in', had.fade_in_duration, fadeOf(s)], ['out', had.fade_out_duration, fadeOf(left)]]
+            .filter(([side, was, now]) => left !== s && was > (now?.[`fade_${side}_duration`] || 0));
+          for (const [side, was, now] of short) warnings.push(`the fade ${side} of clip ${s.id} was shortened from ${was / US} s to ${(now?.[`fade_${side}_duration`] || 0) / US} s to fit its piece`);
+        }
+        if (!made.length) warnings.push('no beat falls inside a clip of this track, so nothing was split');
+        this._recalcDuration();
+        return { ...report, splitCount: made.length, splits: made.slice(0, 500), durationSec: c.duration / US, ...(warnings.length && { warnings }) };
+      }
+      this._rippleAnchors();
+      const before = clips.map(s => ({ ...s.target_timerange })), halfFrame = US / fps / 2;
+      let cursor = clips[0].target_timerange.start, gapsClosed = 0, prevEnd = 0;
+      const result = [], tooShort = [], noBeatLeft = [];
+      for (let i = 0; i < clips.length; i++) {
+        const s = clips[i], was = { ...s.target_timerange };
+        if (i && was.start > prevEnd) gapsClosed++;
+        prevEnd = was.start + was.duration;
+        const next = cuts.find(t => t - cursor >= minUs);
+        const dur = next !== undefined && next - cursor <= was.duration ? next - cursor : was.duration;
+        // a clip that ends half a frame or less before the cut point is on it: it shows the same frames
+        const onBeat = next !== undefined && next - cursor - dur <= halfFrame;
+        if (next === undefined) noBeatLeft.push(s.id); else if (!onBeat) tooShort.push({ segmentId: s.id, lengthSec: was.duration / US, nextBeatSec: next / US });
+        if (dur !== was.duration) {
+          mustBeCuttable(s);
+          const long = [s, clips[i - 1]].filter(Boolean).find(x => transitionUs(x) > dur);
+          if (long) throw new Error(`refused, nothing changed: the transition on clip ${long.id} (${transitionUs(long) / US} s) is longer than clip ${s.id} would become (${dur / US} s); take it off or use a larger every`);
+          this.trimSegment(s.id, { atUs: cursor, durUs: dur });
+          // an animation cannot run longer than the clip it is on
+          for (const x of clipExtras(c, s, 'material_animations')) if (objs(x.material.animations).some(a => a.duration > dur))
+            replaceExtra(c, s, x.id, m => { for (const a of objs(m.animations)) if (a.duration > dur) a.duration = dur; });
+          this._placeTextClip(s);
+          const fade = fadeOf(s);
+          if (fade && Math.max(fade.fade_in_duration, fade.fade_out_duration) > dur) warnings.push(`clip ${s.id} has a fade longer than its new length`);
+        } else s.target_timerange.start = cursor;
+        cursor += dur;
+        result.push({ segmentId: s.id, atSec: s.target_timerange.start / US, lengthSec: dur / US, endSec: cursor / US, endsOnBeat: onBeat, trimmedSec: (was.duration - dur) / US });
+      }
+      this._recalcDuration();
+      if (tooShort.length) warnings.push(`${tooShort.length} clip(s) are too short to reach the next beat and keep their whole length, so the cut after each is not on a beat (tooShort)`);
+      if (noBeatLeft.length) warnings.push(`${noBeatLeft.length} clip(s) come after the last beat and were not trimmed (noBeatLeft)`);
+      if (gapsClosed) warnings.push(`${gapsClosed} gap(s) between clips on this track were closed`);
+      const changed = before.filter((b, i) => b.start !== clips[i].target_timerange.start || b.duration !== clips[i].target_timerange.duration);
+      const alongside = c.tracks.filter(t => t !== tr && (t.segments || []).some(x => changed.some(b => x.target_timerange.start < b.start + b.duration && end(x) > b.start)));
+      if (alongside.some(t => t.type !== 'audio')) warnings.push(`only this track changed; captions, overlays and effects${alongside.some(t => t.type === 'audio') ? ', and audio,' : ''} on other tracks stay where they are`);
+      else if (alongside.length) warnings.push('audio on other tracks did not move: that is right for music, but check any voice or sound effects that belong to particular clips');
+      return { ...report, clips: result.slice(0, 500), onBeat: result.filter(r => r.endsOnBeat).length, ...(tooShort.length && { tooShort: tooShort.slice(0, 200) }),
+        ...(noBeatLeft.length && { noBeatLeft: noBeatLeft.slice(0, 200) }), durationBeforeSec: durBefore / US, durationSec: c.duration / US, ...(warnings.length && { warnings }) };
     });
   }
   // Fade in / out on a clip that has sound. inUs / outUs: undefined keeps that side, 0 removes it, > 0 sets it.

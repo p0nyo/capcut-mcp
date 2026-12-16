@@ -522,11 +522,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Pitch correction.
   - Done when: Up and down shifts match the samples, and length is unchanged.
 
-- [ ] **CC-105 · Find beats and cut to them** · Size L · Evidence A · Needs CC-020
+- [~] **CC-105 · Find beats and cut to them** · Size L · Evidence A · Needs CC-020
   - Tool: `detect_beats(file or segmentId)`, `cut_to_beats(draft, trackIndex, beats, every)`
   - Scope: Find beats locally, save them in CapCut's beat data, and line up cuts. Ask before adding a dependency.
   - Out of scope: Choosing clips or music.
   - Done when: Beats are within 50 ms on a click track, and cuts land within one frame of them.
+  - Result: Built and reviewed (1 review; 3 blockers fixed and tested, not re-reviewed). `capcut_detect_beats` (own detector, no new dependency) and `capcut_cut_to_beats` ("trim" packs clips to the beats by shortening ends; "split" moves nothing). Generated click tracks and music met the 50 ms and one-frame targets; real songs are untried and tempo changes give wrong beats. UNVERIFIED in CapCut: saved beat marks (unit and display). Awaiting Treyson's check.
 
 - [ ] **CC-106 · Noise reduction** · Size M · Evidence – · Needs CC-022
   - Tool: `reduce_noise(draft, segmentId, strength)`
