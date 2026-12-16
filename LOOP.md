@@ -1,6 +1,6 @@
 # Ticket loop
 
-How Claude works through `TICKETS.md` unattended. The main session coordinates; an implementer subagent builds; a separate reviewer subagent checks. One ticket at a time, each on its own branch `ticket/CC-xxx` with its own pull request.
+How Claude works through `TICKETS.md` unattended. The main session coordinates; an implementer subagent builds; a separate reviewer subagent checks. One ticket at a time, each on its own branch with its own pull request.
 
 ## Each round (coordinator)
 
@@ -16,7 +16,7 @@ How Claude works through `TICKETS.md` unattended. The main session coordinates; 
 
 The pull requests are Treyson's record of each feature. Treyson asked for them to be merged by the coordinator.
 
-- Branch `ticket/CC-xxx` from an up-to-date `main`.
+- Branch from an up-to-date `main`. Name the branch `CC-xxx/short-description` (lower-case words joined by hyphens) and the pull request `CC-xxx: Short description`.
 - Push the ticket branch to `origin`, open a pull request into `main`, then merge it with a merge commit (not squash) and pull `main`. Merge only the loop's own ticket pull requests, and only after the reviewer approved (or the fixes passed `npm test` as in the rounds above). Keep the branches. Never push to `main` directly or force-push.
 - The description has: what the feature does and how to call it; how it was reviewed (number of rounds, what the reviewer checked, what it found, what was fixed, what was left); test counts; what is UNVERIFIED and what Treyson should check in CapCut.
 - The repo is public. No project names, media names, user paths or other personal data in branches, commits or descriptions.

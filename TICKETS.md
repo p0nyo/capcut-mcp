@@ -410,11 +410,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Each setting matches CapCut's text panel, and a missing font gives an error.
   - Result: Partly done, built and reviewed (3 reviews). Done: font (path or name, installed or CapCut-downloaded), size, bold, italic, colour, outline, letter and line spacing, turning a background off or recolouring one that exists. Needs a sample from Treyson before building: underline, opacity, alignment, line width, shadow, glow, turning a background on. Whole-text only (ranges are CC-082). Size and spacing units are CapCut's stored units, not the panel numbers.
 
-- [ ] **CC-082 · Highlight words** · Size M · Evidence A · Needs CC-081
+- [~] **CC-082 · Highlight words** · Size M · Evidence A · Needs CC-081
   - Tool: `style_text_range(draft, segmentId, match or range, style)`
   - Scope: Give part of a text its own colour, size or font.
   - Out of scope: Timed highlighting (CC-090).
   - Done when: One highlighted word shows correctly, including after an emoji.
+  - Result: Built and reviewed (1 review, 2 bugs fixed). `capcut_style_text_range` colours, resizes, refonts, bolds, italicises or outlines part of a text, by `match` (with occurrence or all) or character `range`. Ranges are counted in code points (rests on three single-style emoji texts in one project; no real text has two styles). UNVERIFIED in CapCut: how a multi-style text renders and that unit. Awaiting Treyson's check.
 
 - [~] **CC-083 · Saved caption styles** · Size M · Evidence A · Needs CC-081
   - Tool: `save_text_style(name, draft, segmentId)`, `list_text_styles`, `stylePreset` on `add_text`
