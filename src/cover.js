@@ -83,6 +83,7 @@ export function frameSource(content, picked, draftDir) {
   if (isPhoto) return { kind: 'image', file: where.abs, sourceUs: 0, speed: 1, materialId: m.id };
   if (m.type !== 'video') throw new Error(`clip ${seg.id} has a material of type "${m.type}", which is not a video or a photo; nothing was changed`);
   if (seg.reverse === true) throw new Error(`clip ${seg.id} plays backwards; its frame cannot be mapped to the file yet. Choose another clip or time, or give a file`);
+  if ((content.materials.speeds || []).some(x => isPlain(x) && (seg.extra_material_refs || []).includes(x.id) && isPlain(x.curve_speed))) throw new Error(`clip ${seg.id} has a speed curve; its frame cannot be mapped to the file yet. Choose another clip, or remove the curve`);
   let speed = seg.speed;
   if (typeof speed !== 'number') {   // some clips keep the speed only in their speeds material
     const sp = (content.materials.speeds || []).find(x => isPlain(x) && (seg.extra_material_refs || []).includes(x.id));

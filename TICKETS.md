@@ -301,11 +301,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Copying CapCut's named presets unless the samples show them.
   - Done when: Each easing matches its CapCut sample's shape.
 
-- [ ] **CC-049 · Speed curves** · Size M · Evidence B · Needs CC-004
+- [~] **CC-049 · Speed curves** · Size M · Evidence B · Needs CC-004
   - Tool: `set_speed_curve(draft, segmentId, points or preset)`
   - Scope: Custom curves and our own named presets, with the new clip length worked out correctly.
   - Out of scope: Smooth slow motion (CC-051).
   - Done when: Length in CapCut matches our calculation within one frame.
+  - Result: Built and reviewed (1 review, fixes tested). `set_speed_curve(draft, segmentId, points | preset | remove, speed, ripple, dryRun)` for video/audio clips; five presets of our own (ramp-up, ramp-down, bounce, pulse, hero-time). New length = source length x integral of 1/speed with straight lines between points (exact per segment, checked against numerical integration on 3000 random curves, error 4e-8). Overlap refused (or ripple later clips on the same track); keyframes retimed; fades/animations not refitted (warned); split/trim/set_props speed and set_cover refuse curve clips; `validate` warns when a clip is off its curve. No real project holds a speed curve, so `speed_points` field name, x as source time, linear interpolation and CapCut's resulting length are UNVERIFIED. Awaiting Treyson's check.
 
 - [ ] **CC-050 · Keep pitch** · Size S · Evidence A · Needs CC-004
   - Tool: `keepPitch` option on `set_props`

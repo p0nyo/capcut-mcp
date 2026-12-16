@@ -10,6 +10,7 @@ import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
 import { MASK_RANGES, MASK_SHAPES } from './mask.js';
+import { SPEED_MIN, SPEED_MAX, SPEED_PRESETS, readCurvePoints, checkPoints, outputDuration, timeAt, sourceAt } from './speedcurve.js';
 import { chromaPath, CHROMA_RANGES, CHROMA_DEFAULTS, CHROMA_NAME, parseHexColor, toStored, fromStored, readFrame, dominantColor } from './chroma.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
@@ -872,7 +873,7 @@ function describeExtra({ id, key, material: m }, cap = 200) {
     case 'speeds': {
       const cs = m.curve_speed, e = { kind: 'speed', ...base, speed: m.speed };
       if (m.mode !== undefined) e.mode = m.mode;
-      if (cs !== undefined && cs !== null && cs !== false) e.curveSpeed = isPlain(cs) ? prune({ name: short(cs.name, cap), points: Array.isArray(cs.speed_points) ? cs.speed_points.length : Array.isArray(cs.points) ? cs.points.length : undefined }) : cs;
+      if (cs !== undefined && cs !== null && cs !== false) e.curveSpeed = isPlain(cs) ? prune({ name: short(cs.name, cap), points: Array.isArray(cs.curve_speed_points) ? cs.curve_speed_points.length : Array.isArray(cs.speed_points) ? cs.speed_points.length : Array.isArray(cs.points) ? cs.points.length : undefined }) : cs;
       return e;
     }
     case 'canvases': return { kind: 'canvas', ...base, settings: scalars(m) };
@@ -2122,6 +2123,89 @@ export class CapCutDraft {
     refs.splice(at, 0, r.id);
     return { ...result(), changed: true, maskId: r.id };
   }
+  // ---------- speed curves (CC-049) ----------
+  // A speed curve is the `curve_speed` object of the clip's `speeds` material (mode 1; mode 0 and curve_speed null for a constant speed).
+  // NO real project holds one (35 timelines, 1142 speed materials: all mode 0, curve_speed null/false), so the layout is UNVERIFIED in
+  // CapCut: curve_speed = { id, name, type: 'curve_speed', speed_points: [{ x, y }] } where x is the position in the SOURCE range
+  // (0..1) and y the speed (0.1..10); the app's library says "transferVideoPointXtoPlayPointX" (video point to play point), hence x in
+  // source time. The speeds material's `speed` and the clip's `speed` hold the average (source length / clip length). Speed between points is
+  // linear (UNVERIFIED), so the clip length is exact: the integral of 1 / speed over the source range (src/speedcurve.js), rounded to
+  // a microsecond. source_timerange never changes; target_timerange.duration does. Keyframes (clip time) are moved so they stay on the
+  // same picture; animations and fades are not refitted (validate warns); only video and audio clips; photos, text, compound and reversed clips are refused.
+  _speedCurveOf(seg) { try { return clipExtras(this.content, seg, 'speeds').some(x => isPlain(x.material.curve_speed)); } catch { return false; } }
+  setSpeedCurve(segId, { points, preset, remove = false, speed, ripple = false, dryRun = false } = {}) {
+    const given = [points != null, preset != null, remove === true].filter(Boolean).length;
+    if (given !== 1) throw new Error('give exactly one of points, preset or remove: true');
+    if (speed != null && !remove) throw new Error('speed only goes with remove (the constant speed the clip gets back)');
+    let pts = null, name = null;
+    if (preset != null) { if (typeof preset !== 'string' || !Object.hasOwn(SPEED_PRESETS, preset)) throw new Error(`unknown preset ${JSON.stringify(preset)}; presets: ${Object.keys(SPEED_PRESETS).join(', ')}`); pts = checkPoints(SPEED_PRESETS[preset]); name = preset; }
+    else if (points != null) { pts = checkPoints(points); name = 'Custom'; }
+    const constSpeed = speed == null ? 1 : speed;
+    if (remove && (typeof constSpeed !== 'number' || !Number.isFinite(constSpeed) || constSpeed < SPEED_MIN || constSpeed > 100)) throw new Error(`speed must be a number from ${SPEED_MIN} to 100`);
+    return this._dry(dryRun, () => {
+      const c = this.content, { tr, s } = this._find(segId), ti = c.tracks.indexOf(tr), t = s.target_timerange, st = s.source_timerange;
+      if (tr.type !== 'video' && tr.type !== 'audio') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and audio clips have a speed`);
+      const main = findMat(c, s.material_id);
+      if (tr.type === 'video' ? !(main[0] === 'videos' && main[1]?.type !== 'photo') : main[0] !== 'audios') throw new Error(`segment ${segId} is ${main[0] === 'drafts' ? 'a compound clip' : main[1]?.type === 'photo' ? 'a photo, which has no source range to speed up' : 'not a plain ' + tr.type + ' clip'}; speed curves are for video and audio clips`);
+      if (s.reverse === true) throw new Error(`segment ${segId} is reversed; a reversed clip with a speed curve has no example, so it is refused`);
+      if (!isPlain(st) || !(st.duration > 0) || !isPlain(t)) throw new Error(`segment ${segId} has no source range`);
+      const sp = clipExtras(c, s, 'speeds'), cur = sp[0];
+      const wasCs = cur?.material.curve_speed, had = isPlain(wasCs), oldPts = had ? readCurvePoints(wasCs) : null;
+      const srcDur = st.duration, oldDur = t.duration, oldEnd = t.start + oldDur;
+      const newDur = remove ? Math.round(srcDur / constSpeed) : outputDuration(pts, srcDur);
+      if (!(newDur > 0)) throw new Error('the new clip length would be 0');
+      if (!Number.isSafeInteger(t.start + newDur)) throw new Error('that time is out of range');
+      const avg = srcDur / newDur, delta = newDur - oldDur, fps = typeof c.fps === 'number' && c.fps > 0 ? c.fps : 30;
+      // keyframes sit in clip time: they follow the picture, which needs to know the old mapping
+      const kfs = objs(s.common_keyframes).flatMap(g => objs(g.keyframe_list).filter(goodPt));
+      const mapOld = had && !oldPts ? null : (f => oldPts ? sourceAt(oldPts, f) : f);
+      if (kfs.length && !mapOld) throw new Error(`segment ${segId} has keyframes and a speed curve in a layout this tool does not know, so the keyframes cannot be moved; clear them first (capcut_clear_keyframes)`);
+      // room on the track
+      const others = (tr.segments || []).filter(x => x !== s && isPlain(x.target_timerange));
+      if (delta > 0 && !ripple) {
+        const hit = others.filter(x => x.target_timerange.start >= oldEnd && x.target_timerange.start < t.start + newDur).sort((a, b) => a.target_timerange.start - b.target_timerange.start)[0];
+        if (hit) throw new Error(`refused, nothing changed: the clip would become ${newDur / US} s long and run into clip ${hit.id} on track ${ti}, which starts at ${hit.target_timerange.start / US} s; ${(t.start + newDur - hit.target_timerange.start) / US} s more room is needed (move the later clips, or pass ripple: true to shift them)`);
+      }
+      const warnings = [];
+      if (!remove) warnings.push('the speed curve is UNVERIFIED in CapCut: no real project holds one; the field names (curve_speed.speed_points, point objects { x, y }, mode 1), the units (x 0..1 of the source range, y a speed multiplier) and x meaning source time and the straight-line speed between points are our own choice, so the length CapCut shows may differ');
+      if (tr.type === 'audio' || (c.materials?.videos || []).some(m => m.id === s.material_id && m.has_audio !== false)) warnings.push('the sound follows the speed: its pitch changes with it unless CapCut keeps pitch (not set by this tool)');
+      if (had && !oldPts) warnings.push('the clip already had a speed curve in a layout this tool does not know; it was replaced');
+      if (clipExtras(c, s, 'audio_fades').some(x => x.material.fade_in_duration > 0 || x.material.fade_out_duration > 0) || clipExtras(c, s, 'material_animations').some(x => objs(x.material.animations).length)) if (delta !== 0) warnings.push('the clip length changed: its fades and animations are not refitted (capcut_validate says if they no longer fit)');
+      if (clipExtras(c, s, 'transitions').length && delta !== 0) warnings.push('the clip has a transition and its length changed: check the join with the next clip');
+      if (delta < 0 && !ripple && others.some(x => x.target_timerange.start === oldEnd)) warnings.push(`the clip is ${-delta / US} s shorter and a gap opens before the next clip (ripple: true closes it)`);
+      if (remove && !had) throw new Error(`segment ${segId} has no speed curve to remove; nothing changed (use capcut_set_props speed for a constant speed)`);
+      if (remove && speed == null) warnings.push('no speed was given, so the clip plays at a constant 1x (pass speed to choose another)');
+      const result = { segmentId: segId, ...(remove ? { curve: null, constantSpeed: constSpeed } : { curve: { name, points: pts } }), lengthBeforeSec: oldDur / US, lengthSec: newDur / US, lengthUs: newDur, lengthFrames: +(newDur * fps / US).toFixed(2), averageSpeed: avg, changedLengthSec: delta / US, changed: true };
+      // ---- apply ----
+      let moved = [];
+      if (kfs.length) {
+        const mapNew = remove ? (f => f) : (f => timeAt(pts, f));
+        for (const g of objs(s.common_keyframes)) {
+          if (!Array.isArray(g.keyframe_list)) continue;
+          const seen = new Set();
+          g.keyframe_list = g.keyframe_list.filter(p => {
+            if (!goodPt(p)) return true;
+            const f = oldDur > 0 ? Math.min(1, Math.max(0, p.time_offset / oldDur)) : 0;
+            p.time_offset = Math.min(Math.round(mapNew(mapOld(f)) * newDur), newDur);
+            if (seen.has(p.time_offset)) return false; seen.add(p.time_offset); return true;
+          });
+        }
+      }
+      const patch = o => { if (remove) { o.mode = 0; o.speed = constSpeed; o.curve_speed = null; } else { o.mode = 1; o.speed = avg; o.curve_speed = { id: idMaker(c)(), name, type: 'curve_speed', speed_points: pts.map(p => ({ ...p })) }; } return o; };
+      if (cur) replaceExtra(c, s, cur.id, patch);
+      else if (!remove) { const r = attachExtra(c, s, 'speeds', { type: 'speed', mode: 0, speed: 1, curve_speed: null }); patch(r.material); const l = s.extra_material_refs; l.splice(l.lastIndexOf(r.id), 1); l.unshift(r.id); }
+      s.speed = remove ? constSpeed : avg; t.duration = newDur;
+      if (ripple && delta !== 0) {
+        this._rippleAnchors();
+        const before = c.tracks.map(x => [...(x.segments || [])]), newStart = new Map();
+        for (const x of others) if (x.target_timerange.start >= oldEnd) { newStart.set(x.id, x.target_timerange.start + delta); moved.push({ segmentId: x.id, fromSec: x.target_timerange.start / US, toSec: (x.target_timerange.start + delta) / US }); }
+        if (newStart.size) this._rippleApply([ti], newStart, before);
+        if (moved.length) warnings.push('only this track was shifted; clips on other tracks (captions, music) stay where they are');
+      }
+      this._recalcDuration();
+      return { ...result, ...(moved.length && { shiftedCount: moved.length, shifted: moved.slice(0, 200) }), warnings };
+    });
+  }
   // ---------- chroma key (CC-045) ----------
   // A chroma key is one `chromas` material, listed once in a video / image clip's extra_material_refs (before the canvas, like the
   // mask). NO real project holds one (13 projects: every `chromas` list is empty), so the layout is Evidence B, built from the
@@ -2396,6 +2480,7 @@ export class CapCutDraft {
   trimSegment(segId, { atUs, durUs, srcStartUs } = {}) {
     const { s } = this._find(segId);
     if (durUs != null && !(durUs > 0)) throw new Error('clip duration must be positive');
+    if (durUs != null && this._speedCurveOf(s)) throw new Error(`segment ${segId} has a speed curve; its source range is not its length times a speed, so it cannot be trimmed by length. Remove the curve first (capcut_set_speed_curve remove) and set it again afterwards`);
     if (!Number.isSafeInteger((atUs ?? s.target_timerange.start) + (durUs ?? s.target_timerange.duration))) throw new Error('that time is out of range');
     if (atUs != null) s.target_timerange.start = atUs;
     if (durUs != null) { if (durUs < s.target_timerange.duration) cutKeyframes(s, 0, durUs); s.target_timerange.duration = durUs; if (s.source_timerange) s.source_timerange.duration = Math.round(durUs * (s.speed || 1)); }
@@ -2404,6 +2489,7 @@ export class CapCutDraft {
   }
   splitSegment(segId, atUs) {
     const { tr, s } = this._find(segId);
+    if (this._speedCurveOf(s)) throw new Error(`segment ${segId} has a speed curve; splitting it would put the curve on both halves with the wrong source ranges. Remove the curve first (capcut_set_speed_curve remove), split, and set a curve on each half`);
     const t0 = s.target_timerange.start, d = s.target_timerange.duration;
     if (atUs <= t0 || atUs >= t0 + d) throw new Error('split point must be inside the segment');
     const left = atUs - t0;
@@ -2657,6 +2743,7 @@ export class CapCutDraft {
     const { crop: _c, flipH: _h, flipV: _v, fit: _f, ...rest } = props; props = rest;
     if (props.speed != null) {
       if (!(props.speed > 0)) throw new Error('speed must be positive');
+      if (this._speedCurveOf(s)) throw new Error(`segment ${segId} has a speed curve; remove it first (capcut_set_speed_curve remove, which also sets a constant speed)`);
       if (s.source_timerange) {
         const was = s.target_timerange.duration, nd = Math.round(s.source_timerange.duration / props.speed);
         if (!(nd > 0)) throw new Error('clip duration must be positive');
@@ -2742,6 +2829,19 @@ export class CapCutDraft {
         const total = list.reduce((n, a) => n + (a.duration || 0), 0);
         if (total > dur) warnings.push(`segment ${sg.id}: its animations last ${total / US}s but the clip is ${dur / US}s; set them again (capcut_set_animation)`);
         else for (const a of list) if (a.type === 'out' && typeof a.start === 'number' && a.start !== dur - a.duration) warnings.push(`segment ${sg.id}: the out animation does not end with the clip any more; set it again (capcut_set_animation)`);
+      }
+    }
+    // speed curves: the clip must be as long as the curve says (within a frame)
+    const fpsV = typeof c.fps === 'number' && c.fps > 0 ? c.fps : 30;
+    for (const tr of c.tracks || []) for (const sg of tr.segments || []) {
+      if (!isPlain(sg.source_timerange) || !isPlain(sg.target_timerange)) continue;
+      for (const x of (() => { try { return clipExtras(c, sg, 'speeds'); } catch { return []; } })()) {
+        if (!isPlain(x.material.curve_speed)) continue;
+        const pts = readCurvePoints(x.material.curve_speed);
+        if (!pts) { warnings.push(`segment ${sg.id}: its speed curve is in a layout this tool cannot read, so its length was not checked`); continue; }
+        try { checkPoints(pts); } catch (e) { warnings.push(`segment ${sg.id}: its speed curve is not valid (${e.message})`); continue; }
+        const want = outputDuration(pts, sg.source_timerange.duration);
+        if (Math.abs(want - sg.target_timerange.duration) > US / fpsV) warnings.push(`segment ${sg.id}: its speed curve needs a clip length of ${want / US}s but the clip is ${sg.target_timerange.duration / US}s; set the curve again (capcut_set_speed_curve)`);
       }
     }
     return { ok: issues.length === 0, issues, warnings };
