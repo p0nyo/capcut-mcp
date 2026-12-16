@@ -241,11 +241,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
 
 ## 3. Picture
 
-- [ ] **CC-040 · Crop, flip and fit** · Size S · Evidence A · Needs CC-002
+- [~] **CC-040 · Crop, flip and fit** · Size S · Evidence A · Needs CC-002
   - Tool: more options on `set_props`: `crop`, `flipH`, `flipV`, `fit` (fit or fill)
   - Scope: Crop by edges, mirror, and scale to fit or fill the canvas, allowing for phone video rotation.
   - Out of scope: Tracking a subject (CC-123).
   - Done when: Portrait and landscape clips fill the canvas without stretching.
+  - Result: Built and reviewed (1 review, fixes tested). `set_props` gains `crop` (edges or CapCut's 8 corner fields; null removes), `flipH`, `flipV`, `fit: fit|fill` (scale from canvas, media size, crop and 0/90/180/270 rotation; centred). Crop lives on the media material (a shared one is copied first); scale 1 = contain (from real data). `fit` is refused on clips with scale/position keyframes or a tilted clip unless rotation is set in the same call. `read_segment` shows crop. Unproven in CapCut: flip mirrors the picture; whether scale 1 contains the cropped or the full picture; 90/270 sizing. Awaiting Treyson's check.
 
 - [ ] **CC-041 · Blend modes** · Size S · Evidence A · Needs CC-004
   - Tool: `set_blend(draft, segmentId, mode, amount)`

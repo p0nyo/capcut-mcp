@@ -439,10 +439,12 @@ s.tool('capcut_close_gaps', 'Pull clips left to close the empty space between th
     return edit(a, 'close_gaps', d => ({ draft: a.draft, ...d.closeGaps(o) }));
   }));
 
-s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibility on a segment.',
+s.tool('capcut_set_props', 'Set transform / opacity / volume / speed / visibility on a segment. Video and image clips also take crop, flipH, flipV and fit. crop: { left, right, top, bottom } as fractions 0 to 1 of the picture (each left out = 0; left + right and top + bottom must each be below 1), or CapCut\'s upright-rectangle corners (upper_left_x ... lower_right_y), or null to remove it; it is stored in the clip\'s media material (a material shared with another clip is copied first). flipH / flipV mirror the picture (clip.flip; the field names are from real projects, but no real project had one set, so that true means mirrored is unverified in CapCut). fit: "fit" (whole picture inside the canvas) or "fill" (canvas covered, edges cut) sets an even scale from the canvas size, the media size, the crop and the clip rotation (0, 90, 180, 270 only) and centres the clip unless posX / posY are given; do not combine it with scale, scaleX or scaleY. Fit and fill assume scale 1 contains the cropped area; unverified in CapCut. Text, audio and compound clips are refused.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), scale: z.number().optional(), scaleX: z.number().optional(), scaleY: z.number().optional(),
     posX: z.number().optional(), posY: z.number().optional(), rotation: z.number().optional(), opacity: z.number().optional(),
-    volume: z.number().optional(), speed: z.number().optional(), visible: z.boolean().optional() },
+    volume: z.number().optional(), speed: z.number().optional(), visible: z.boolean().optional(),
+    crop: z.union([z.null(), z.record(z.string(), z.number())]).optional().describe('edges as fractions 0-1, or CapCut corners, or null to remove'),
+    flipH: z.boolean().optional(), flipV: z.boolean().optional(), fit: z.enum(['fit', 'fill']).optional() },
   wrap(async ({ draft, timeline, segmentId, ...props }) => edit({ draft, timeline }, 'set_props', d => d.setProps(segmentId, props))));
 
 s.tool('capcut_set_fade', 'Set, change or remove the fade in and/or fade out of a clip that has sound (an audio clip, or a video clip with audio; images, text, stickers and silent videos are refused). Seconds, measured on the timeline (so a sped-up clip fades over the time you hear). Leave a side out to keep it, 0 to remove that side; both ending at 0 removes the fade completely. Each side and their sum must fit inside the clip. Values are rounded to a microsecond. Session edit, one undo step; call capcut_save to persist.',

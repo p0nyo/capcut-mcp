@@ -956,6 +956,11 @@ function describeClip(content, { ti, seg }, mode) {
   const c = seg.clip;
   o.clip = c && typeof c === 'object' ? { posX: c.transform?.x, posY: c.transform?.y, scaleX: c.scale?.x, scaleY: c.scale?.y, rotation: c.rotation, opacity: c.alpha, flipH: !!c.flip?.horizontal, flipV: !!c.flip?.vertical } : null;
   if (isText && m) o.text = describeText(m, 500);
+  if (m && isPlain(m.crop) && matKey === 'videos') {   // the crop lives in the media material (shared by clips of the same material)
+    const k = m.crop, num = ['upper_left_x', 'upper_left_y', 'upper_right_x', 'upper_right_y', 'lower_left_x', 'lower_left_y', 'lower_right_x', 'lower_right_y'].every(n => typeof k[n] === 'number');
+    const rect = num && k.upper_left_x === k.lower_left_x && k.upper_right_x === k.lower_right_x && k.upper_left_y === k.upper_right_y && k.lower_left_y === k.lower_right_y;
+    o.crop = rect ? { left: k.upper_left_x, right: 1 - k.upper_right_x, top: k.upper_left_y, bottom: 1 - k.lower_left_y, ...(m.crop_ratio !== undefined && { ratio: m.crop_ratio }) } : { corners: k };
+  }
   o.keyframes = kfs;
   o.extras = extras.map(({ e }) => e);
   if (dangling.length) o.missingExtras = dangling;
@@ -2310,7 +2315,91 @@ export class CapCutDraft {
       return this._rippleReport(moves, { durBefore, gapsClosed: gaps.length, gaps: gaps.slice(0, 200), tracks });
     });
   }
-  setProps(segId, props = {}) { const { s } = this._find(segId);
+  // CC-040 crop / flip / fit. What real projects show (1335 video and image clips in 30-odd projects, read only):
+  //  - crop is in the clip's MEDIA material (materials.videos[].crop, also for photos), never on the segment: eight numbers
+  //    upper_left_x/y, upper_right_x/y, lower_left_x/y, lower_right_x/y, fractions 0..1 of the picture, corners in that
+  //    rectangle (uncropped = 0,0 / 1,0 / 0,1 / 1,1). Next to it: crop_ratio ("free" in 1323, "9:16" in 8) and crop_scale (always 1).
+  //    Cropped examples are all axis-aligned rectangles. Written here from edges (left/right/top/bottom); crop_ratio is set to "free".
+  //  - flip is clip.flip {horizontal, vertical}; every real clip has both false, so that true means mirrored is UNPROVEN (the names are real).
+  //  - material.width/height are the file's size; no material has a rotation field, so only clip.rotation (user rotation) is known.
+  //  - scale 1 with transform 0 shows an uncropped clip "contained" in the canvas (e.g. 3840x2160 in 1080x1920 at scale 1: 28 clips;
+  //    2160x3840: 290). So the scale is relative to the contain size. That scale 1 also contains the CROPPED area (instead of the
+  //    whole picture) and that a rotated clip is sized from its unrotated contain size is UNPROVEN: no real example separates them.
+  _visual(segId, tr, s, p) {
+    const FULL_CROP = { upper_left_x: 0, upper_left_y: 0, upper_right_x: 1, upper_right_y: 0, lower_left_x: 0, lower_left_y: 1, lower_right_x: 1, lower_right_y: 1 };
+    const has = k => p[k] !== undefined && p[k] !== null;
+    const wantsCrop = p.crop !== undefined, wantsFlip = has('flipH') || has('flipV'), wantsFit = p.fit !== undefined;
+    if (!wantsCrop && !wantsFlip && !wantsFit) return null;
+    const what = [wantsCrop && 'crop', has('flipH') && 'flipH', has('flipV') && 'flipV', wantsFit && 'fit'].filter(Boolean).join(', ');
+    if (tr.type !== 'video') throw new Error(`segment ${segId} is a ${tr.type} clip; ${what} only works on video and image clips`);
+    const vids = this.content.materials?.videos || [], mat = vids.find(m => m.id === s.material_id);
+    if (!mat) throw new Error(`segment ${segId} is not a plain video or image clip (a compound or other clip); ${what} is refused`);
+    for (const k of ['flipH', 'flipV']) if (has(k) && typeof p[k] !== 'boolean') throw new Error(`${k} must be true or false`);
+    if (wantsFit && p.fit !== 'fit' && p.fit !== 'fill') throw new Error(`fit must be "fit" or "fill"; got ${JSON.stringify(p.fit)}`);
+    if (wantsFit && ['scale', 'scaleX', 'scaleY'].some(has)) throw new Error('fit sets the scale itself; do not give scale, scaleX or scaleY with it');
+    const W = { l: 'left', r: 'right', t: 'top', b: 'bottom' };
+    const edgesOf = c => {          // CapCut's eight numbers -> edges; refuses anything that is not an axis-aligned rectangle
+      const n = ['upper_left_x', 'upper_left_y', 'upper_right_x', 'upper_right_y', 'lower_left_x', 'lower_left_y', 'lower_right_x', 'lower_right_y'];
+      if (!isPlain(c) || n.some(k => typeof c[k] !== 'number' || !Number.isFinite(c[k]))) throw new Error('crop corners need all eight numbers (upper_left_x ... lower_right_y)');
+      if (c.upper_left_x !== c.lower_left_x || c.upper_right_x !== c.lower_right_x || c.upper_left_y !== c.upper_right_y || c.lower_left_y !== c.lower_right_y) throw new Error('crop corners must form an upright rectangle (upper_left_x = lower_left_x, upper_right_x = lower_right_x, upper_left_y = upper_right_y, lower_left_y = lower_right_y)');
+      return { l: c.upper_left_x, t: c.upper_left_y, r: 1 - c.upper_right_x, b: 1 - c.lower_left_y };
+    };
+    let edges = null;               // the new crop, or null for none given
+    if (wantsCrop) {
+      if (p.crop === null) edges = { l: 0, r: 0, t: 0, b: 0 };
+      else {
+        if (!isPlain(p.crop)) throw new Error('crop must be an object: { left, right, top, bottom } (fractions 0 to 1 of the picture), or CapCut\'s corners (upper_left_x ... lower_right_y), or null to remove the crop');
+        const ks = Object.keys(p.crop), corner = ks.some(k => /_(x|y)$/.test(k)), edge = ks.some(k => Object.values(W).includes(k));
+        if (corner && edge) throw new Error('give crop as edges or as corners, not both');
+        if (!ks.length) throw new Error('crop is empty; give at least one edge, or null to remove the crop');
+        if (corner) edges = edgesOf(p.crop);
+        else {
+          for (const k of ks) if (!Object.values(W).includes(k)) throw new Error(`crop has an unknown key ${JSON.stringify(k)}; use left, right, top, bottom`);
+          edges = {}; for (const [a, name] of Object.entries(W)) edges[a] = p.crop[name] === undefined ? 0 : p.crop[name];
+        }
+        for (const [a, name] of Object.entries(W)) if (typeof edges[a] !== 'number' || !Number.isFinite(edges[a]) || edges[a] < 0 || edges[a] > 1) throw new Error(`crop ${name} must be a number from 0 to 1; got ${JSON.stringify(edges[a])}`);
+        if (!(edges.l + edges.r < 1)) throw new Error('crop left + right must be less than 1 (nothing would be left of the picture)');
+        if (!(edges.t + edges.b < 1)) throw new Error('crop top + bottom must be less than 1 (nothing would be left of the picture)');
+      }
+    }
+    let fit = null;
+    if (wantsFit) {
+      if (objs(s.common_keyframes).some(g => /^KFType(Scale|Position)/.test(g.property_type) && objs(g.keyframe_list).length)) throw new Error(`segment ${segId} has scale or position keyframes, which would override fit; remove them first (capcut_clear_keyframes)`);
+      const cc = this.content.canvas_config;
+      if (!isPlain(cc) || !(cc.width > 0) || !(cc.height > 0)) throw new Error('this timeline has no usable canvas size, so fit cannot be worked out');
+      if (!(mat.width > 0) || !(mat.height > 0)) throw new Error(`segment ${segId}'s media has no width and height, so fit cannot be worked out`);
+      const e = edges || (mat.crop === undefined ? { l: 0, r: 0, t: 0, b: 0 } : edgesOf(mat.crop));
+      const vw = mat.width * (1 - e.l - e.r), vh = mat.height * (1 - e.t - e.b);
+      const rot = has('rotation') ? p.rotation : (s.clip?.rotation ?? 0), q = ((rot % 360) + 360) % 360, turn = Math.round(q / 90);
+      if (Math.abs(q - turn * 90) > 0.01 && Math.abs(q - 360) > 0.01) throw new Error(`fit works for rotations of 0, 90, 180 or 270 degrees; the clip is turned ${rot}`);
+      const k0 = Math.min(cc.width / vw, cc.height / vh), bw = k0 * vw, bh = k0 * vh;     // size at scale 1 (contain)
+      const sw = turn % 2 ? bh : bw, sh = turn % 2 ? bw : bh;                               // what the turned picture covers at scale 1
+      const sc = (p.fit === 'fit' ? Math.min : Math.max)(cc.width / sw, cc.height / sh);
+      if (!(sc > 0) || !Number.isFinite(sc)) throw new Error('fit could not be worked out for this clip');
+      fit = { mode: p.fit, scale: sc, rotationQuarterTurns: turn, visibleWidth: vw, visibleHeight: vh };
+    }
+    const noCrop = edges && p.crop === null && (mat.crop === undefined || (isPlain(mat.crop) && Object.entries(FULL_CROP).every(([k, v]) => mat.crop[k] === v)));   // removing a crop that is not there changes nothing
+    return { edges: noCrop ? null : edges, fitEdges: edges, fit, mat, flipH: has('flipH') ? p.flipH : undefined, flipV: has('flipV') ? p.flipV : undefined };
+  }
+  setProps(segId, props = {}) { const { tr, s } = this._find(segId);
+    const vis = this._visual(segId, tr, s, props);
+    if (vis) {
+      if (vis.edges) {          // crop lives in the media material; a material another clip also uses is copied first, so only this clip changes
+        let m = vis.mat;
+        if (findReferences(this.content, m.id).some(r => !(r.kind === 'clip-main' && r.segmentId === s.id))) {
+          m = clone(m); m.id = idMaker(this.content)(); this.content.materials.videos.push(m); s.material_id = m.id;
+        }
+        const { l, r, t, b } = vis.edges;
+        m.crop = { upper_left_x: l, upper_left_y: t, upper_right_x: 1 - r, upper_right_y: t, lower_left_x: l, lower_left_y: 1 - b, lower_right_x: 1 - r, lower_right_y: 1 - b };
+        m.crop_ratio = 'free'; if (m.crop_scale === undefined) m.crop_scale = 1;
+      }
+      s.clip = s.clip || { alpha: 1, flip: { horizontal: false, vertical: false }, rotation: 0, scale: { x: 1, y: 1 }, transform: { x: 0, y: 0 } };
+      s.clip.flip = { horizontal: false, vertical: false, ...(isPlain(s.clip.flip) ? s.clip.flip : {}) };
+      if (vis.flipH !== undefined) s.clip.flip.horizontal = vis.flipH;
+      if (vis.flipV !== undefined) s.clip.flip.vertical = vis.flipV;
+      if (vis.fit) { props = { ...props, scale: vis.fit.scale, posX: props.posX ?? 0, posY: props.posY ?? 0 }; }
+    }
+    const { crop: _c, flipH: _h, flipV: _v, fit: _f, ...rest } = props; props = rest;
     if (props.speed != null) {
       if (!(props.speed > 0)) throw new Error('speed must be positive');
       if (s.source_timerange) {
@@ -2321,7 +2410,10 @@ export class CapCutDraft {
         if (was > 0) scaleKeyframes(s, s.target_timerange.duration / was, s.target_timerange.duration);
       }
     }
-    this._applyProps(s, props); this._recalcDuration(); return { segmentId: segId, applied: Object.keys(props) }; }
+    this._applyProps(s, props); this._recalcDuration();
+    const applied = Object.keys(props);
+    if (vis) { if (vis.edges) applied.push('crop'); if (vis.flipH !== undefined) applied.push('flipH'); if (vis.flipV !== undefined) applied.push('flipV'); if (vis.fit) applied.push('fit'); }
+    return { segmentId: segId, applied, ...(vis?.fit && { fit: { mode: vis.fit.mode, scale: vis.fit.scale } }) }; }
   _applyProps(seg, p) {
     const isAudio = this.content.tracks.some(t => t.type === 'audio' && (t.segments || []).includes(seg));
     if (!isAudio) seg.clip = seg.clip || { alpha: 1, flip: { horizontal: false, vertical: false }, rotation: 0, scale: { x: 1, y: 1 }, transform: { x: 0, y: 0 } };
