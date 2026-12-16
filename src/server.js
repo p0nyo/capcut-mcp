@@ -17,9 +17,10 @@ import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, 
 import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
 import { installModel, MODELS } from './modelinstall.js';
 import { restrictedReason, paramsOfMaterial } from './effects.js';
+import { projectAssets, projectFill, folderFill, textEffectMaterial } from './textfx.js';
 import { findSource, ADJUSTS } from './adjust.js';
 import { HSL_BANDS } from './hsl.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, TYPES as ASSET_TYPES } from './catalogue.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -72,7 +73,7 @@ s.tool('capcut_read_segment', 'Read everything about one clip: times, track, med
   { draft: z.string(), ...tlArg, segmentId: z.string() },
   wrap(async ({ draft, timeline, segmentId }) => { const { d, unsaved } = view(draft, timeline); const segment = d.segment(segmentId); return { draft, ...(d.tl.explicit && { timeline: { id: d.tl.id ?? d.content.id, name: d.tl.name ?? (d.content.name || draft), main: d.tl.main } }), ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), segment }; }));
 
-s.tool('capcut_list_used_assets', `List the assets a project already uses, on every timeline unless one is named: effects, text effects, blend modes, text styles, shapes, sounds (and stickers, which are listed but cannot be copied yet). Read-only; includes unsaved session edits. Types: ${USED_TYPES.join(', ')}; leave type out for all. The same asset used by several clips is listed once with a count (uses) and one place to copy it from (from: timeline, segmentId, asset). Pass those to capcut_copy_asset.`,
+s.tool('capcut_list_used_assets', `List the assets a project already uses, on every timeline unless one is named: effects, text effects, text bubbles, blend modes, text styles, shapes, sounds (and stickers, which are listed but cannot be copied yet). Read-only; includes unsaved session edits. Types: ${USED_TYPES.join(', ')}; leave type out for all. The same asset used by several clips is listed once with a count (uses) and one place to copy it from (from: timeline, segmentId, asset). Pass those to capcut_copy_asset.`,
   { draft: z.string(), ...tlArg, type: z.enum(USED_TYPES).optional().describe('only this kind of asset'), limit: z.number().int().min(1).max(500).optional().describe('how many, default 50, at most 500') },
   wrap(async ({ draft, timeline, type, limit }) => {
     const asked = timeline && timeline.trim() ? [{ id: timeline }] : listTimelines(draft).timelines.filter(t => t.present).map(t => ({ id: t.id, name: t.name }));
@@ -93,7 +94,7 @@ s.tool('capcut_list_used_assets', `List the assets a project already uses, on ev
     return { draft, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), total: all.length, ...(all.length > max && { truncated: true }), assets: all.slice(0, max) };
   }));
 
-s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_assets) onto a clip of another project, or of the same one, with fresh ids for the copied materials. Session edit on the target (call capcut_save for toDraft); the source is only read and never changed. A text effect or text style goes on a text clip, a blend mode on a video clip, a shape on a shape clip, a sound on an audio clip, another effect on a clip of the same track type; a clip already holding one of that kind has it replaced. A wrong match is refused. Stickers are not supported yet. The clip keeps its time and place; whole clips cannot be copied yet.',
+s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_assets) onto a clip of another project, or of the same one, with fresh ids for the copied materials. Session edit on the target (call capcut_save for toDraft); the source is only read and never changed. A text effect, text bubble or text style goes on a text clip, a blend mode on a video clip, a shape on a shape clip, a sound on an audio clip, another effect on a clip of the same track type; a clip already holding one of that kind has it replaced. A wrong match is refused. Stickers are not supported yet. The clip keeps its time and place; whole clips cannot be copied yet.',
   { fromDraft: z.string(), fromTimeline: z.string().optional().describe('timeline name or ID of the source; default is the main timeline'), fromSegment: z.string().describe('the clip that uses the asset'), asset: z.string().describe('the asset id from capcut_list_used_assets (from.asset)'),
     toDraft: z.string(), toTimeline: z.string().optional().describe('timeline name or ID of the target; default is the main timeline'), toSegment: z.string().describe('the clip that gets the asset') },
   wrap(async a => {
@@ -469,6 +470,53 @@ s.tool('capcut_set_fade', 'Set, change or remove the fade in and/or fade out of 
   wrap(async (a) => edit(a, 'set_fade', d => d.setFade(a.segmentId, { inUs: a.inSec == null ? undefined : a.inSec * US, outUs: a.outSec == null ? undefined : a.outSec * US }))));
 
 let BLEND_LIST = ''; try { BLEND_LIST = ' The installed app offers: ' + blendNames(blendModes()).join(', ') + '.'; } catch { /* listed in the error when used */ }
+// capcut_set_text_effect / capcut_set_text_bubble (CC-084): the asset as this timeline already has it, else (effects only) CapCut's catalogue
+const removesAsset = v => {
+  if (v !== null && !v.trim()) throw new Error('asset is empty; give a name or an id, or null, "none" or "off" to remove; nothing changed');
+  return v === null || /^\s*(none|off)\s*$/i.test(v);
+};
+const oneOfProject = (content, type, q, noun) => {
+  const mine = projectAssets(content, type, q);
+  if (mine.length > 1) throw new Error(`"${q}" matches ${mine.length} ${noun}s this project uses (${mine.map(m => `${m.name} ${m.resource_id}`).join('; ')}); use the id`);
+  return mine[0];
+};
+async function resolveTextEffect(content, query) {
+  const t = oneOfProject(content, 'text_effect', query, 'text effect');
+  if (t) {
+    const fill = projectFill(content, t) || folderFill(t.path) || folderFill(localAsset(t.resource_id || t.effect_id).path);
+    if (!fill) throw new Error(`"${t.name}" is in this project, but no text shows its fill and its folder has none this tool can write; nothing changed. Apply it in CapCut once, or copy it with capcut_copy_asset from a clip that shows it`);
+    return { material: t, fill };
+  }
+  let r;
+  try { r = await findTextEffect(query); } catch (e) { throw new Error(`"${query}" is not a text effect this project uses, and the catalogue could not be read: ${e.message}`); }
+  if (r.ambiguous) throw new Error(`"${query}" matches several text effects (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.category ? ' in ' + a.category : ''}`).join('; ')}); use the id`);
+  if (r.none) throw new Error(`no text effect "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type text_effect)`);
+  const f = r.found, id = f.resourceId || f.id, local = localAsset(id);
+  const why = restrictedReason({ categoryName: f.category || '', name: f.name, markers: local.markers });
+  if (why) throw new Error(`"${f.name}" is refused: ${why}. AI text effects are not supported (the check is a guess from category and file names, UNVERIFIED); nothing changed`);
+  if (!local.downloaded) throw new Error(`"${f.name}" is not downloaded in CapCut on this computer (this tool does not download anything and does not invent its folder). Click it in CapCut's Text > Effects panel once, then try again`);
+  const fill = folderFill(local.path);
+  if (!fill) throw new Error(`"${f.name}" has no picture fill in its folder that this tool knows how to write (only that kind has a real example); nothing changed. Apply it in CapCut, then it can be reused`);
+  return { material: textEffectMaterial({ effectId: id, name: f.name, path: local.path, categoryName: f.category }), fill, pro: !!f.isPro };
+}
+function resolveTextBubble(content, query) {
+  const t = oneOfProject(content, 'text_shape', query, 'text bubble');
+  if (!t) throw new Error(`no text bubble "${query}" on this timeline, and CapCut's cached catalogue does not say which items are bubbles, so none is invented; nothing changed. Add the bubble in CapCut once, or copy one from another project (capcut_list_used_assets type text_bubble, then capcut_copy_asset)`);
+  return { material: t };
+}
+const textAssetTool = (name, label, description, assetDoc, resolve, method) => s.tool(name, description,
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the text clip (see capcut_read_timeline)'), asset: z.string().nullable().describe(assetDoc), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const asset = removesAsset(a.asset) ? null : await resolve(view(a.draft, a.timeline).d.content, a.asset);
+    const o = { asset, dryRun: a.dryRun === true };
+    if (o.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d[method](a.segmentId, o) };
+    return edit(a, label, d => ({ draft: a.draft, ...d[method](a.segmentId, o) }));
+  }));
+textAssetTool('capcut_set_text_effect', 'set_text_effect', 'Set, change or remove the ready-made text effect of a text clip (CC-084). asset: the effect\'s name or id, looked up among the text effects this timeline already uses, then in CapCut\'s cached catalogue (capcut_search_assets type text_effect; it must be downloaded in CapCut, nothing is downloaded or invented); null, "none" or "off" removes the effect and gives the text a plain fill in its own colour. The effect covers the whole text (every styled part); font, size, bold and italic stay. A clip has one effect: setting another replaces it. Text templates and non-text clips are refused, AI effects are not supported. A text or effect shared with another clip is left as it is there. Session edit, one undo step; call capcut_save to persist.',
+  'text effect name or id; null, "none" or "off" removes it', resolveTextEffect, 'setTextEffect');
+textAssetTool('capcut_set_text_bubble', 'set_text_bubble', 'Set, change or remove the ready-made bubble of a text clip (CC-084). asset: the name or id of a bubble this timeline already uses (add it once in CapCut, or bring one from another project with capcut_copy_asset); the catalogue cannot be used because it does not say which items are bubbles. null, "none" or "off" removes the bubble. The text and its style are not touched. A clip has one bubble: setting another replaces it. Text templates and non-text clips are refused. No real project with a bubble was available, so the layout is UNVERIFIED in CapCut. Session edit, one undo step; call capcut_save to persist.',
+  'bubble name or id; null, "none" or "off" removes it', resolveTextBubble, 'setTextBubble');
+
 s.tool('capcut_set_blend', 'Set, change or remove the blend mode of a video or image clip (CC-041). mode: one of the blend modes of the installed CapCut app (read from the app\'s own MixMode.json, so the list matches the app; an unknown name is refused with the valid ones listed), or null / "normal" to remove the blend. amount: 0 to 1, the strength of the blend (omit to keep the current one; a new blend starts at 1); the clip\'s own opacity is not touched. A clip has one blend: setting another changes it. Text, audio, sticker and compound clips are refused. A clip on the main track (index 0) has nothing below it, so a warning is given. Nothing is downloaded. Session edit, one undo step; call capcut_save to persist.' + BLEND_LIST,
   { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video or image clip (see capcut_read_timeline)'), mode: z.string().nullable().optional().describe('blend mode name (e.g. "Multiply"), or null / "normal" to remove it; an unknown name lists the valid ones'), amount: z.number().optional().describe('strength 0 to 1 (omit to keep; 1 for a new blend)') },
   wrap(async (a) => {

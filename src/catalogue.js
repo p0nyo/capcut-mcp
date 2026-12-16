@@ -283,6 +283,16 @@ export async function findFilter(query) {
   return { none: true };
 }
 
+// Find one ready-made text effect by id or exact name (CC-084). { found } or { none } or { ambiguous: [...] }.
+export async function findTextEffect(query) {
+  const q = norm(String(query).trim());
+  const r = await searchAssets({ query, type: 'text_effect', limit: 100 });
+  const ids = new Map(r.results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q).map(a => [a.resourceId || a.id, a]));
+  if (ids.size === 1) return { found: [...ids.values()][0] };
+  if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(a => ({ id: a.id, name: a.name, category: a.category })) };
+  return { none: true };
+}
+
 // Find one video animation by id or exact name, optionally of one kind. { found } or { none } or { ambiguous: [...] } or { wrongKind }.
 export async function findAnimation(query, kind) {
   const q = norm(String(query).trim());
