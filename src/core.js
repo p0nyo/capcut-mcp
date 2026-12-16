@@ -7,6 +7,8 @@ import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import { applyMetaSwaps, inspectMedia, resolveStored } from './media.js';
 import { measureLoudness, MIN_MEASURE_US } from './loudness.js';
+import { DUCK, speechInFile, mergeRanges, duckPoints, duckState, duckRecord, signPoints, keepDuckMark } from './duck.js';
+import { clipFacts } from './transcribe.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
@@ -547,7 +549,7 @@ function copyMaterialTree(src, rootId, dst, mk) {
 const COPY_KINDS = { video: ['videos'], audio: ['audios'], text: ['texts'], sticker: ['shapes', 'stickers'], effect: ['video_effects'] };   // track type -> the main material kinds checked against real projects
 export const MAX_COPY_CLIPS = 500;
 const isKeyframeGroup = g => isPlain(g) && Array.isArray(g.keyframe_list);
-function freshIdsIn(m, mk) { if (Array.isArray(m.common_keyframes)) for (const g of m.common_keyframes) if (isKeyframeGroup(g)) { g.id = mk(); for (const p of g.keyframe_list) if (isPlain(p)) p.id = mk(); } }
+function freshIdsIn(m, mk) { if (Array.isArray(m.common_keyframes)) keepDuckMark(m.common_keyframes, () => { for (const g of m.common_keyframes) if (isKeyframeGroup(g)) { g.id = mk(); for (const p of g.keyframe_list) if (isPlain(p)) p.id = mk(); } }); }
 
 // Copy clips `ids` of content `src` into content `dst` (the same object is fine) so that the earliest copied clip starts
 // at `atUs`. Returns what was done; throws, having changed nothing in dst, when anything is refused.
@@ -717,7 +719,7 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared
         to.seg.source_timerange = { ...tr, start: 0, duration: dur };
         to.seg.target_timerange = { ...to.seg.target_timerange, duration: Math.round(dur / speed) };
         const len = to.seg.target_timerange.duration;
-        for (const g of objs(to.seg.common_keyframes)) if (Array.isArray(g.keyframe_list)) g.keyframe_list = g.keyframe_list.filter(p => !(typeof p.time_offset === 'number' && p.time_offset > len));
+        keepDuckMark(to.seg.common_keyframes, () => { for (const g of objs(to.seg.common_keyframes)) if (Array.isArray(g.keyframe_list)) g.keyframe_list = g.keyframe_list.filter(p => !(typeof p.time_offset === 'number' && p.time_offset > len)); });
         to.seg.common_keyframes = objs(to.seg.common_keyframes).filter(g => !Array.isArray(g.keyframe_list) || g.keyframe_list.length);
         for (const x of clipExtras(dst, to.seg)) if (x.key === 'audio_fades') for (const f of ['fade_in_duration', 'fade_out_duration']) if (typeof x.material[f] === 'number') x.material[f] = Math.min(x.material[f], len);
       }
@@ -1258,7 +1260,8 @@ function kfValueAt(pts, t) {
 // Keep only the part of every keyframe group inside [from, to] (clip time, microseconds) and re-base it to `from`.
 // Where points were cut off on a side, a boundary point with the interpolated value is added there, so the clip
 // moves exactly as before. A group left with one point puts it at 0 (it was flat). Groups without points are left alone.
-function cutKeyframes(seg, from, to) {
+function cutKeyframes(seg, from, to) { keepDuckMark(seg.common_keyframes, () => cutKeyframesRaw(seg, from, to)); }
+function cutKeyframesRaw(seg, from, to) {
   if (!Array.isArray(seg.common_keyframes)) return;
   for (const g of seg.common_keyframes) {
     if (!isPlain(g) || !Array.isArray(g.keyframe_list) || !g.keyframe_list.length) continue;
@@ -1279,11 +1282,13 @@ function cutKeyframes(seg, from, to) {
   }
 }
 // a copied clip must not share keyframe ids with the original
-function freshKeyframeIds(seg) {
+function freshKeyframeIds(seg) { keepDuckMark(seg.common_keyframes, () => freshKeyframeIdsRaw(seg)); }
+function freshKeyframeIdsRaw(seg) {
   for (const g of seg.common_keyframes || []) if (isPlain(g)) { g.id = uid(); for (const p of g.keyframe_list || []) if (isPlain(p)) p.id = uid(); }
 }
 // the clip got longer or shorter by `ratio` (a speed change): keyframes keep their place relative to the picture
-function scaleKeyframes(seg, ratio, newDur) {
+function scaleKeyframes(seg, ratio, newDur) { keepDuckMark(seg.common_keyframes, () => scaleKeyframesRaw(seg, ratio, newDur)); }
+function scaleKeyframesRaw(seg, ratio, newDur) {
   if (!Array.isArray(seg.common_keyframes) || ratio === 1) return;
   for (const g of seg.common_keyframes) {
     if (!isPlain(g) || !Array.isArray(g.keyframe_list)) continue;
@@ -2364,6 +2369,118 @@ export class CapCutDraft {
       return { targetLufs: target, clips: out, changed: out.filter(x => x.changed).length, ...(warnings.length && { warnings }) };
     });
   }
+  // ---------- music under speech (CC-102) ----------
+  // Volume keyframes on the music clips of one track: down by amountDb while the voice tracks speak. The values are the clip's own
+  // volume times the gain, because keyframes override the volume; `volume` itself and the fades are not touched. The groups are
+  // signed (duck.js), so a new run replaces its own keyframes and refuses keyframes that are the user's or were changed since.
+  duckMusic({ musicTrack, voiceTracks, amountDb = DUCK.amountDb, fadeSec = DUCK.fadeSec, mergeGapSec = DUCK.mergeGapSec, thresholdDb, dryRun = false } = {}) {
+    const num = (v, lo, hi) => typeof v === 'number' && v >= lo && v <= hi;
+    if (!num(amountDb, VOLUME_MIN_DB, -0.5)) throw new Error(`amountDb says how far the music drops, from ${VOLUME_MIN_DB} to -0.5 (for example -12)`);
+    if (!num(fadeSec, 0.05, 5)) throw new Error('fadeSec must be from 0.05 to 5');
+    if (!num(mergeGapSec, 0, 30)) throw new Error('mergeGapSec must be from 0 to 30');
+    if (thresholdDb !== undefined && !num(thresholdDb, -90, 0)) throw new Error('thresholdDb must be from -90 to 0 (dB below full scale)');
+    // tracks are looked up inside: a dryRun works on a copy of the content
+    return this._dry(dryRun, () => {
+      const tracks = this.content.tracks;
+      const track = (i, what) => {
+        if (!Number.isInteger(i) || i < 0 || i >= tracks.length) throw new Error(`${what} must be a track index from 0 to ${tracks.length - 1} (see capcut_read_timeline)`);
+        if (tracks[i].type !== 'audio' && tracks[i].type !== 'video') throw new Error(`track ${i} is a ${tracks[i].type} track; only audio and video tracks have sound`);
+        return tracks[i];
+      };
+      const music = track(musicTrack, 'musicTrack');
+      if (!Array.isArray(voiceTracks) || !voiceTracks.length) throw new Error('voiceTracks must list at least one track index');
+      const voices = [...new Set(voiceTracks)].map(i => [track(i, 'voiceTracks'), i]);
+      if (voiceTracks.includes(musicTrack)) throw new Error('the music track cannot also be a voice track; move speech and music to separate tracks');
+      const mats = this.content.materials || {}, main = tracks.find(t => t.type === 'video'), warnings = [];
+      const mutedTrack = tr => ((tr.attribute | 0) & 1) !== 0 || (tr === main && this.content.config?.video_mute === true);
+      const volKf = s => objs(s.common_keyframes).filter(g => g.property_type === 'KFTypeVolume' && objs(g.keyframe_list).length);
+      const compound = s => (mats.drafts || []).some(d => d.id === s.material_id) || clipExtras(this.content, s).some(x => x.key === 'drafts');
+      const materialOf = (tr, s) => (tr.type === 'audio' ? mats.audios || [] : mats.videos || []).find(x => x.id === s.material_id);
+      const hasSound = m => m && m.type !== 'photo' && m.has_audio !== false;
+
+      // ---- the music clips, all checked before anything is read or changed ----
+      if (!(music.segments || []).length) throw new Error(`track ${musicTrack} has no clips`);
+      const targets = [];
+      for (const s of music.segments) {
+        if (compound(s)) throw new Error(`segment ${s.id} on the music track is a compound clip; duck the clips inside it`);
+        if (!hasSound(materialOf(music, s))) { warnings.push(`segment ${s.id} on the music track has no sound and was left alone`); continue; }
+        const old = volKf(s), states = old.map(duckState);
+        if (states.includes('user')) throw new Error(`segment ${s.id} has volume keyframes that capcut_duck_music did not make; nothing changed. Remove them first (capcut_clear_keyframes with property "volume") or keep them and do not duck this track`);
+        if (states.includes('edited')) throw new Error(`segment ${s.id}: its ducking keyframes were changed after they were made; nothing changed. Remove them first (capcut_clear_keyframes with property "volume") to duck again`);
+        if (s.volume > 10) throw new Error(`segment ${s.id} has volume ${s.volume}, above CapCut's limit of 10 (+20 dB); nothing changed. Lower it first`);
+        targets.push({ s, old });
+      }
+      if (!targets.length) throw new Error(`track ${musicTrack} has no clips with sound`);
+
+      // ---- speech on the voice tracks ----
+      const ranges = [], cache = new Map(), voiceClips = [], problems = [];
+      for (const [tr, ti] of voices) for (const s of tr.segments || []) {
+        if (mutedTrack(tr) || (s.volume === 0 && !volKf(s).length)) continue;   // nothing is heard from it
+        if (compound(s)) { problems.push(`segment ${s.id} is a compound clip`); continue; }
+        const m = materialOf(tr, s);
+        if (!hasSound(m)) continue;
+        if (m.type === 'music') { warnings.push(`segment ${s.id} on track ${ti} is a music clip from CapCut's library and was not counted as speech`); continue; }
+        try {
+          if (s.reverse === true) throw new Error('it plays backwards, so its speech cannot be placed; use a clip that is not reversed');
+          const clip = clipFacts(this.content, this.dir, tr, ti, s);
+          if (!fs.existsSync(clip.file)) throw new Error('its media file is missing on this computer');
+          const key = `${clip.file}\n${clip.srcStartUs}\n${clip.srcDurUs}`;
+          if (!cache.has(key)) {
+            try { cache.set(key, speechInFile(clip.file, clip.srcStartUs, clip.srcDurUs, thresholdDb)); }
+            catch (e) { if (e.message !== 'the file has no sound') throw e; cache.set(key, { ranges: [], reason: 'silent' }); }
+          }
+          const found = cache.get(key), end = clip.targetStartUs + clip.targetDurUs;
+          for (const [a, b] of found.ranges) {
+            const from = Math.round(clip.targetStartUs + a / clip.speed), to = Math.min(Math.round(clip.targetStartUs + b / clip.speed), end);
+            if (to > from) ranges.push([from, to]);
+          }
+          if (found.reason === 'steady') warnings.push(`segment ${s.id}: only steady sound (noise, hum or a tone) was found, which is not counted as speech; thresholdDb overrides this`);
+          if (found.loud) warnings.push(`segment ${s.id} has loud background sound; pauses may be counted as speech. Check the ranges, or set thresholdDb`);
+          voiceClips.push(s.id);
+        } catch (e) { problems.push(`segment ${s.id}: ${e.message}`); }
+      }
+      if (problems.length) throw new Error(`nothing changed. ${problems.join('; ')}`);
+      const fadeUs = Math.round(fadeSec * US), speech = mergeRanges(ranges, Math.max(Math.round(mergeGapSec * US), 2 * fadeUs));
+      if (!speech.length) warnings.push('no speech was found on the voice tracks, so the music is not lowered');
+
+      // ---- the keyframes ----
+      const low = dbToGain(amountDb);
+      const clips = targets.map(({ s, old }) => {
+        const t = s.target_timerange, now = typeof s.volume === 'number' ? s.volume : 1, record = old.length ? duckRecord(old[0]) : null;
+        // CapCut sets a keyframed clip's volume to the value at the playhead: a value inside the ducked range is that, not a new level
+        let base = now, readDucked = false;
+        if (record && Math.abs(now - record.base) > 1e-5) {
+          readDucked = now > 0 && now >= record.base * record.low - 5e-5 && now <= record.base + 5e-5;
+          if (readDucked) base = record.base;
+          warnings.push(readDucked ? `segment ${s.id}: its volume read ${+now.toFixed(4)}, a level of the earlier ducking (CapCut writes the level at the playhead), so the recorded ${record.base} was used; if you set ${+now.toFixed(4)} on purpose, clear the volume keyframes and set it again`
+            : `segment ${s.id}: its volume was changed from ${record.base} to ${+now.toFixed(4)} since the ducking; the new one is used`);
+        }
+        if (base === 0) warnings.push(`segment ${s.id} is muted and gets no ducking`);
+        const pts = base === 0 ? [] : duckPoints(speech, t.start, t.start + t.duration, fadeUs, low).map(([at, f]) => [at, +(base * f).toFixed(6)]);
+        const had = old.flatMap(g => g.keyframe_list);
+        const same = old.length === (pts.length ? 1 : 0) && had.length === pts.length && pts.every(([at, v], i) => had[i].time_offset === at && Math.abs(had[i].values[0] - v) < 5e-5);
+        if (!same) {
+          const list = Array.isArray(s.common_keyframes) ? s.common_keyframes.filter(g => !(isPlain(g) && g.property_type === 'KFTypeVolume')) : [];
+          if (readDucked) s.volume = base;
+          if (pts.length) {
+            const group = { id: uid(), material_id: '', property_type: 'KFTypeVolume', keyframe_list: pts.map(([at, v]) => kfPoint(at, v)) };
+            signPoints(group, { base, low }); list.push(group);
+          }
+          s.common_keyframes = list;
+        }
+        return { segmentId: s.id, volume: base, points: pts.length, replacedPoints: same ? 0 : had.length, changed: !same };
+      });
+      if (targets.some(({ s }) => s.source_timerange?.start > 0)) warnings.push('UNVERIFIED: a music clip is trimmed (it does not start at the beginning of its file); the keyframe times are counted from the start of the clip, which CapCut has not been seen to confirm for volume');
+      if (targets.some(({ s }) => (typeof s.speed === 'number' && s.speed !== 1) || this._speedCurveOf(s))) warnings.push('UNVERIFIED: a music clip is not at speed 1; the keyframe times are written as time on the timeline, which CapCut has not been seen to confirm for sped clips');
+      if (mutedTrack(music)) warnings.push('the music track is muted, so nothing of it is heard until it is unmuted');
+      if (clips.some(k => k.points)) warnings.push('UNVERIFIED: CapCut has not been seen playing volume keyframes written here; play the project and listen', 'the ducking does not follow clips that are moved later; run capcut_duck_music again');
+      return {
+        musicTrack, voiceTracks, amountDb, fadeSec, voiceClips: voiceClips.length,
+        speechCount: speech.length, speechSec: speech.slice(0, 200).map(([a, b]) => [+(a / US).toFixed(2), +(b / US).toFixed(2)]),
+        clips, changed: clips.filter(k => k.changed).length, ...(warnings.length && { warnings }),
+      };
+    });
+  }
   // Fade in / out on a clip that has sound. inUs / outUs: undefined keeps that side, 0 removes it, > 0 sets it.
   // Fades live in an `audio_fade` extra (materials.audio_fades: fade_in_duration / fade_out_duration, microseconds,
   // fade_type 0) in the clip's extra_material_refs. They are measured in TIMELINE time (the clip's target duration),
@@ -2687,7 +2804,7 @@ export class CapCutDraft {
       let moved = [];
       if (kfs.length) {
         const mapNew = remove ? (f => f) : (f => timeAt(pts, f));
-        for (const g of objs(s.common_keyframes)) {
+        keepDuckMark(s.common_keyframes, () => { for (const g of objs(s.common_keyframes)) {
           if (!Array.isArray(g.keyframe_list)) continue;
           const seen = new Set();
           g.keyframe_list = g.keyframe_list.filter(p => {
@@ -2696,7 +2813,7 @@ export class CapCutDraft {
             p.time_offset = Math.min(Math.round(mapNew(mapOld(f)) * newDur), newDur);
             if (seen.has(p.time_offset)) return false; seen.add(p.time_offset); return true;
           });
-        }
+        } });
       }
       const patch = o => { if (remove) { o.mode = 0; o.speed = constSpeed; o.curve_speed = null; } else { o.mode = 1; o.speed = avg; o.curve_speed = { id: idMaker(c)(), name, type: 'curve_speed', speed_points: pts.map(p => ({ ...p })) }; } return o; };
       if (cur) replaceExtra(c, s, cur.id, patch);
@@ -3031,9 +3148,13 @@ export class CapCutDraft {
     const { s } = this._find(segId), list = Array.isArray(s.common_keyframes) ? s.common_keyframes : [];
     const types = property == null ? null : (d => [d.type, ...(d.also || [])])(kfName(property));
     const gone = list.filter(g => !types || (isPlain(g) && types.includes(g.property_type)));
+    // removing ducking puts the clip's own volume back, if it now holds a ducked level (CapCut writes the level at the playhead)
+    const record = gone.filter(g => isPlain(g) && g.property_type === 'KFTypeVolume').map(duckRecord).find(Boolean);
+    const ducked = record && s.volume > 0 && s.volume >= record.base * record.low - 5e-5 && s.volume <= record.base + 5e-5 && Math.abs(s.volume - record.base) > 1e-5;
+    if (ducked) s.volume = record.base;
     if (gone.length) s.common_keyframes = list.filter(g => !gone.includes(g));
     const pts = gone.reduce((n, g) => n + (isPlain(g) && Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0);
-    return { segmentId: segId, ...(property != null && { property }), removedProperties: gone.length, removedPoints: pts, changed: gone.length > 0 };
+    return { segmentId: segId, ...(property != null && { property }), removedProperties: gone.length, removedPoints: pts, ...(ducked && { restoredVolume: record.base }), changed: gone.length > 0 };
   }
   // the list ('stickers' or 'shapes') that holds the clip's material, for clips that belong on a sticker track
   _stickerKind(s) { return ['stickers', 'shapes'].find(k => (this.content.materials?.[k] || []).some(m => m?.id === s.material_id)); }

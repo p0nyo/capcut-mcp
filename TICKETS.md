@@ -502,11 +502,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Matched clips measure within 1 dB of the target.
   - Result: Built and reviewed (1 review, approved; minor fixes tested). `capcut_set_volume` (dB -60 to +20, or mute) and `capcut_level_loudness` (LUFS, default -14, replaces the clip's volume). Matched clips rendered within 1 dB of target (sped-up clips may differ more). Refuses clips with no or silent sound, or volume keyframes; warns on clipping, no limiter. UNVERIFIED in CapCut: displayed dB and export loudness. Awaiting Treyson's check.
 
-- [ ] **CC-102 · Lower music under speech** · Size M · Evidence B · Needs CC-047
+- [~] **CC-102 · Lower music under speech** · Size M · Evidence B · Needs CC-047
   - Tool: `duck_music(draft, musicTrack, voiceTracks, amountDb, fadeSec)`
   - Scope: Find speech locally and add volume keyframes to the music.
   - Out of scope: Live ducking that updates when clips move.
   - Done when: Music drops and returns smoothly, and running it twice doesn't stack.
+  - Result: Built and reviewed (2 reviews, approved; last small fixes tested). `capcut_duck_music` adds volume keyframes to one music track under speech on the voice tracks (defaults -12 dB, 0.4 s ramps). Speech is found by local loudness, so other changing sound on a voice track counts too. Running again replaces its own keyframes and never stacks; user or edited keyframes are refused; a volume you set by hand inside the ducked range is not noticed. UNVERIFIED in CapCut: keyframe playback and whether they survive a CapCut save. Awaiting Treyson's check.
 
 - [ ] **CC-103 · Voice effects** · Size M · Evidence A · Needs CC-010
   - Tool: `set_voice_effect(draft, segmentId, asset, strength)`
