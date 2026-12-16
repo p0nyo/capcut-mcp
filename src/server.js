@@ -5,6 +5,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import fs from 'fs';
 import path from 'path';
 import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR, CANVAS_PRESETS } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
@@ -24,6 +25,7 @@ import { findSource, ADJUSTS } from './adjust.js';
 import { HSL_BANDS } from './hsl.js';
 import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker } from './catalogue.js';
 import { stickersNamed } from './stickers.js';
+import { beatsInFile, BEATS } from './beats.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -521,6 +523,52 @@ s.tool('capcut_level_loudness', 'Make clips equally loud (CC-101): ffmpeg measur
 s.tool('capcut_duck_music', 'Lower the music while people speak (CC-102). Finds speech on the voice tracks by loudness, locally (ffmpeg), and writes volume keyframes on every clip of the music track: down by amountDb as speech starts, back afterwards, with fadeSec ramps; speech closer together than mergeGapSec (at least twice fadeSec) is one stretch, so the music does not pump. The keyframes are the clip\'s own volume times the gain; volume and fades stay. Voice clips may be audio or video; muted and silent ones are ignored, and the music is never analysed. Running it again replaces the earlier ducking. Refused with nothing changed: volume keyframes on a music clip that this tool did not make (or that were edited since), a voice clip with a speed curve, reverse playback, compound or missing media. Does not follow later moves. Whatever sounds on a voice track counts, so keep music and effects off the voice tracks. UNVERIFIED in CapCut. To remove the ducking use capcut_clear_keyframes (property "volume"). dryRun: true changes nothing. Session edit, one undo step; call capcut_save to persist.',
   { draft: z.string(), ...tlArg, musicTrack: z.number().int().describe('track index of the music (capcut_read_timeline)'), voiceTracks: z.array(z.number().int()).min(1).max(50).describe('track indexes with speech'), amountDb: z.number().optional().describe('how far the music drops, -60 to -0.5, default -12'), fadeSec: z.number().optional().describe('length of each ramp, 0.05 to 5, default 0.4'), mergeGapSec: z.number().optional().describe('pauses up to this long keep the music down, 0 to 30, default 1'), thresholdDb: z.number().optional().describe('count anything louder than this (dBFS, -90 to 0) as speech; default: from the noise in each clip'), dryRun: z.boolean().optional().describe('only report what would change') },
   volumeTool('duck_music', (d, a) => d.duckMusic({ musicTrack: a.musicTrack, voiceTracks: a.voiceTracks, amountDb: a.amountDb, fadeSec: a.fadeSec, mergeGapSec: a.mergeGapSec, thresholdDb: a.thresholdDb, dryRun: a.dryRun === true })));
+
+const BEAT_WHY = { silent: 'the sound is silent', short: `there is less than ${BEATS.minSec} s of sound`, unsteady: 'no steady beat was found (speech, noise or free rhythm)' };
+s.tool('capcut_detect_beats', `Find the beats of music, locally (ffmpeg and our own analysis; CapCut's beat detection is not used). Give file, or draft and segmentId (an audio or video clip: only the part it uses is analysed, and times are also given on the timeline, following trim, position and constant speed). Answers bpm, confidence (0..1) and the beat times. Works best with a steady pulse; on a click track the times are within 50 ms. It can pick half or double the tempo you would tap: narrow minBpm / maxBpm, or use every in capcut_cut_to_beats. Which beat is the first of a bar is not found. Silence or no steady beat gives an empty list with a reason. save: true also stores the beats on the clip in CapCut's beat data (audio clips only; a session edit: capcut_save keeps it, capcut_undo steps back), UNVERIFIED in CapCut; dryRun: true with save shows what would be saved. Refused: speed curves, reversed clips, images, sound over ${BEATS.maxSec / 60} minutes.`,
+  { file: z.string().optional().describe('a sound or video file (instead of draft and segmentId)'), draft: z.string().optional(), ...tlArg, segmentId: z.string().optional(), save: z.boolean().optional().describe('store the beats on the clip'), dryRun: z.boolean().optional(),
+    minBpm: z.number().min(30).max(300).optional().describe(`default ${BEATS.minBpm}`), maxBpm: z.number().min(40).max(400).optional().describe(`default ${BEATS.maxBpm}`) },
+  wrap(async a => {
+    if (!a.file === !a.segmentId) throw new Error('give either file, or draft and segmentId');
+    if ((a.minBpm ?? BEATS.minBpm) * 1.2 > (a.maxBpm ?? BEATS.maxBpm)) throw new Error('maxBpm must be at least 1.2 times minBpm');
+    const range = { minBpm: a.minBpm, maxBpm: a.maxBpm }, ms = t => +t.toFixed(3);
+    if (a.file) {
+      if (a.draft || a.save) throw new Error('draft and save go with segmentId, not with file');
+      const file = path.resolve(a.file);
+      if (!fs.existsSync(file)) throw new Error(`there is no file ${a.file}`);
+      const r = beatsInFile(file, range);
+      return { bpm: r.bpm, confidence: r.confidence, beatCount: r.beats.length, ...(r.reason && { reason: BEAT_WHY[r.reason] }), beatsSec: r.beats.map(ms) };
+    }
+    if (!a.draft) throw new Error('segmentId needs a draft');
+    const writing = a.save && !a.dryRun, d = writing ? get(a.draft, a.timeline) : view(a.draft, a.timeline).d, clip = d.beatClip(a.segmentId);
+    if (a.save && clip.trackType !== 'audio') d.saveBeats(a.segmentId, [], { fromUs: 0, toUs: 0 });   // refuses before the analysis
+    if (!fs.existsSync(clip.file)) throw new Error('the clip\'s media file is missing on this computer');
+    const r = beatsInFile(clip.file, { startUs: clip.srcStartUs, durUs: clip.srcDurUs, ...range });
+    const inClip = r.beats.filter(t => t * US < clip.srcDurUs);
+    const sourceUs = inClip.map(t => Math.round(clip.srcStartUs + t * US));
+    const span = { fromUs: clip.srcStartUs, toUs: clip.srcStartUs + clip.srcDurUs };
+    let saved;
+    if (a.save) {
+      if (!sourceUs.length) throw new Error(`nothing was saved: ${BEAT_WHY[r.reason] ?? 'no beats were found'}`);
+      if (writing) saved = d.edit('detect_beats', () => d.saveBeats(a.segmentId, sourceUs, span));
+      else saved = { ...d._dry(true, () => d.saveBeats(a.segmentId, sourceUs, span)) };
+    }
+    return { segmentId: a.segmentId, speed: clip.speed, bpm: r.bpm === null ? null : +(r.bpm * clip.speed).toFixed(1), confidence: r.confidence, beatCount: inClip.length, ...(r.reason && { reason: BEAT_WHY[r.reason] }),
+      timelineSec: inClip.map(t => ms((clip.targetStartUs + t * US / clip.speed) / US)), sourceSec: sourceUs.map(t => ms(t / US)), ...(saved && { beats: saved }) };
+  }));
+
+s.tool('capcut_cut_to_beats', 'Make the cuts of a video track fall on beats. Give beats (timeline seconds, e.g. timelineSec from capcut_detect_beats) or fromSegment (an audio clip with saved beats). every: 2 uses every 2nd beat, startBeat says which beat to count from (1 = first). Cuts go on the frame nearest the beat. mode "trim" (default): the clips keep their order and are laid back to back from where the first starts (gaps on this track are closed); each is shortened at its END so that it ends on the next chosen beat at least minClipSec after its start, so one clip per beat interval. Clips are never stretched or removed: one too short to reach the next beat keeps its whole length (listed in tooShort; that one cut is off the beat) and clips after the last beat keep theirs (noBeatLeft). Other tracks (music, captions) do not move. mode "split": nothing moves; clips are split at every chosen beat inside them, with transitions, fades and in/out animations kept at the outer ends only. Refused with nothing changed: a track that is not video, and a clip that would have to be cut and is reversed, has a speed curve or is a compound clip. dryRun: true shows the result and changes nothing. Session edit, one undo step: capcut_save keeps it.',
+  { draft: z.string(), ...tlArg, trackIndex: z.number().int(), beats: z.array(z.number().min(0).max(1e6)).min(1).max(10000).optional().describe('beat times on the timeline, seconds'), fromSegment: z.string().optional().describe('audio clip whose saved beats to use (instead of beats)'),
+    every: z.number().int().min(1).optional(), startBeat: z.number().int().min(1).optional(), mode: z.enum(['trim', 'split']).optional(), minClipSec: z.number().min(0.04).optional().describe('shortest clip a cut may leave, default 0.1'), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    if (!a.beats === !a.fromSegment) throw new Error('give either beats or fromSegment');
+    const run = d => {
+      const beats = a.beats ? a.beats.map(sec) : d.savedBeats(a.fromSegment);
+      if (!beats.length) throw new Error(`segment ${a.fromSegment} has no saved beats inside the part it uses; run capcut_detect_beats with save: true first, or pass beats`);
+      return { draft: a.draft, ...d.cutToBeats(a.trackIndex, beats, { every: a.every, startBeat: a.startBeat, mode: a.mode, minUs: sec(a.minClipSec), dryRun: a.dryRun }) };
+    };
+    return a.dryRun ? run(view(a.draft, a.timeline).d) : edit(a, 'cut_to_beats', run);
+  }));
 
 let BLEND_LIST = ''; try { BLEND_LIST = ' The installed app offers: ' + blendNames(blendModes()).join(', ') + '.'; } catch { /* listed in the error when used */ }
 // capcut_set_text_effect / capcut_set_text_bubble (CC-084): the asset as this timeline already has it, else (effects only) CapCut's catalogue
