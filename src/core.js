@@ -12,6 +12,7 @@ import { GROUP_TEMPLATE } from './grouptemplate.js';
 import { MASK_RANGES, MASK_SHAPES } from './mask.js';
 import { SPEED_MIN, SPEED_MAX, SPEED_PRESETS, readCurvePoints, checkPoints, outputDuration, timeAt, sourceAt } from './speedcurve.js';
 import { chromaPath, CHROMA_RANGES, CHROMA_DEFAULTS, CHROMA_NAME, parseHexColor, toStored, fromStored, readFrame, dominantColor } from './chroma.js';
+import { strengthToValue, valueToStrength, filterValue, filterStrength, withStrength, buildFilterMaterial } from './filters.js';
 import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMaterial, buildTrack, buildSegment } from './effects.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
@@ -883,6 +884,7 @@ function describeExtra({ id, key, material: m }, cap = 200) {
     case 'audio_fades': return { kind: 'audio_fade', ...base, fadeInSec: sec3(m.fade_in_duration) ?? 0, fadeOutSec: sec3(m.fade_out_duration) ?? 0 };
     case 'effects': case 'video_effects': return { kind: 'effect', ...base, name: nm, ...(m.value !== undefined && { value: m.value }),
       ...(objs(m.adjust_params).length && { params: objs(m.adjust_params).slice(0, 10).map(p => prune({ name: short(p.name, cap), value: p.value })) }) };
+    case 'filters': return { kind: 'filter', ...base, name: nm, strength: filterStrength(m) };
     case 'chromas': return { kind: 'chroma_key', ...base, name: nm, settings: scalars(m, [], 12) };
     case 'masks': case 'common_mask': return { kind: 'mask', ...base, name: nm, settings: { ...(m.resource_type && { resource_type: m.resource_type }), ...scalars(isPlain(m.config) ? m.config : {}, [], 8) } };
     default:
@@ -900,6 +902,7 @@ function briefExtra(e, x) {
     case 'animation': return `animation: ${e.animations.map(a => `${a.type || '?'} ${a.name || ''}`.trim()).join(', ')}`;
     case 'audio_fade': return `audio_fade: in ${e.fadeInSec}s, out ${e.fadeOutSec}s`;
     case 'effect': return `effect: ${e.name || e.type || '?'}`;
+    case 'filter': return `filter: ${e.name || '?'}${e.strength !== null && e.strength !== undefined ? ' ' + e.strength : ''}`;
     case 'mask': return `mask: ${e.name || e.type || '?'}`;
     case 'unknown': return `unknown: ${short(k, 60)}/${short(typeof e.type === 'string' ? e.type : '?', 60)}`;
     default: return `${e.kind}${e.name ? ': ' + e.name : ''}`;
@@ -946,6 +949,7 @@ function describeClip(content, { ti, seg }, mode) {
     if (seg.reverse === true) o.reverse = true;
     if (extrasError) o.extrasError = extrasError;
     if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
+    if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
     if (kfs.length) o.keyframes = kfs.reduce((n, g) => n + (g.pointsTotal || g.points.length), 0);
     const brief = extras.map(({ x, e }) => briefExtra(e, x)).filter(Boolean);
     if (brief.length) o.extras = brief;
@@ -972,6 +976,7 @@ function describeClip(content, { ti, seg }, mode) {
     o.crop = rect ? { left: k.upper_left_x, right: 1 - k.upper_right_x, top: k.upper_left_y, bottom: 1 - k.lower_left_y, ...(m.crop_ratio !== undefined && { ratio: m.crop_ratio }) } : { corners: k };
   }
   if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
+  if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
   o.keyframes = kfs;
   o.extras = extras.map(({ e }) => e);
   if (dangling.length) o.missingExtras = dangling;
@@ -2504,6 +2509,10 @@ export class CapCutDraft {
     if (typeof right.group_id === 'string') right.group_id = '';   // the new half is not in the group: group_members does not list it (CC-024)
     // clone extra_material_refs so the two halves don't share state
     right.extra_material_refs = copyExtras(this.content, s.extra_material_refs || []);
+    if (tr.type === 'filter') {   // each half of a filter clip owns its filter material, so changing one strength leaves the other
+      const fm = (this.content.materials?.filters || []).find(x => x && x.id === s.material_id);
+      if (fm) { const copy = { ...clone(fm), id: idMaker(this.content)() }; this.content.materials.filters.push(copy); right.material_id = copy.id; }
+    }
     const sl = Math.round(left * (s.speed || 1)), sd = s.source_timerange?.duration;
     s.target_timerange.duration = left; if (s.source_timerange) s.source_timerange.duration = sl;
     right.target_timerange = { start: atUs, duration: d - left };
@@ -2516,7 +2525,7 @@ export class CapCutDraft {
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set((c.materials?.video_effects || []).map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || [])].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -2528,18 +2537,47 @@ export class CapCutDraft {
   // ---------- video effects (CC-062) ----------
   // Layouts and what is UNVERIFIED: see src/effects.js. An effect sits on its own `effect` track (a clip with the effect as its material) or is
   // listed by one video / image clip. `asset` is { effectId, resourceId, name, path, categoryId, categoryName, template?, params } (the tool resolves it).
-  _timelineEnd() { let m = 0; for (const tr of this.content.tracks) if (tr.type !== 'effect') for (const s of tr.segments || []) if (isPlain(s) && isPlain(s.target_timerange)) m = Math.max(m, s.target_timerange.start + s.target_timerange.duration); return m; }
-  _effectRange(atUs, durUs, what) {
+  _timelineEnd() { let m = 0; for (const tr of this.content.tracks) if (tr.type !== 'effect' && tr.type !== 'filter') for (const s of tr.segments || []) if (isPlain(s) && isPlain(s.target_timerange)) m = Math.max(m, s.target_timerange.start + s.target_timerange.duration); return m; }
+  _effectRange(atUs, durUs, what, noun = what) {
     if (!Number.isSafeInteger(atUs) || atUs < 0) throw new Error(`${what}: the start must be zero or later`);
     if (!Number.isSafeInteger(durUs) || durUs <= 0) throw new Error(`${what}: the length must be more than zero`);
     if (!Number.isSafeInteger(atUs + durUs)) throw new Error('that time is out of range');
     const end = this._timelineEnd();
-    if (!end) throw new Error('the timeline has no clips yet; an effect needs something under it');
-    if (atUs + durUs > end) throw new Error(`the effect would end at ${(atUs + durUs) / US}s but the clips end at ${end / US}s; it must stay within the timeline`);
+    if (!end) throw new Error(`the timeline has no clips yet; ${noun === 'effect' ? 'an' : 'a'} ${noun} needs something under it`);
+    if (atUs + durUs > end) throw new Error(`the ${noun} would end at ${(atUs + durUs) / US}s but the clips end at ${end / US}s; it must stay within the timeline`);
   }
-  _effectFree(tr, atUs, durUs, exceptId) {
+  _effectFree(tr, atUs, durUs, exceptId, noun = 'effect') {
     const hit = (tr.segments || []).find(s => isPlain(s) && s.id !== exceptId && isPlain(s.target_timerange) && atUs < s.target_timerange.start + s.target_timerange.duration && s.target_timerange.start < atUs + durUs);
-    if (hit) throw new Error(`another effect (${hit.id}) is already on that track at ${hit.target_timerange.start / US}s to ${(hit.target_timerange.start + hit.target_timerange.duration) / US}s; choose another effect track or leave trackIndex out for a free one (effects on different tracks may overlap)`);
+    if (hit) throw new Error(`another ${noun} (${hit.id}) is already on that track at ${hit.target_timerange.start / US}s to ${(hit.target_timerange.start + hit.target_timerange.duration) / US}s; choose another ${noun} track or leave trackIndex out for a free one (${noun}s on different tracks may overlap)`);
+  }
+  // an effect or filter track for a time range: the one asked for (trackIndex), the first free one, or a new one placed before the first audio track
+  _ownTrack(type, atUs, durUs, trackIndex, warnings) {
+    const c = this.content, noun = type;
+    this._effectRange(atUs, durUs, noun);
+    let tr, ti, created = false;
+    if (trackIndex != null) {
+      tr = this._trackAt(trackIndex); ti = trackIndex;
+      if (tr.type !== type) throw new Error(`track ${trackIndex} is a ${tr.type} track, not a${type === 'effect' ? 'n' : ''} ${noun} track`);
+      this._effectFree(tr, atUs, durUs, undefined, noun);
+    } else {
+      const free = c.tracks.map((t, i) => [t, i]).filter(([t]) => t.type === type).find(([t]) => { try { this._effectFree(t, atUs, durUs, undefined, noun); return true; } catch { return false; } });
+      if (free) [tr, ti] = free;
+      else {
+        // real projects put effect tracks before the audio tracks (12 of 12); the later tracks' layer numbers follow their index
+        tr = buildTrack(idMaker(c)(), type); created = true;
+        const firstAudio = c.tracks.findIndex(t => t.type === 'audio');
+        let at = firstAudio < 0 ? c.tracks.length : firstAudio;
+        try { this._checkLayerIndexes(at, c.tracks.length - 1); } catch { at = c.tracks.length; warnings.push(`UNVERIFIED: the ${noun} track was added at the end, not before the audio tracks, because the layer numbers of the tracks after it are not understood`); }
+        c.tracks.splice(at, 0, tr); ti = at; this._renumberTracks(at + 1);
+      }
+    }
+    return { tr, ti, created };
+  }
+  // the next render index for an effect or filter clip on its own track: one more than the highest of both kinds (11000 and up)
+  _nextOverlayRender() {
+    let ri = RENDER_BASE - 1;
+    for (const t of this.content.tracks) if (t.type === 'effect' || t.type === 'filter') for (const sg of t.segments || []) if (isPlain(sg) && Number.isSafeInteger(sg.render_index) && sg.render_index > ri) ri = sg.render_index;
+    return ri + 1;
   }
   _effectOf(segId, effectId) {
     const { tr, s } = this._find(segId), c = this.content;
@@ -2582,30 +2620,13 @@ export class CapCutDraft {
         return { segmentId, effectId: r.id, name: asset.name, settings: showSettings(adjust, asset.params), warnings };
       }
       this._effectRange(atUs, durUs, 'effect');
-      const effTracks = c.tracks.map((t, i) => [t, i]).filter(([t]) => t.type === 'effect');
-      let tr, ti, created = false;
-      if (trackIndex != null) {
-        tr = this._trackAt(trackIndex); ti = trackIndex;
-        if (tr.type !== 'effect') throw new Error(`track ${trackIndex} is a ${tr.type} track, not an effect track`);
-        this._effectFree(tr, atUs, durUs);
-      } else {
-        const free = effTracks.find(([t]) => { try { this._effectFree(t, atUs, durUs); return true; } catch { return false; } });
-        if (free) [tr, ti] = free;
-        else {
-          // real projects put effect tracks before the audio tracks (12 of 12); the later tracks' layer numbers follow their index
-          tr = buildTrack(idMaker(c)()); created = true;
-          const firstAudio = c.tracks.findIndex(t => t.type === 'audio');
-          let at = firstAudio < 0 ? c.tracks.length : firstAudio;
-          try { this._checkLayerIndexes(at, c.tracks.length - 1); } catch { at = c.tracks.length; warnings.push('UNVERIFIED: the effect track was added at the end, not before the audio tracks, because the layer numbers of the tracks after it are not understood'); }
-          c.tracks.splice(at, 0, tr); ti = at; this._renumberTracks(at + 1);
-        }
-      }
+      const { tr, ti, created } = this._ownTrack('effect', atUs, durUs, trackIndex, warnings);
       if (c.config?.render_index_track_mode_on !== true && c.render_index_track_mode_on !== true) warnings.push('UNVERIFIED: this timeline is not in layer mode; the effect clip layer numbers follow the layer mode rule only');
       const mk = idMaker(c);
-      let ri = RENDER_BASE - 1; for (const t of c.tracks) if (t.type === 'effect') for (const sg of t.segments || []) if (isPlain(sg) && Number.isSafeInteger(sg.render_index) && sg.render_index > ri) ri = sg.render_index;
+      const ri = this._nextOverlayRender();
       const mat = buildMaterial(asset, { onClip: false, renderIndex: 0, adjust });
       mat.id = mk(); (c.materials.video_effects = c.materials.video_effects || []).push(mat);
-      const seg = buildSegment({ id: mk(), materialId: mat.id, start: atUs, duration: durUs, renderIndex: ri + 1, trackIndex: ti });
+      const seg = buildSegment({ id: mk(), materialId: mat.id, start: atUs, duration: durUs, renderIndex: ri, trackIndex: ti });
       tr.segments.push(seg); tr.segments.sort((a, b) => a.target_timerange.start - b.target_timerange.start);
       this._recalcDuration();
       warnings.push('UNVERIFIED: the effect clip render index (11000 and up, one more than the highest effect clip) is a guess from the 11008..11011 seen');
@@ -2654,6 +2675,104 @@ export class CapCutDraft {
       }
       const r = removeExtra(c, s, m.id);
       if (!r.removed) throw new Error(`the effect ${m.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
+      return { removed: m.id, segmentId, materialDeleted: r.deleted };
+    });
+  }
+  // ---------- filters (CC-064) ----------
+  // Layouts: see src/filters.js. No real project holds a filter, so all of it is UNVERIFIED and the answers say so. A filter sits on its own
+  // `filter` track (a clip with the filter as its material) or is listed by one video / image clip (at most one filter per clip, a rule of this tool).
+  // `asset` is { effectId, resourceId, name, path, categoryId, categoryName, template? } (the tool resolves it); strength is 0..100 as in the UI.
+  _filterOf(segId) {
+    const { tr, s } = this._find(segId), c = this.content;
+    if (tr.type === 'filter') {
+      const m = (c.materials?.filters || []).find(x => x && x.id === s.material_id);
+      if (!m) throw new Error(`filter clip ${segId} has no filter material (${s.material_id}); nothing changed`);
+      return { tr, s, m, onTrack: true };
+    }
+    const list = this.clipExtras(segId, 'filters');
+    if (list.length > 1) throw new Error(`clip ${segId} lists ${list.length} filters (${list.map(x => x.id).join(', ')}); this tool handles one filter per clip, so nothing changed`);
+    if (!list.length) return { tr, s, m: null, onTrack: false };
+    return { tr, s, m: list[0].material, onTrack: false };
+  }
+  setFilter({ asset, strength, atUs, durUs, segmentId, trackIndex, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, warnings = [];
+      const value = strength === undefined || strength === null ? undefined : strengthToValue(strength);
+      const timed = atUs != null || durUs != null, onClip = segmentId != null;
+      if (asset != null && (!isPlain(asset) || !asset.effectId || !asset.resourceId)) throw new Error('the filter is not fully known (id, resource id and name are needed); it is not invented');
+      warnings.push('UNVERIFIED: no real project on this computer holds a filter. The strength (adjust_params effects_adjust_filter, 0 to 1 for 0 to 100) follows the downloaded filter assets\' own settings file and how real effects keep their slider; materials.filters and the "filter" track follow the effect layout. None of it has been confirmed in CapCut');
+      let cur = null;
+      if (onClip) {
+        cur = this._filterOf(segmentId);
+        if (cur.tr.type !== 'filter' && (cur.tr.type !== 'video' || !(c.materials?.videos || []).some(m => m.id === cur.s.material_id))) throw new Error(`clip ${segmentId} is not a video or image clip or a filter clip; a filter on one clip needs a video or image clip (use atSec and durSec for a filter on its own track)`);
+        if (trackIndex != null) throw new Error('trackIndex only applies to a filter on its own track (atSec and durSec)');
+      } else if (atUs == null || durUs == null) throw new Error('give one place: segmentId (one clip) or both atSec and durSec (its own filter track)');
+      if (cur?.m) {   // change the filter that is there
+        const { tr, s, m, onTrack } = cur;
+        if (asset && asset.resourceId !== m.resource_id) throw new Error(`clip ${segmentId} already has the filter "${m.name}"; a clip holds one filter, so remove it first (capcut_remove_filter) to use another`);
+        if (timed && !onTrack) throw new Error('atSec and durSec only move a filter on its own track; a filter on one clip covers the clip');
+        if (value === undefined && !timed) throw new Error('nothing to change: give strength, atSec or durSec');
+        if (timed) {
+          const t = s.target_timerange, a = atUs ?? t.start, d = durUs ?? t.duration;
+          this._effectRange(a, d, 'filter'); this._effectFree(tr, a, d, s.id, 'filter');
+          s.target_timerange = { ...t, start: a, duration: d };
+          tr.segments.sort((x, y) => x.target_timerange.start - y.target_timerange.start);
+        }
+        let id = m.id;
+        if (value !== undefined) {
+          if (onTrack) {
+            const others = findReferences(c, m.id).filter(r => !(r.kind === 'clip-main' && r.segmentId === s.id));
+            if (others.length) { const copy = { ...clone(m), id: idMaker(c)(), adjust_params: withStrength(m.adjust_params, value) }; c.materials.filters.push(copy); s.material_id = copy.id; id = copy.id; warnings.push('the filter material was shared with another clip, so this clip got its own copy'); }
+            else m.adjust_params = withStrength(m.adjust_params, value);
+          } else {
+            const rep = replaceExtra(c, s, m.id, x => { x.adjust_params = withStrength(x.adjust_params, value); });
+            id = rep.id; if (rep.copied) warnings.push('the filter was shared with another clip, so this clip got its own copy');
+          }
+        }
+        this._recalcDuration();
+        const now = onTrack ? (c.materials.filters.find(x => x.id === id) || m) : this.clipExtras(segmentId, 'filters').find(x => x.id === id)?.material || m;
+        return { segmentId, filterId: id, name: now.name, strength: filterStrength(now), ...(onTrack && { atSec: s.target_timerange.start / US, durSec: s.target_timerange.duration / US }), updated: true, warnings };
+      }
+      if (onClip && timed) throw new Error('atSec and durSec only move a filter on its own track; a filter on one clip covers the clip');
+      if (!asset) throw new Error(onClip ? `clip ${segmentId} has no filter; give asset to add one` : 'give asset (the filter name or id)');
+      const v = value === undefined ? 1 : value;
+      if (value === undefined) warnings.push('UNVERIFIED: no strength was given, so 100 (CapCut\'s default, assumed) is used');
+      if (!asset.template) warnings.push('UNVERIFIED: a new filter material has category_id and category_name empty (the catalogue does not give them to this tool); CapCut may fill them in');
+      if (onClip) {
+        const { s } = cur;
+        const m = buildFilterMaterial(asset, { onClip: true, renderIndex: RENDER_BASE, value: v });
+        const r = attachExtra(c, s, 'filters', m);
+        const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+        let at = 0; while (at < refs.length && ['speeds', 'placeholder_infos', 'video_effects'].includes(findMat(c, refs[at])[0])) at++;
+        refs.splice(at, 0, r.id);
+        warnings.push('UNVERIFIED: a filter on one clip (apply_target_type 0, render index 11000, listed after the speed and the effects) is copied from the effect layout');
+        return { segmentId, filterId: r.id, name: asset.name, strength: valueToStrength(v), warnings };
+      }
+      const { tr, ti, created } = this._ownTrack('filter', atUs, durUs, trackIndex, warnings);
+      if (c.config?.render_index_track_mode_on !== true && c.render_index_track_mode_on !== true) warnings.push('UNVERIFIED: this timeline is not in layer mode; the filter clip layer numbers follow the layer mode rule only');
+      const mk = idMaker(c);
+      const mat = buildFilterMaterial(asset, { onClip: false, renderIndex: 0, value: v });
+      mat.id = mk(); (c.materials.filters = c.materials.filters || []).push(mat);
+      const seg = buildSegment({ id: mk(), materialId: mat.id, start: atUs, duration: durUs, renderIndex: this._nextOverlayRender(), trackIndex: ti });
+      tr.segments.push(seg); tr.segments.sort((a, b) => a.target_timerange.start - b.target_timerange.start);
+      this._recalcDuration();
+      warnings.push('UNVERIFIED: the filter clip render index (11000 and up, one more than the highest effect or filter clip) is a guess');
+      if (created) warnings.push(`a new filter track was added at index ${ti}`, 'UNVERIFIED: where CapCut puts a filter track among the others is not known from any project; the new track is placed just before the first audio track');
+      return { segmentId: seg.id, filterId: mat.id, trackIndex: ti, ...(created && { newTrack: true }), name: asset.name, strength: valueToStrength(v), atSec: atUs / US, durSec: durUs / US, warnings };
+    });
+  }
+  removeFilter({ segmentId, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, { tr, s, m, onTrack } = this._filterOf(segmentId);
+      if (!m) throw new Error(`clip ${segmentId} has no filter`);
+      if (onTrack) {
+        tr.segments = tr.segments.filter(x => x.id !== s.id);
+        const d = deleteMaterialIfUnreferenced(c, m.id);
+        this._recalcDuration();
+        return { removed: s.id, filterId: m.id, materialDeleted: d.deleted, ...(!tr.segments.length && { note: 'the filter track is now empty and is kept (capcut_delete_track removes it)' }) };
+      }
+      const r = removeExtra(c, s, m.id);
+      if (!r.removed) throw new Error(`the filter ${m.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
       return { removed: m.id, segmentId, materialDeleted: r.deleted };
     });
   }
@@ -2999,9 +3118,35 @@ export class CapCutDraft {
         if (!fx.has(sg.material_id)) warnings.push(`effect clip ${sg.id} names the effect ${sg.material_id}, which does not exist`);
         for (const r of Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []) if (!findMat(c, r)[1]) warnings.push(`effect clip ${sg.id} lists ${r}, which does not exist`);
       }
-      let end = 0; for (const tr of c.tracks || []) if (tr.type !== 'effect') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
+      let end = 0; for (const tr of c.tracks || []) if (tr.type !== 'effect' && tr.type !== 'filter') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
       for (const tr of c.tracks || []) if (tr.type === 'effect') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange) && end > 0 && sg.target_timerange.start + sg.target_timerange.duration > end) warnings.push(`effect clip ${sg.id} ends at ${(sg.target_timerange.start + sg.target_timerange.duration) / US}s, after the last clip (${end / US}s)`);
       for (const id of fx.keys()) if (!used.has(id)) warnings.push(`effect ${id} (${short(fx.get(id).name, 60)}) is used by no clip`);
+    }
+    {   // filters (CC-064): a filter clip needs its filter, a filter needs a user, strength is 0..1 in the file, a filter clip stays inside the clips, no overlap on one track
+      const fl = new Map((c.materials?.filters || []).filter(isPlain).map(m => [m.id, m])), used = new Set();
+      let end = 0; for (const tr of c.tracks || []) if (tr.type !== 'effect' && tr.type !== 'filter') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
+      for (const tr of c.tracks || []) {
+        const here = [];
+        for (const sg of tr.segments || []) {
+          if (!isPlain(sg)) continue;
+          const mine = (Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []).filter(r => fl.has(r));
+          for (const r of mine) used.add(r);
+          if (new Set(mine).size > 1) warnings.push(`segment ${sg.id} lists ${new Set(mine).size} filters; this tool handles one filter per clip`);
+          if (tr.type !== 'filter') continue;
+          used.add(sg.material_id);
+          if (!fl.has(sg.material_id)) { warnings.push(`filter clip ${sg.id} names the filter ${sg.material_id}, which does not exist`); continue; }
+          if (isPlain(sg.target_timerange)) {
+            if (end > 0 && sg.target_timerange.start + sg.target_timerange.duration > end) warnings.push(`filter clip ${sg.id} ends at ${(sg.target_timerange.start + sg.target_timerange.duration) / US}s, after the last clip (${end / US}s)`);
+            for (const o of here) if (sg.target_timerange.start < o.target_timerange.start + o.target_timerange.duration && o.target_timerange.start < sg.target_timerange.start + sg.target_timerange.duration) warnings.push(`filter clips ${o.id} and ${sg.id} overlap on one filter track`);
+            here.push(sg);
+          }
+        }
+      }
+      for (const [id, m] of fl) {
+        if (!used.has(id)) warnings.push(`filter ${id} (${short(m.name, 60)}) is used by no clip`);
+        const fv = filterValue(m);
+        if (fv === null || fv < 0 || fv > 1) warnings.push(`filter ${id} (${short(m.name, 60)}) has a strength value of ${JSON.stringify(fv)}, outside 0 to 1`);
+      }
     }
     // speed curves: the clip must be as long as the curve says (within a frame)
     const fpsV = typeof c.fps === 'number' && c.fps > 0 ? c.fps : 30;

@@ -349,11 +349,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Retouching, reshaping or changing how someone's face or body looks.
   - Done when: One effect follows a person in CapCut.
 
-- [ ] **CC-064 · Filters** · Size M · Evidence B · Needs CC-004, CC-010
+- [~] **CC-064 · Filters** · Size M · Evidence B · Needs CC-004, CC-010
   - Tool: `set_filter(draft, asset, strength, segmentId or time range)`
   - Scope: Filters on one clip or their own track, plus removal.
   - Out of scope: Making new filters.
   - Done when: A filter at 50 and 100 looks different, and covers only the chosen range.
+  - Result: Built and reviewed (1 review, fixes tested). `capcut_set_filter` (own filter track by atSec/durSec, or one clip by segmentId, or change strength/time in place) and `capcut_remove_filter`. Strength 0..100 stored as `adjust_params[effects_adjust_filter].value` = strength/100 with range/default from the asset's extra.json (this follows the app's own filter assets and real effects; no real project holds a filter). One filter per clip; same-track overlap refused; must end within clips; delete/ripple_delete/delete_track drop filter materials only the removed clip used. UNVERIFIED in CapCut: the whole layout (materials.filters, filter track, apply_target_type, render indexes). Awaiting Treyson's check.
 
 - [ ] **CC-065 · Basic adjustments** · Size M · Evidence A · Needs CC-004
   - Tool: `adjust(draft, segmentId, settings)`

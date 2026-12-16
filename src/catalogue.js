@@ -271,6 +271,18 @@ export async function findEffect(query) {
   return { none: true };
 }
 
+// Find one filter by id or exact name (CC-064). { found } or { none } or { ambiguous: [...] } or { isEffect: true } (the name is a video effect, not a filter).
+export async function findFilter(query) {
+  const q = norm(String(query).trim());
+  const pick = r => r.results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q);
+  const exact = pick(await searchAssets({ query, type: 'filter', limit: 100 }));
+  const ids = new Map(exact.map(a => [a.resourceId || a.id, a]));
+  if (ids.size === 1) return { found: [...ids.values()][0] };
+  if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(a => ({ id: a.id, name: a.name, category: a.category })) };
+  if (pick(await searchAssets({ query, type: 'effect', limit: 100 })).length) return { isEffect: true };
+  return { none: true };
+}
+
 // Find one video animation by id or exact name, optionally of one kind. { found } or { none } or { ambiguous: [...] } or { wrongKind }.
 export async function findAnimation(query, kind) {
   const q = norm(String(query).trim());

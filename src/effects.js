@@ -70,7 +70,7 @@ export function buildMaterial(asset, { onClip, renderIndex, adjust }) {
     category_id: asset.categoryId || '', category_name: asset.categoryName || '' };
   return { ...base, bind_segment_id: '', apply_target_type: onClip ? 0 : 2, render_index: onClip ? renderIndex : 0, track_render_index: 0, adjust_params: adjust };
 }
-export const buildTrack = id => ({ id, type: 'effect', flag: 0, attribute: 0, name: '', is_default_name: true, segments: [] });
+export const buildTrack = (id, type = 'effect') => ({ id, type, flag: 0, attribute: 0, name: '', is_default_name: true, segments: [] });
 export function buildSegment({ id, materialId, start, duration, renderIndex, trackIndex }) {
   return { id, source_timerange: null, target_timerange: { start, duration }, render_timerange: { start: 0, duration: 0 }, desc: '', state: 0, speed: 1, is_loop: false, is_tone_modify: false, reverse: false,
     intensifies_audio: false, cartoon: false, volume: 1, last_nonzero_volume: 1, clip: null, uniform_scale: null, material_id: materialId, extra_material_refs: [], render_index: renderIndex,

@@ -17,7 +17,7 @@ import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, 
 import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
 import { installModel, MODELS } from './modelinstall.js';
 import { restrictedReason, paramsOfMaterial } from './effects.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, TYPES as ASSET_TYPES } from './catalogue.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, TYPES as ASSET_TYPES } from './catalogue.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -554,7 +554,11 @@ async function resolveEffect(content, query) {
     let r;
     try { r = await findEffect(query); } catch (e) { throw new Error(`"${query}" is not an effect this project uses, and the catalogue could not be read: ${e.message}`); }
     if (r.ambiguous) throw new Error(`"${query}" matches several effects (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.category ? ' in ' + a.category : ''}`).join('; ')}); use the id`);
-    if (r.none) throw new Error(`no effect "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type effect)`);
+    if (r.none) {
+      let isFilter = false; try { const g = await findFilter(query); isFilter = !!(g.found || g.ambiguous); } catch { /* catalogue unreadable: no hint */ }
+      if (isFilter) throw new Error(`"${query}" is a filter, not a video effect; use capcut_set_filter`);
+      throw new Error(`no effect "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type effect)`);
+    }
     f = r.found;
     asset = { effectId: f.resourceId || f.id, resourceId: f.resourceId || f.id, name: f.name, categoryName: f.category || '' };
   }
@@ -595,6 +599,53 @@ s.tool('capcut_remove_effect', 'Remove a video effect (CC-062): an effect clip o
   wrap(async a => {
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeEffect({ segmentId: a.segmentId, effectId: a.effectId, dryRun: true }) };
     return edit(a, 'remove_effect', d => ({ draft: a.draft, ...d.removeEffect({ segmentId: a.segmentId, effectId: a.effectId }) }));
+  }));
+
+// ---- filters (CC-064) ----
+// Find the filter the caller named: first among the filters this project already uses (reused as written), then in the local catalogue (type filter).
+// A video effect is never taken for a filter. Never invents an id or a path: a filter that is not downloaded is refused.
+async function resolveFilter(content, query) {
+  const q = String(query ?? '').trim().normalize('NFKC').toLowerCase();
+  if (!q) throw new Error('asset must be a name or an id');
+  const same = x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q;
+  const mine = new Map();
+  for (const m of content.materials?.filters || []) if (m && m.type === 'filter' && [m.id, m.effect_id, m.resource_id, m.name].some(same) && m.resource_id) mine.set(m.resource_id, m);
+  if (mine.size > 1) throw new Error(`"${query}" matches ${mine.size} filters this project uses (${[...mine.values()].map(m => `${m.name} ${m.resource_id}`).join('; ')}); use the id`);
+  let asset;
+  if (mine.size === 1) {
+    const [t] = mine.values();
+    asset = { effectId: t.effect_id || t.resource_id, resourceId: t.resource_id, name: t.name, path: t.path, categoryId: t.category_id, categoryName: t.category_name, template: t, params: localAsset(t.resource_id).params };
+  } else {
+    let r;
+    try { r = await findFilter(query); } catch (e) { throw new Error(`"${query}" is not a filter this project uses, and the catalogue could not be read: ${e.message}`); }
+    if (r.ambiguous) throw new Error(`"${query}" matches several filters (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.category ? ' in ' + a.category : ''}`).join('; ')}); use the id`);
+    if (r.isEffect) throw new Error(`"${query}" is a video effect, not a filter; use capcut_add_effect`);
+    if (r.none) throw new Error(`no filter "${query}" in this project or in CapCut's cached catalogue (see capcut_search_assets with type filter)`);
+    const f = r.found;
+    asset = { effectId: f.resourceId || f.id, resourceId: f.resourceId || f.id, name: f.name, categoryName: f.category || '' };
+    const local = localAsset(asset.resourceId);
+    if (!local.downloaded) throw new Error(`"${asset.name}" is not downloaded in CapCut on this computer (this tool does not download anything and does not invent its folder). Open it in CapCut's filters panel once, then try again`);
+    asset.path = local.path; asset.params = local.params;
+  }
+  return asset;
+}
+const STRENGTH = z.number().min(0).max(100).describe('strength 0 to 100, as the slider in CapCut (stored as 0 to 1); 100 when a new filter gets none');
+s.tool('capcut_set_filter', 'Add or change a filter (CC-064), in one of two places: on its own filter track for a time range (atSec and durSec; a free filter track is used or a new one made; filters on the same track may not overlap, filters on different tracks may), or on one video or image clip (segmentId; it covers the whole clip, one filter per clip). asset: the filter\'s name or id; looked up among the filters this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type filter). A video effect is refused (use capcut_add_effect). The filter must be downloaded in CapCut (nothing is downloaded or invented). strength: 0 to 100 like the slider (out of range is refused). To change the strength (or the time of a filter clip) give segmentId (the filter clip, or the clip that carries the filter) and strength; asset may be left out. A filter shared with another clip is copied first. A time range must stay within the clips of the timeline. To change which filter a clip has, remove it first (capcut_remove_filter). dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. No real project holds a filter, so the layout is UNVERIFIED in CapCut (the answer says so).',
+  { draft: z.string(), ...tlArg, asset: z.string().optional().describe('filter name or id (needed for a new filter)'), strength: STRENGTH.optional(),
+    atSec: z.number().min(0).optional().describe('start on the timeline, seconds (own track; or to move a filter clip)'), durSec: z.number().positive().optional().describe('length, seconds (own track; or to change a filter clip)'),
+    segmentId: z.string().optional().describe('the clip to put the filter on, or an existing filter clip / filter-carrying clip to change'), trackIndex: z.number().int().min(0).optional().describe('an existing filter track (own track only); default: the first free one, else a new one'),
+    dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const asset = a.asset != null ? await resolveFilter(view(a.draft, a.timeline).d.content, a.asset) : undefined;
+    const o = { asset, strength: a.strength, atUs: sec(a.atSec), durUs: sec(a.durSec), segmentId: a.segmentId, trackIndex: a.trackIndex };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.setFilter({ ...o, dryRun: true }) };
+    return edit(a, 'set_filter', d => ({ draft: a.draft, ...d.setFilter(o) }));
+  }));
+s.tool('capcut_remove_filter', 'Remove a filter (CC-064): a filter clip on its own track (the clip and its filter material go; an emptied filter track is kept), or the filter of a video or image clip. Nothing else is touched; a filter still used elsewhere is refused. dryRun: true shows the result. Session edit, one undo step.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the filter clip, or the clip that carries the filter'), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeFilter({ segmentId: a.segmentId, dryRun: true }) };
+    return edit(a, 'remove_filter', d => ({ draft: a.draft, ...d.removeFilter({ segmentId: a.segmentId }) }));
   }));
 
 s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
