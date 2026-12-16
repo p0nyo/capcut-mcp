@@ -1845,6 +1845,107 @@ export class CapCutDraft {
   copySegmentsFrom(source, segmentIds, opts = {}) {
     return copySegments(source.content, segmentIds, this.content, opts);
   }
+  // ---------- detach audio (CC-027) ----------
+  // Put a video clip's sound on an audio track, then mute the video clip. Evidence B: of 35 real timelines, 219 audio
+  // materials are `extract_music` (CapCut's type for sound taken from a video) but none points at the file of a video clip
+  // with the same source range, so no real detached pair was seen. The new clip is therefore built like add_audio builds
+  // one (audio template, material type extract_music, path and length of the video file) and gets the video clip's timing,
+  // source range, speed (the speed material is cloned, a speed curve with it), volume, volume keyframes and fade.
+  // CapCut mutes a clip with volume 0 (126 of 209 real video clips have exactly 0, 82 have 1; no other mute flag exists on
+  // a clip), so the video keeps its picture and gets volume 0; its volume keyframes move to the audio clip. The video's
+  // fade is copied and left where it is (it does nothing on a muted clip). Other sound settings (beats, audio effects,
+  // channel mappings, loudness, vocal separation) are not carried; a warning names them. A clip on a muted video track is refused (the
+  // sound would become audible); muted audio tracks are never reused for the new clip. The video clip may be in a group
+  // and stays there (only its volume changes); the new clip is never grouped. Call inside edit(), or with dryRun.
+  detachAudio(segId, { dryRun = false } = {}) {
+    if (typeof segId !== 'string' || !segId) throw new Error('segmentId must be a clip id');
+    return this._dry(dryRun, () => {
+      const c = this.content, { tr, s } = this._find(segId), what = `segment ${segId}`, warnings = [];
+      if (tr.type !== 'video') throw new Error(`${what} is on a ${tr.type} track; only a video clip has sound to detach`);
+      const [key, vm] = findMat(c, s.material_id);
+      if ((typeof s.raw_segment_id === 'string' && s.raw_segment_id) || key === 'drafts' || clipExtras(c, s).some(x => x.key === 'drafts')) throw new Error(`${what} is a compound clip; detach the audio of the clips inside it`);
+      if (!vm || key !== 'videos') throw new Error(`${what} is not a plain video clip (its material is in materials.${key ?? 'nowhere'})`);
+      if (vm.type === 'photo') throw new Error(`${what} is an image; it has no sound`);
+      if (s.reverse === true) throw new Error(`${what} is reversed; detaching the audio of a reversed clip is not supported (the sound would play forwards)`);
+      const t = s.target_timerange, st = s.source_timerange;
+      if (!isPlain(t) || !Number.isSafeInteger(t.start) || !Number.isSafeInteger(t.duration) || !(t.duration > 0) || t.start < 0) throw new Error(`${what} has no valid time range`);
+      if (!Number.isSafeInteger(t.start + t.duration)) throw new Error(`${what} has a time range that is out of range`);
+      // a muted video track would make the detached sound audible: refuse (bit 0 of the track attribute; for the main track also config.video_mute)
+      if (((tr.attribute | 0) & 1) || (c.tracks.indexOf(tr) === 0 && c.config?.video_mute === true)) throw new Error(`${what} is on a muted video track; detaching its sound would make it audible. Unmute the track first (capcut_set_track)`);
+      if (!isPlain(st) || !Number.isSafeInteger(st.start) || !Number.isSafeInteger(st.duration) || !(st.duration > 0)) throw new Error(`${what} has no valid source range`);
+      if (typeof vm.path !== 'string' || !vm.path) throw new Error(`${what} has no media file path`);
+      // does the file have sound? the project's own flag first, then the file
+      if (vm.has_audio === false) throw new Error(`${what} has no audio stream (the project marks its media as silent), so there is no sound to detach`);
+      let probed = null;
+      try { probed = inspectMedia(vm.path); } catch (e) { probed = null; if (vm.has_audio !== true) throw new Error(`cannot tell whether ${what} has sound: its project entry does not say and the file could not be checked (${e.message})`); }
+      if (probed && !probed.hasAudio) throw new Error(`${what} has no audio stream (checked the file), so there is no sound to detach`);
+      if (!probed) warnings.push('the media file could not be checked; the project says the video has sound, so it was detached on that basis');
+      // the sound pieces of the clip
+      const extras = clipExtras(c, s), speedX = extras.find(x => x.key === 'speeds'), fadeX = extras.filter(x => x.key === 'audio_fades');
+      if (fadeX.length > 1) throw new Error(`${what} has ${fadeX.length} fades; remove the extra ones first`);
+      const notCarried = [...new Set(extras.filter(x => /^(beats|audio_effects|sound_channel_mappings|loudnesses|vocal_separations|audio_balances|voice|.*audio.*)/.test(x.key) && x.key !== 'audio_fades' && x.key !== 'speeds').map(x => x.key))];
+      if (notCarried.length) warnings.push(`not carried to the audio clip: ${notCarried.join(', ')}`);
+      const kfs = objs(s.common_keyframes), volKf = kfs.filter(g => g.property_type === 'KFTypeVolume');
+      if (kfs.length > volKf.length) warnings.push('picture keyframes (position, scale ...) stay on the video clip; only volume keyframes go to the audio clip');
+      if (s.volume === 0 && !volKf.length) warnings.push('the video clip was already muted (volume 0); the audio clip plays at the same volume (0), so it is silent too');
+      // an audio clip of the same file and source range already on an audio track
+      const audioMats = new Map(objs(c.materials?.audios).map(m => [m.id, m]));
+      for (const tk of c.tracks) if (tk.type === 'audio') for (const o of tk.segments || []) {
+        const om = audioMats.get(o?.material_id);
+        if (om && om.path === vm.path && o.source_timerange?.start === st.start && o.source_timerange?.duration === st.duration) { warnings.push(`there already is an audio clip of this file with the same source range (${o.id}); the sound may already be detached`); break; }
+      }
+      const tpl = this.templates().audio;
+      if (!tpl) throw new Error('no audio template available; set CAPCUT_TEMPLATE_DRAFT to a draft that contains one');
+      // which track: the first audio track that is free for the whole span, else a new one
+      const a = t.start, b = t.start + t.duration;
+      let ti = c.tracks.findIndex(x => x.type === 'audio' && Array.isArray(x.segments) && !((x.attribute | 0) & 1) && !x.segments.some(o => o?.target_timerange && o.target_timerange.start < b && a < o.target_timerange.start + o.target_timerange.duration));
+      const created = ti < 0;
+      if (created) ti = this.addTrack('audio');
+      const track = c.tracks[ti];
+      // material
+      const mk = idMaker(c);
+      const mat = clone(tpl.mat); mat.id = mk(); mat.type = 'extract_music'; mat.path = vm.path; mat.name = path.basename(vm.path);
+      mat.duration = typeof vm.duration === 'number' && vm.duration > 0 ? vm.duration : (probed?.durationUs ?? st.start + st.duration);
+      for (const k of ['music_id', 'effect_id', 'resource_id', 'source_from']) if (typeof mat[k] === 'string') mat[k] = '';
+      for (const k of ['local_material_id', 'origin_material_id', 'local_id', 'request_id', 'aigc_history_id', 'aigc_item_id']) if (k in mat) mat[k] = '';
+      this._mats('audios').push(mat);
+      // extras: the template's, with the speed material of the video clip in place of its own
+      const refs = [];
+      for (const { k, m } of tpl.refs) {
+        if (k === 'speeds') { if (!speedX) refs.push(addMaterial(c, k, m, mk).id); continue; }
+        refs.push(addMaterial(c, k, m, mk).id);
+      }
+      if (speedX) refs.unshift(copyMaterialTree(c, speedX.id, c, mk).id);
+      else if (!tpl.refs.some(r => r.k === 'speeds')) refs.unshift(addMaterial(c, 'speeds', { type: 'speed', mode: 0, speed: typeof s.speed === 'number' ? s.speed : 1, curve_speed: null }, mk).id);
+      let fadeCopied = false;
+      if (fadeX.length) {
+        const f = fadeX[0].material;
+        if ((f.fade_in_duration || 0) > 0 || (f.fade_out_duration || 0) > 0) {
+          let at = 0; while (at < refs.length && ['speeds', 'placeholder_infos'].includes(findMat(c, refs[at])[0])) at++;
+          refs.splice(at, 0, copyMaterialTree(c, fadeX[0].id, c, mk).id); fadeCopied = true;
+        }
+      }
+      const seg = clone(tpl.seg);
+      seg.id = mk(); seg.material_id = mat.id; seg.extra_material_refs = refs;
+      seg.target_timerange = { start: t.start, duration: t.duration }; seg.source_timerange = { start: st.start, duration: st.duration };
+      seg.speed = typeof s.speed === 'number' ? s.speed : 1; seg.volume = typeof s.volume === 'number' ? s.volume : 1;
+      seg.clip = null; seg.visible = true; seg.group_id = ''; delete seg.reverse;
+      seg.common_keyframes = clone(volKf);
+      freshIdsIn(seg, mk);
+      seg.render_index = this._nextRender(); seg.track_render_index = ti;
+      if (typeof track.attribute === 'number' && 'track_attribute' in seg) seg.track_attribute = track.attribute;
+      track.segments.push(seg);
+      track.segments.sort((x, y) => x.target_timerange.start - y.target_timerange.start);
+      // mute the video clip
+      const wasVolume = s.volume;
+      s.volume = 0;
+      if (volKf.length) s.common_keyframes = kfs.filter(g => g.property_type !== 'KFTypeVolume');
+      this.content.duration = Math.max(this.content.duration || 0, b);
+      return { segmentId: seg.id, videoSegmentId: segId, trackIndex: ti, trackCreated: created, atSec: +(t.start / US).toFixed(6), durSec: +(t.duration / US).toFixed(6),
+        sourceStartSec: +(st.start / US).toFixed(6), speed: seg.speed, volume: seg.volume, videoVolumeWas: wasVolume ?? 1, videoVolume: 0, fadeCopied, volumeKeyframesMoved: volKf.reduce((n, g) => n + objs(g.keyframe_list).length, 0),
+        ...(warnings.length && { warnings }) };
+    });
+  }
   // Fade in / out on a clip that has sound. inUs / outUs: undefined keeps that side, 0 removes it, > 0 sets it.
   // Fades live in an `audio_fade` extra (materials.audio_fades: fade_in_duration / fade_out_duration, microseconds,
   // fade_type 0) in the clip's extra_material_refs. They are measured in TIMELINE time (the clip's target duration),

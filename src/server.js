@@ -110,6 +110,13 @@ s.tool('capcut_copy_segments', 'Copy whole clips with everything they carry (spe
     return edit({ draft: a.toDraft, timeline: a.toTimeline }, 'copy_segments', d => ({ draft: a.toDraft, ...d.copySegmentsFrom(same ? d : read, a.segmentIds, { atUs: sec(a.atSec), toTrackIndex: a.toTrackIndex }) }));
   }));
 
+s.tool('capcut_detach_audio', 'Put the sound of a video clip on an audio track and mute the video clip (CC-027). The new audio clip has the same position, length, source range, speed (a speed curve too), volume and volume keyframes, and the video clip\'s fade is copied. It goes on the first audio track that is free for that whole span, otherwise on a new audio track; it is never put on top of another clip. The video clip keeps its picture and its place (also in a group) and is muted the way CapCut mutes a clip: volume 0; its volume keyframes move to the audio clip. Not carried: beats, audio effects, channel mappings, loudness and vocal separation (a warning names them). Refused with nothing changed: a video without an audio stream (checked in the project and in the file), images, text, stickers, compound clips, reversed clips, clips on other kinds of track. A warning is given when an audio clip of the same file and source range already exists (detached before). The answer gives the new clip as segmentId. The audio material is built like capcut_add_audio builds one (type extract_music, path of the video file); no real CapCut example of a detached clip was available, so this is unconfirmed in CapCut. dryRun: true shows what would happen and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video clip (see capcut_read_timeline)'), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.detachAudio(a.segmentId, { dryRun: true }) };
+    return edit(a, 'detach_audio', d => ({ draft: a.draft, ...d.detachAudio(a.segmentId) }));
+  }));
+
 // Media tools work on every timeline of the project (a material can be used by several), so they take no `timeline`.
 const mediaTimelines = (draft, live) => listTimelines(draft).timelines.filter(t => t.present).map(t => {
   const id = t.id ?? undefined, { d, unsaved } = live ? { d: get(draft, id), unsaved: false } : view(draft, id);

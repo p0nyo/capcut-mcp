@@ -6,7 +6,7 @@ import { setup, media, findSegment, findMaterial, segmentsOf } from './helpers/h
 import { US, blankContent, sampleContent } from './helpers/fixtures.js';
 
 const draft = 'Sample';
-const TOOLS = ['add_audio', 'add_image', 'add_text', 'add_track', 'add_video', 'auto_caption', 'clear_animation', 'clear_keyframes', 'clone_draft', 'close_gaps', 'copy_asset', 'copy_segments', 'delete_segment', 'delete_text_style', 'delete_track', 'discard', 'edit_text', 'export_captions', 'find_missing_media', 'group_segments', 'import_captions', 'insert_gap', 'install_whisper_model', 'list_backups', 'list_drafts', 'list_text_styles', 'list_timelines', 'list_used_assets',
+const TOOLS = ['add_audio', 'add_image', 'add_text', 'add_track', 'add_video', 'auto_caption', 'clear_animation', 'clear_keyframes', 'clone_draft', 'close_gaps', 'copy_asset', 'copy_segments', 'delete_segment', 'delete_text_style', 'delete_track', 'detach_audio', 'discard', 'edit_text', 'export_captions', 'find_missing_media', 'group_segments', 'import_captions', 'insert_gap', 'install_whisper_model', 'list_backups', 'list_drafts', 'list_text_styles', 'list_timelines', 'list_used_assets',
   'move_segment', 'move_track', 'raw_patch', 'read_segment', 'read_timeline', 'relink_media', 'replace_media', 'replace_text', 'restore_backup', 'ripple_delete', 'save', 'save_text_style', 'search_assets', 'set_animation', 'set_canvas', 'set_cover', 'set_fade', 'set_keyframes', 'set_props', 'set_track', 'split_segment', 'style_text', 'transcribe', 'trim_segment', 'undo', 'ungroup_segments', 'validate'];
 
 // after adding clips: everything that was there before is still there, unchanged, and nothing unused was added

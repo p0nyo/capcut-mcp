@@ -194,11 +194,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Compound clips inside compound clips.
   - Done when: An inner edit shows in CapCut, and create then break returns the same timing.
 
-- [ ] **CC-027 · Detach audio** · Size M · Evidence B · Needs CC-004
+- [~] **CC-027 · Detach audio** · Size M · Evidence B · Needs CC-004
   - Tool: `detach_audio(draft, segmentId)`
   - Scope: Put a video clip's sound on an audio track with the same timing and speed, and mute the video.
   - Out of scope: Separating vocals (CC-108).
   - Done when: It sounds the same and stays in sync. A silent video gives an error.
+  - Result: Built and reviewed (1 review, fixes tested). `detach_audio(draft, segmentId)` copies timing, source range, speed (curve too), volume, volume keyframes and fade onto an audio track (first unmuted free one, else a new one); the video gets volume 0 (how CapCut mutes). Refused: no audio stream, images/text/audio/compound, reversed, clip on a muted video track. Audio material is built like add_audio (extract_music, video path), Evidence B since no real example exists. Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-028 · Freeze frame** · Size S · Evidence A · Needs CC-022
   - Tool: `freeze_frame(draft, segmentId, atSec, durSec)`
