@@ -21,6 +21,7 @@ import { splitHsl, showHsl, hslName, hslValues, findHslSource, buildHsl, hslInde
 import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMaterial, buildTrack, buildSegment } from './effects.js';
 import { STICKER_RENDER_BASE, buildStickerMaterial, buildStickerSegment } from './stickers.js';
 import { SHAPES, SHAPE_NAMES, shapeKind, checkSize, resizeShape, styleShape, buildShapeMaterial, describeShape } from './shapes.js';
+import { cloneReason, atDefaults, withSettings, showParams, buildVoiceMaterial } from './voicefx.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -683,6 +684,12 @@ function ownText(content, loc, fresh) {
 // can a texture fill / effect style of a text effect be read from this style?
 const effectFill = st => (st.fill?.content?.render_type === 'texture' ? clone(st.fill) : null);
 
+// where CapCut lists a voice effect among a clip's extras (one real sample): before beats, channel mapping and vocal separation
+function voiceRefAt(content, refs) {
+  const at = refs.findIndex(id => ['beats', 'sound_channel_mappings', 'vocal_separations'].includes(findMat(content, id)[0]));
+  return at < 0 ? refs.length : at;
+}
+
 // Copy asset `assetId` (used by clip `fromSeg` of `src`) to clip `toSeg` of `dst`, with fresh ids. `src` and `dst` are parsed
 // contents (the same one is fine); `src` is only read. Returns what happened.
 export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared } = {}) {
@@ -694,7 +701,7 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared
   if (a.type === 'sticker' && !a.main) throw new Error(`this sticker is ${STICKER_NOTE}`);
   if (a.whole) throw new Error('this is a whole effect-track clip; copying clips is not supported yet');
   const label = ASSET_LABEL[a.type], srcTrack = src.tracks[from.ti].type, dstTrack = dst.tracks[to.ti].type, need = ASSET_NEEDS[a.type] || srcTrack;
-  if (dstTrack !== need) throw new Error(`cannot put ${an(label)} on ${an(dstTrack)} clip (${to.seg.id}): it needs ${an(need)} clip`);
+  if (dstTrack !== need && a.key !== 'audio_effects') throw new Error(`cannot put ${an(label)} on ${an(dstTrack)} clip (${to.seg.id}): it needs ${an(need)} clip`);
   const dstMain = findMat(dst, to.seg.material_id);
   if ((a.type === 'text_effect' || a.type === 'text_style') && dstMain[0] !== 'texts') throw new Error(`cannot put a ${label} on ${to.seg.id}: it has no text material`);
   if (a.type === 'shape' && dstMain[0] !== 'shapes') throw new Error(`cannot put a shape on ${to.seg.id}: its main material is not a shape`);
@@ -730,7 +737,12 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared
   }
 
   // an extra (text effect, blend mode, effect): replace the clip's one of the same slot, or add
-  const slot = m => m.type === srcM.type && (srcM.type === 'video_effect' || srcM.type === 'audio_effect' ? m.effect_id === srcM.effect_id : true);
+  if (a.key === 'audio_effects') {   // CC-103: only a clip with sound, one voice effect per clip, and no cloned or imitated voices
+    const why = cloneReason(srcM);
+    if (why) throw new Error(`the voice effect "${effectLabel(srcM)}" is refused: ${why}`);
+    if (dstTrack !== 'audio' && (dstMain[0] !== 'videos' || dstMain[1].type === 'photo' || dstMain[1].has_audio === false)) throw new Error(`cannot put a voice effect on ${to.seg.id}: it has no sound`);
+  }
+  const slot = m => m.type === srcM.type && (srcM.type === 'video_effect' ? m.effect_id === srcM.effect_id : true);
   const uses = (Array.isArray(from.seg.extra_material_refs) ? from.seg.extra_material_refs : []).filter(x => x === assetId).length || 1;
   const list = refList(to.seg);
   let at = -1;
@@ -742,6 +754,7 @@ export function copyAsset(src, fromSeg, assetId, dst, toSeg, { fresh, mk: shared
   }
   const tree = copyMaterialTree(src, assetId, dst, mk);
   const target = refList(to.seg);
+  if (at < 0 && a.key === 'audio_effects') at = voiceRefAt(dst, target);
   target.splice(at < 0 || at > target.length ? target.length : at, 0, ...Array(uses).fill(tree.id));
   if (a.type === 'text_effect') {   // the text itself carries the effect too
     const sm = findMat(src, from.seg.material_id)[1], tm = ownText(dst, to, fresh), tc = parseJson(tm.content);
@@ -937,6 +950,7 @@ function describeExtra({ id, key, material: m }, cap = 200) {
     // falls through
     case 'video_effects': return { kind: 'effect', ...base, name: nm, ...(m.value !== undefined && { value: m.value }),
       ...(objs(m.adjust_params).length && { params: objs(m.adjust_params).slice(0, 10).map(p => prune({ name: short(p.name, cap), value: p.value })) }) };
+    case 'audio_effects': return { kind: 'voice_effect', ...base, name: nm, ...showParams(m.audio_adjust_params) };
     case 'filters': return { kind: 'filter', ...base, name: nm, strength: filterStrength(m) };
     case 'chromas': return { kind: 'chroma_key', ...base, name: nm, settings: scalars(m, [], 12) };
     case 'masks': case 'common_mask': return { kind: 'mask', ...base, name: nm, settings: { ...(m.resource_type && { resource_type: m.resource_type }), ...scalars(isPlain(m.config) ? m.config : {}, [], 8) } };
@@ -964,6 +978,7 @@ function briefExtra(e, x) {
     case 'effect': return `effect: ${e.name || e.type || '?'}`;
     case 'adjust': return `adjust: ${e.name} ${e.value}`;
     case 'hsl': return e.band ? `hsl: ${e.band} ${e.hue}/${e.saturation}/${e.lightness}` : 'hsl';
+    case 'voice_effect': return `voice_effect: ${e.name || '?'}${e.strength !== null && e.strength !== undefined ? ' ' + e.strength : ''}`;
     case 'filter': return `filter: ${e.name || '?'}${e.strength !== null && e.strength !== undefined ? ' ' + e.strength : ''}`;
     case 'mask': return `mask: ${e.name || e.type || '?'}`;
     case 'unknown': return `unknown: ${short(k, 60)}/${short(typeof e.type === 'string' ? e.type : '?', 60)}`;
@@ -3232,7 +3247,7 @@ export class CapCutDraft {
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.stickers || []), ...(c.materials?.shapes || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial), ...(c.materials?.material_animations || [])].map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.audio_effects || []), ...(c.materials?.stickers || []), ...(c.materials?.shapes || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial), ...(c.materials?.material_animations || [])].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -3577,6 +3592,69 @@ export class CapCutDraft {
       const r = removeExtra(c, s, m.id);
       if (!r.removed) throw new Error(`the filter ${m.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
       return { removed: m.id, segmentId, materialDeleted: r.deleted };
+    });
+  }
+  // ---------- voice effects (CC-103) ----------
+  // Layout and what is UNVERIFIED: see src/voicefx.js. At most one per clip. `asset` is { resourceId, name, path, params, template? }
+  // (the tool resolves it); strength and params are on the 0..100 scale of the UI.
+  _voiceClip(segId) {
+    const { tr, s } = this._find(segId), [key, m] = findMat(this.content, s.material_id), warnings = [];
+    if (tr.type === 'audio' && key === 'audios') return { s, video: false, warnings };
+    if (tr.type !== 'video' || key !== 'videos' || m.type === 'photo') throw new Error(`clip ${segId} is not an audio clip or a video clip; a voice effect needs a clip with sound`);
+    if (m.has_audio === false) throw new Error(`clip ${segId} has no sound (the project marks its media as silent), so a voice effect would do nothing`);
+    if (m.has_audio !== true) {
+      let probed = null;
+      try { probed = inspectMedia(m.path); } catch { warnings.push('the media file could not be checked; whether this video has sound is not known'); }
+      if (probed && !probed.hasAudio) throw new Error(`clip ${segId} has no sound (checked the file), so a voice effect would do nothing`);
+    }
+    return { s, video: true, warnings };
+  }
+  setVoiceEffect({ segmentId, asset, strength, params, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, { s, video, warnings } = this._voiceClip(segmentId);
+      if (asset != null && (!isPlain(asset) || !asset.resourceId || !asset.name || !asset.path)) throw new Error('the voice effect is not fully known (name, resource id and folder are needed); it is not invented');
+      const list = this.clipExtras(segmentId, 'audio_effects');
+      if (list.length > 1) throw new Error(`clip ${segmentId} lists ${list.length} voice effects; this tool handles one per clip, so nothing changed (capcut_remove_voice_effect takes all of them off)`);
+      const old = list[0], settings = { strength, params };
+      const asked = (strength !== undefined && strength !== null) || Object.keys(params || {}).length > 0;
+      warnings.push('UNVERIFIED in CapCut: how it sounds, and that the sliders\' 0 to 100 matches the stored range');
+      if (video) warnings.push('UNVERIFIED: no real project holds a voice effect on a video clip; the audio clip layout is used');
+      const done = (id, m, extra) => ({ segmentId, voiceEffectId: id, name: m.name, ...showParams(m.audio_adjust_params), ...extra, warnings });
+      if (old && (!asset || asset.resourceId === old.material.resource_id)) {
+        const why = cloneReason(old.material);
+        if (why) throw new Error(`the voice effect "${old.material.name}" is refused: ${why}; it can only be removed`);
+        if (!asked) throw new Error(`clip ${segmentId} already has the voice effect "${old.material.name}"; nothing to change (give strength or params)`);
+        const next = withSettings(old.material.audio_adjust_params, settings, `"${old.material.name}"`);
+        const r = replaceExtra(c, s, old.id, x => { x.audio_adjust_params = next; });
+        if (r.copied) warnings.push('the voice effect was shared with another clip, so this clip got its own copy');
+        return done(r.id, r.material, { updated: true });
+      }
+      if (!asset) throw new Error(`clip ${segmentId} has no voice effect; give asset to add one`);
+      const next = withSettings(atDefaults(asset.params), settings, `"${asset.name}"`);
+      let replaced;
+      if (old) {
+        const r = removeExtra(c, s, old.id);
+        if (!r.removed) throw new Error(`the voice effect ${old.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
+        replaced = old.material.name;
+        warnings.push(`a clip holds one voice effect, so "${replaced}" was replaced`);
+      }
+      if (!asset.template) warnings.push('UNVERIFIED: a new voice effect is filed under "Voice filters" like the one real sample, whatever its own category');
+      const r = attachExtra(c, s, 'audio_effects', buildVoiceMaterial(asset, next));
+      const refs = s.extra_material_refs; refs.pop();
+      refs.splice(voiceRefAt(c, refs), 0, r.id);
+      return done(r.id, r.material, replaced !== undefined && { replaced });
+    });
+  }
+  removeVoiceEffect({ segmentId, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, { s } = this._find(segmentId), list = this.clipExtras(segmentId, 'audio_effects');
+      if (!list.length) throw new Error(`clip ${segmentId} has no voice effect`);
+      const removed = list.map(x => {
+        const r = removeExtra(c, s, x.id);
+        if (!r.removed) throw new Error(`the voice effect ${x.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
+        return { voiceEffectId: x.id, name: x.material.name, materialDeleted: r.deleted };
+      });
+      return { segmentId, removed };
     });
   }
   // ---------- ripple editing ----------
@@ -3947,6 +4025,22 @@ export class CapCutDraft {
       let end = 0; for (const tr of c.tracks || []) if (tr.type !== 'effect' && tr.type !== 'filter') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
       for (const tr of c.tracks || []) if (tr.type === 'effect') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange) && end > 0 && sg.target_timerange.start + sg.target_timerange.duration > end) warnings.push(`effect clip ${sg.id} ends at ${(sg.target_timerange.start + sg.target_timerange.duration) / US}s, after the last clip (${end / US}s)`);
       for (const id of fx.keys()) if (!used.has(id)) warnings.push(`effect ${id} (${short(fx.get(id).name, 60)}) is used by no clip`);
+    }
+    {   // voice effects (CC-103): used, on a clip with sound, one per clip, sliders inside their range
+      const fx = new Map((c.materials?.audio_effects || []).filter(isPlain).map(m => [m.id, m])), used = new Set();
+      for (const tr of c.tracks || []) for (const sg of tr.segments || []) {
+        if (!isPlain(sg)) continue;
+        const mine = new Set((Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []).filter(r => fx.has(r)));
+        if (!mine.size) continue;
+        for (const r of mine) used.add(r);
+        if (mine.size > 1) warnings.push(`segment ${sg.id} lists ${mine.size} voice effects; this tool handles one per clip`);
+        const [key, m] = findMat(c, sg.material_id);
+        if (tr.type !== 'audio' && !(tr.type === 'video' && key === 'videos' && m.type !== 'photo' && m.has_audio !== false)) warnings.push(`segment ${sg.id} has a voice effect but no sound`);
+      }
+      for (const [id, m] of fx) {
+        if (!used.has(id)) warnings.push(`voice effect ${id} (${short(m.name, 60)}) is used by no clip`);
+        for (const p of objs(m.audio_adjust_params)) if (!(typeof p.value === 'number' && p.value >= (p.min_value ?? 0) && p.value <= (p.max_value ?? 1))) warnings.push(`voice effect ${id} (${short(m.name, 60)}) has ${short(p.name, 60)} ${JSON.stringify(p.value)}, outside its range`);
+      }
     }
     {   // filters (CC-064): a filter clip needs its filter, a filter needs a user, strength is 0..1 in the file, a filter clip stays inside the clips, no overlap on one track
       const fl = new Map((c.materials?.filters || []).filter(isPlain).map(m => [m.id, m])), used = new Set();
