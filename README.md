@@ -1,10 +1,12 @@
 # capcut-mcp
 
-An MCP server that lets Claude **read and edit CapCut desktop draft projects** â€” add/move/trim/split clips, text, audio, images; set transforms; validate; save. It works by cloning real segment/material templates out of an existing draft (the only reliable way to produce valid CapCut JSON), and it saves atomically with a backup and a validation pass.
+An MCP server that lets Claude edit **CapCut desktop** projects. Describe the edit, and Claude changes the project file: cuts and timing, tracks, text and captions, speed, picture and colour, effects and filters, and media management. It backs up before saving, validates the result, and refuses to save while CapCut is running.
 
-> **Free & open source (MIT).** Built by [James Aldrin Boncales](https://jmsldrn.com) for editors who want Claude to drive CapCut for them.
+This project is built on top of [JmsLdrn's capcut-mcp](https://github.com/JmsLdrn/capcut-mcp) by James Aldrin Boncales, which provides the foundation: reading and editing drafts by cloning real CapCut templates. This version adds many more editing features and macOS support.
+
+> **Free and open source (MIT).** See [LICENSE](LICENSE).
 >
-> **Not affiliated with CapCut or ByteDance.** CapCut's draft format is proprietary and undocumented; this tool reads/writes it defensively (clone-from-template, backups, validation), but a CapCut update can shift the schema. **Keep the backups it makes.**
+> **Not affiliated with CapCut or ByteDance.** CapCut's project format is private and undocumented, so a CapCut update can break things. Some features are not yet confirmed inside CapCut (see [CHECKS.md](CHECKS.md)). **Keep the backups it makes.**
 
 ## Requirements
 - **Node 18+**
@@ -18,7 +20,7 @@ An MCP server that lets Claude **read and edit CapCut desktop draft projects** â
 
 ## Install
 ```bash
-git clone https://github.com/JmsLdrn/capcut-mcp
+git clone https://github.com/p0nyo/capcut-mcp
 cd capcut-mcp
 npm install
 ```
