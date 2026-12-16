@@ -205,13 +205,6 @@ for (const style of ['mac', 'windows']) describe(`stickers: ${style} project`, {
     assert.deepEqual(w.disk('Target'), disk);
   });
 
-  test('a shape clip on a sticker track takes no keyframes', async t => {
-    const w = await world(t, { style, content: c => Object.assign(c, assetContent(media)) });
-    const before = await read(w);
-    await w.refuses('set_keyframes', { draft, segmentId: 'SEG-SHAPE', property: 'positionX', points: [{ timeSec: 0, value: 0 }] }, /video track only/);
-    assert.deepEqual(await read(w), before);
-  });
-
   test('a name two stickers of the project share is refused', async t => {
     const w = await world(t, { style, content: c => {
       c.materials.stickers = ['901', '902'].map(id => ({ id: `MAT-${id}`, type: 'sticker', name: 'Same Name', resource_id: id, path: `/made/up/${id}` }));

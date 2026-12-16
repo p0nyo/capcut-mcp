@@ -478,11 +478,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: A still and an animated sticker both show in CapCut.
   - Result: Built and reviewed (1 review, approved; minor fixes tested). `capcut_add_sticker` adds a sticker the project already has, or a downloaded catalogue one, on a sticker track; the existing move, trim, split, keyframe, delete and copy tools work on it. Pro stickers are flagged. No real project holds a sticker and none is downloaded here, so the material fields and download folder are UNVERIFIED. Awaiting Treyson's check.
 
-- [ ] **CC-092 · Shapes** · Size M · Evidence A · Needs CC-004
+- [~] **CC-092 · Shapes** · Size M · Evidence A · Needs CC-004
   - Tool: `add_shape(draft, shape, size, fill, border, shadow, atSec, durSec)`
   - Scope: Rectangles first (a sample exists), then other shapes as samples allow. Edit fill, border and shadow.
   - Out of scope: Freehand drawing.
   - Done when: A rectangle with fill and border matches the requested size and colour.
+  - Result: Built and reviewed (1 review; 2 blockers fixed and tested, not re-reviewed). `capcut_add_shape` and `capcut_edit_shape` for rectangle, ellipse and arrow (the ones with real samples): size in canvas pixels, solid fill, border and shadow. Shape clips can be moved, split, deleted, copied and keyframed. UNVERIFIED in CapCut: how shapes render, the size unit, border and shadow scales, the shadow flag (may be round corners), no fill and partial opacity, arrow direction. Awaiting Treyson's check.
 
 ## 6. Audio
 
