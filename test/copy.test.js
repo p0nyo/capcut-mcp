@@ -145,12 +145,11 @@ for (const style of ['mac', 'windows']) describe(`copy_segments: ${style} projec
     assert.equal((await w.call('validate', { draft })).ok, true);
   });
 
-  test('every kind of clip with its extras: text effect pair, shape, effect clip data; sticker and compound clips are refused', async t => {
+  test('every kind of clip with its extras: text effect pair, shape, effect clip data', async t => {
     const w = await setup(t, { style });
     const c0 = assetContent(media);
     w.add(draft, c0);
     const before = w.content();
-    await w.refuses('copy_segments', { fromDraft: draft, toDraft: draft, segmentIds: ['SEG-STICKER'] }, /materials\.stickers.*not verified/);
     const r = await copy(w, { segmentIds: ['SEG-TEXT', 'SEG-VIDEO', 'SEG-SHAPE', 'SEG-SOUND'], atSec: 40 });
     const c = await w.save();
     const maps = r.copied.map(x => assertTwin(before, c, x.from, x.to));

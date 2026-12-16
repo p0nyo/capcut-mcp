@@ -471,11 +471,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Highlights follow the speech with no flicker between words.
   - Result: Built and reviewed (2 reviews, fixes tested). `capcut_auto_caption` mode "word" or "highlight", with a `highlight` colour/style option (default yellow). One text clip per word, no gaps within a line. Silence at the start and long pauses are now cut before speech recognition, for every caption mode and `transcribe`. Word timing comes from whisper and can still be off (up to about 1 s in halting speech). Only English tried. UNVERIFIED in CapCut: how the highlight renders. Awaiting Treyson's check.
 
-- [ ] **CC-091 · Stickers** · Size M · Evidence B · Needs CC-010
+- [~] **CC-091 · Stickers** · Size M · Evidence B · Needs CC-010
   - Tool: `add_sticker(draft, asset, atSec, durSec, x, y, scale)`
   - Scope: Add CapCut stickers, and reuse the existing tools to move or resize them.
   - Out of scope: AI stickers. Own images already work with `add_image`.
   - Done when: A still and an animated sticker both show in CapCut.
+  - Result: Built and reviewed (1 review, approved; minor fixes tested). `capcut_add_sticker` adds a sticker the project already has, or a downloaded catalogue one, on a sticker track; the existing move, trim, split, keyframe, delete and copy tools work on it. Pro stickers are flagged. No real project holds a sticker and none is downloaded here, so the material fields and download folder are UNVERIFIED. Awaiting Treyson's check.
 
 - [ ] **CC-092 · Shapes** · Size M · Evidence A · Needs CC-004
   - Tool: `add_shape(draft, shape, size, fill, border, shadow, atSec, durSec)`

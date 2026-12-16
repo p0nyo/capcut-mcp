@@ -99,3 +99,5 @@ Changes that are built and tested but need Treyson to look or listen. Tick what'
 - [ ] **CC-085 · Text animations.** First download one text In, Out and Loop animation in CapCut. Clone a project as `mcp-check-textanim` (CapCut closed). Give one text an in and an out, another a loop, with `set_animation`. Open in CapCut: does each play, does the loop run until the clip ends, and do the panel settings match?
 
 - [ ] **CC-090 · Word-by-word captions.** Clone a project with English speech as `mcp-check-wordcaptions` (CapCut closed). Run `auto_caption` with mode "highlight" on one clip and mode "word" on another. Play in CapCut: does the highlight follow the voice (also after a pause), is there any flicker between words, and is the right word highlighted?
+
+- [ ] **CC-091 · Stickers.** In CapCut, add one still and one animated sticker to a test project and save it (the first real sample to compare the format with). Then clone another project as `mcp-check-stickers` (CapCut closed) and add the same two with `add_sticker`. Open in CapCut: do both show at the right time, place and size, and does the animated one move?
