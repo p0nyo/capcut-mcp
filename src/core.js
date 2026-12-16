@@ -1254,6 +1254,138 @@ export class CapCutDraft {
     return this.content.tracks[this.addTrack(type)];
   }
 
+  // ---------- track controls (CC-023) ----------
+  // What real CapCut projects show (38 files, about 35 distinct timelines, about 620 tracks; mirrored copies counted twice, so counts are approximate):
+  //  - name: a track has `name` and `is_default_name`. 616 tracks are unnamed (name "" and is_default_name true), 10 carry a
+  //    name (non-empty, is_default_name false); those 10 are audio, text and video tracks, never the first (main) track.
+  //  - the first track (index 0) is a video track with flag 0 in every surveyed timeline (38 files), also when it is empty (5 of them). Every
+  //    other video track (117 of them) has flag 2, every other kind of track has flag 0. So index 0 is "the main track".
+  //  - layers: in the 33 timelines with render_index_track_mode_on = true, every clip's track_render_index equals the index
+  //    of its track in `tracks`, always. render_index does NOT follow track order there (video clips on overlapping tracks:
+  //    338 with the lower track's number smaller, 85 larger; text 88 smaller, 601 larger, 1108 equal), so layer order is the
+  //    track order and render_index stays as it is. In the 5 older timelines (flag false) render_index was the layer; no
+  //    rule for rewriting it was observed, so move_track refuses those.
+  //  - attribute (0, 1, 2, 5) is copied into every clip as `track_attribute` (2111 of 2111 equal). MUTE of the main track: the
+  //    project-level config.video_mute equals bit 0 of the main track's attribute in every timeline that has the setting
+  //    (38 of 38 files: true with attribute 1 or 5 in 19, false with 0 or 2 in 19). So `muted` is written on the main track only
+  //    (bit 0 of attribute, each clip's track_attribute, config.video_mute; other bits kept). On other tracks bit 0 is only
+  //    inferred from a handful of tracks (audio attribute 1 clips still have volume), so `muted` there is refused. Which bit is
+  //    LOCK or HIDE is not shown by any project (CapCut's program text names track_locked and track_hide but no values), so
+  //    those are refused until a sample exists (CC-007). Deleting a track does not depend on those bits, so non-main tracks of
+  //    any attribute can be deleted.
+  //  - group_container.groups[].group_members name clip ids; a clip in a group is refused (ungroup first).
+  _trackAt(i) {
+    const t = this.content.tracks;
+    if (!Number.isInteger(i) || i < 0 || i >= t.length || !isPlain(t[i])) throw new Error(`no track at index ${i} (the timeline has ${t.length} tracks, numbered from 0)`);
+    return t[i];
+  }
+  // every clip of the tracks from..to (inclusive) must carry the track's own index as track_render_index, or the layer rule is not understood
+  _checkLayerIndexes(from, to) {
+    for (let i = from; i <= to; i++) for (const s of this.content.tracks[i].segments || []) if (isPlain(s) && s.track_render_index !== undefined && s.track_render_index !== i) throw new Error(`clip ${s.id} on track ${i} has track_render_index ${s.track_render_index}; real projects keep it equal to the track's index, so the layer order of this timeline is not understood and tracks are not reordered or removed here`);
+  }
+  _renumberTracks(from) {
+    this.content.tracks.forEach((t, i) => { if (i >= from) for (const s of t.segments || []) if (isPlain(s) && typeof s.track_render_index === 'number') s.track_render_index = i; });
+  }
+  // rename a track and/or mute the main track. locked / hidden (and muted on other tracks) are refused: no real project shows those bits
+  setTrack(trackIndex, { name, locked, hidden, muted } = {}) {
+    const refused = Object.entries({ locked, hidden }).filter(([, v]) => v !== undefined).map(([k]) => k);
+    if (refused.length) throw new Error(`${refused.join(', ')} cannot be set yet: no real project shows which bit of a track's attribute means lock or hide (values seen: 0, 1, 2, 5), so writing one would be a guess. A sample made in CapCut is needed first (CC-007). Nothing was changed`);
+    if (muted !== undefined && typeof muted !== 'boolean') throw new Error('muted must be true or false');
+    if (name === undefined && muted === undefined) throw new Error('nothing to set: give a name or muted');
+    if (muted !== undefined) {
+      const t0 = this._trackAt(trackIndex);
+      if (!(trackIndex === 0 && t0.type === 'video')) throw new Error('muted can only be set on the main track (index 0): bit 0 of the attribute is the mute switch there (it matches config.video_mute in every real project), but on other tracks it is only inferred; a sample made in CapCut is needed (CC-007). Nothing was changed');
+      if (t0.attribute !== undefined && !Number.isInteger(t0.attribute)) throw new Error('the main track has an attribute that is not a whole number; not changed');
+    }
+    if (name !== undefined) {
+      if (typeof name !== 'string') throw new Error('name must be text');
+      if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error('name cannot contain control characters or line breaks');
+      if (name.length > 100) throw new Error('name is longer than 100 characters');
+      const t1 = this._trackAt(trackIndex);
+      if (trackIndex === 0 && t1.type === 'video') throw new Error('the main track (index 0) is not renamed: no real project has a named main track');
+    }
+    const tr = this._trackAt(trackIndex);
+    const out = { trackIndex, type: tr.type };
+    let changed = false;
+    if (muted !== undefined) {
+      const was = tr.attribute ?? 0, now = muted ? (was | 1) : (was & ~1);
+      if (now !== was || tr.attribute === undefined) { tr.attribute = now; changed = changed || now !== was; }
+      for (const s of tr.segments || []) if (isPlain(s) && s.track_attribute !== undefined && s.track_attribute !== now) { s.track_attribute = now; changed = true; }
+      if (isPlain(this.content.config) && this.content.config.video_mute !== muted) { this.content.config.video_mute = muted; changed = true; }
+      out.muted = (tr.attribute & 1) === 1;
+    }
+    if (name === undefined) return { ...out, changed };
+    if (trackIndex === 0 && tr.type === 'video') throw new Error('the main track (index 0) is not renamed: no real project has a named main track');
+    const next = name.trim();
+    const before = { name: tr.name ?? '', isDefaultName: tr.is_default_name };
+    if (next === '') { tr.name = ''; tr.is_default_name = true; } else { tr.name = next; tr.is_default_name = false; }   // an empty name is how CapCut stores "not renamed"
+    return { ...out, name: tr.name, isDefaultName: tr.is_default_name, changed: changed || before.name !== tr.name || before.isDefaultName !== tr.is_default_name };
+  }
+  // put a track at another place in the list (toIndex = its index afterwards); the layer order follows because track_render_index does
+  moveTrack(trackIndex, toIndex) {
+    const c = this.content, n = c.tracks.length;
+    const tr = this._trackAt(trackIndex);
+    if (!Number.isInteger(toIndex) || toIndex < 0 || toIndex >= n) throw new Error(`toIndex must be a whole number from 0 to ${n - 1}`);
+    if (trackIndex === toIndex) return { trackIndex, toIndex, type: tr.type, changed: false };
+    if (c.render_index_track_mode_on !== true) throw new Error('this timeline is not in "render index track" mode (render_index_track_mode_on is not true); there the layer order lives in render_index and no real example shows how to rewrite it, so tracks are not reordered');
+    if (c.tracks[0]?.type !== 'video') throw new Error('the first track is not a video track; real projects always start with the main video track, so this layout is not understood and tracks are not reordered');
+    if (trackIndex === 0) throw new Error('the main track (index 0) stays first: every real project starts with it');
+    if (toIndex === 0) throw new Error('nothing goes before the main track (index 0): every real project starts with it; use toIndex 1 or more');
+    const lo = Math.min(trackIndex, toIndex), hi = Math.max(trackIndex, toIndex);
+    this._checkLayerIndexes(lo, hi);
+    c.tracks.splice(toIndex, 0, ...c.tracks.splice(trackIndex, 1));
+    this._renumberTracks(lo);
+    return { trackIndex, toIndex, type: tr.type, changed: true, order: c.tracks.map((t, i) => ({ index: i, type: t.type, name: t.name })) };
+  }
+  // remove a track. With clips it needs confirm: true; then the clips and the materials only they used go too
+  deleteTrack(trackIndex, { confirm = false } = {}) {
+    const c = this.content, tr = this._trackAt(trackIndex);
+    if (trackIndex === c.tracks.findIndex(t => t?.type === 'video')) throw new Error(`track ${trackIndex} is the main (first video) track; every real project has one, also an empty one, so it is not deleted`);
+    if (![0, 2].includes(tr.flag ?? 0)) throw new Error(`track ${trackIndex} has flag ${tr.flag}, which no real project shows; not deleted`);
+    if (!Array.isArray(tr.segments)) throw new Error(`track ${trackIndex} has no clip list; not deleted`);
+    const clips = tr.segments;
+    if (clips.length && confirm !== true) throw new Error(`track ${trackIndex} (${tr.type}) holds ${clips.length} clip(s): ${clips.slice(0, 10).map(s => s?.id).join(', ')}${clips.length > 10 ? ', ...' : ''}. Nothing was deleted; pass confirm: true to delete the track with its clips and the materials only they use`);
+    this._checkLayerIndexes(trackIndex + 1, c.tracks.length - 1);
+    const defs = materialDefs(c), drafts = new Set((c.materials?.drafts || []).map(d => d?.id));
+    const segIds = new Set(), cand = new Set();
+    for (const s of clips) {
+      if (!isPlain(s)) throw new Error(`track ${trackIndex} holds something that is not a clip; not deleted`);
+      segIds.add(s.id);
+      if ((typeof s.raw_segment_id === 'string' && s.raw_segment_id) || drafts.has(s.material_id) || refList(s).some(id => drafts.has(id))) throw new Error(`clip ${s.id} is a compound clip; compound clips are not deleted here`);
+      walkStrings(s, [], v => { if (defs.has(v) && v !== s.id) cand.add(v); });
+    }
+    const trackId = tr.id;
+    c.tracks.splice(trackIndex, 1);
+    const named = scanRefs(c, new Set([...segIds, ...(typeof trackId === 'string' ? [trackId] : [])]));
+    for (const [id, refs] of named) throw new Error(`${segIds.has(id) ? `clip ${id}` : `track ${id}`} is still named by ${refs[0].path} (a group, link or similar); undo that first. Nothing was deleted`);
+    // the materials only these clips used: everything a clip names, minus whatever a surviving clip or other field still names
+    // (a copy embedded inside a doomed material does not count; a text effect stored twice goes in full)
+    const D = new Set(cand);
+    for (let grew = true; grew;) {   // a doomed material may name more materials
+      grew = false;
+      for (const id of [...D]) for (const d of defs.get(id) || []) {
+        const live = c.materials[d.key]?.[d.index];
+        walkStrings(live, [], v => { if (v !== id && defs.has(v) && !D.has(v)) { D.add(v); grew = true; } });
+      }
+    }
+    for (let changed = true; changed;) {
+      changed = false;
+      const refs = scanRefs(c, D);
+      for (const id of [...D]) {
+        const blocked = (refs.get(id) || []).some(r => !(r.at[0] === 'materials' && r.at.length > 3 && D.has(c.materials[r.at[1]]?.[r.at[2]]?.id)));
+        if (blocked) { D.delete(id); changed = true; }
+      }
+    }
+    const removed = {};
+    for (const key of Object.keys(c.materials || {})) {
+      const arr = c.materials[key]; if (!Array.isArray(arr)) continue;
+      for (let i = arr.length - 1; i >= 0; i--) if (arr[i] && D.has(arr[i].id)) { arr.splice(i, 1); removed[key] = (removed[key] || 0) + 1; }
+    }
+    this._renumberTracks(trackIndex);
+    this._recalcDuration();
+    return { deleted: { trackIndex, type: tr.type, name: tr.name ?? '' }, clipsRemoved: [...segIds], materialsRemoved: removed, materialsKept: cand.size - D.size, tracksLeft: c.tracks.length };
+  }
+
   // ---------- add media (video/image/audio) ----------
   _addMedia(kind, file, opts) {
     if (!fs.existsSync(file)) throw new Error(`file not found: ${file}`);

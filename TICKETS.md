@@ -168,11 +168,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Only the chosen clip changes, and a file that is too short gives an error.
   - Result: Built and reviewed (2 reviews; the second found only test and README gaps, since fixed with mutation checks). New material cloned for the chosen clip only; old one removed only when unreferenced (self-references handled). No cross-type swaps (video, image, audio). File must cover source start + length x speed (50 ms leeway). Silent file refused only when real fades, effects or sound settings would break. Stale cut-out, stabilization, freeze and separated sound reset with a warning. Real sweep: 741 of 744 clips replaced, 0 orphans, undo exact. Not yet opened in CapCut. Awaiting Treyson's check.
 
-- [ ] **CC-023 · Track controls** · Size M · Evidence A · Needs CC-002
+- [~] **CC-023 · Track controls** · Size M · Evidence A · Needs CC-002
   - Tool: `set_track(draft, trackIndex, name, locked, hidden, muted)`, `move_track`, `delete_track`
   - Scope: Rename, lock, hide, mute, reorder and delete tracks, fixing layer order.
   - Out of scope: Deleting a track that still has clips, unless confirmed in the call.
   - Done when: Order and states match in CapCut.
+  - Result: Built and reviewed (2 reviews, approved). Shipped: rename (`name`), `move_track` (layer order = track order via track_render_index; main track fixed at 0), `delete_track` (needs confirm for tracks with clips; removes their unshared materials and extras; compound clips refused), and `muted` on the MAIN track only (attribute bit 0, clip track_attribute and config.video_mute, all matching in every real timeline). Refused until a CC-007 sample exists: `locked`, `hidden`, and muted on other tracks. Real sweep: 8886 moves, 343 deletes, undo exact, no orphans. Not yet opened in CapCut. Awaiting Treyson's check.
 
 - [ ] **CC-024 · Group and link** · Size S · Evidence A · Needs CC-002
   - Tool: `group_segments`, `ungroup_segments`

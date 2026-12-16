@@ -336,6 +336,18 @@ s.tool('capcut_add_track', 'Add a new track (video | audio | text | sticker).',
   { draft: z.string(), ...tlArg, type: z.enum(['video', 'audio', 'text', 'sticker']).optional(), name: z.string().optional() },
   wrap(async (a) => ({ trackIndex: edit(a, 'add_track', d => d.addTrack(a.type || 'video', a.name)) })));
 
+s.tool('capcut_set_track', 'Rename a track (name; an empty name restores the default) and/or mute the MAIN track (index 0): muted sets bit 0 of its attribute, the track_attribute of each clip and config.video_mute, keeping the other bits. locked, hidden, and muted on other tracks are refused for now: no real project shows how CapCut stores them (needs a sample, CC-007), so nothing is guessed. The main track is not renamed. Track numbers are positions in the tracks list of capcut_read_timeline.',
+  { draft: z.string(), ...tlArg, trackIndex: z.number().int().min(0), name: z.string().optional(), locked: z.boolean().optional(), hidden: z.boolean().optional(), muted: z.boolean().optional() },
+  wrap(async (a) => ({ draft: a.draft, ...edit(a, 'set_track', d => d.setTrack(a.trackIndex, { name: a.name, locked: a.locked, hidden: a.hidden, muted: a.muted })) })));
+
+s.tool('capcut_move_track', 'Move a track to another place in the tracks list; toIndex is its index afterwards. A higher index is drawn above a lower one. The main track (index 0) stays first and nothing is placed before it. Every track after the gap changes number, so read the timeline again before using track numbers (capcut_copy_segments, trackIndex arguments).',
+  { draft: z.string(), ...tlArg, trackIndex: z.number().int().min(0), toIndex: z.number().int().min(0) },
+  wrap(async (a) => ({ draft: a.draft, ...edit(a, 'move_track', d => d.moveTrack(a.trackIndex, a.toIndex)) })));
+
+s.tool('capcut_delete_track', 'Delete a track. A track with clips is refused unless confirm is true; then its clips go too, with the materials, effects, animations and other extras that only those clips used (anything another clip uses stays). The main (first video) track, compound clips and clips in a group are refused. Later tracks change number, so read the timeline again. Undo with capcut_undo until saved.',
+  { draft: z.string(), ...tlArg, trackIndex: z.number().int().min(0), confirm: z.boolean().optional().describe('required when the track has clips') },
+  wrap(async (a) => ({ draft: a.draft, ...edit(a, 'delete_track', d => d.deleteTrack(a.trackIndex, { confirm: a.confirm === true })) })));
+
 s.tool('capcut_move_segment', 'Move a segment to a new start time and optionally another track.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number(), trackIndex: z.number().int().optional() },
   wrap(async (a) => edit(a, 'move_segment', d => d.moveSegment(a.segmentId, sec(a.atSec), a.trackIndex))));
