@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import path from 'path';
-import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR } from './core.js';
+import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR, CANVAS_PRESETS } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { resolveFont } from './fonts.js';
 import { normalizeStyle } from './textstyle.js';
@@ -347,6 +347,14 @@ s.tool('capcut_move_track', 'Move a track to another place in the tracks list; t
 s.tool('capcut_delete_track', 'Delete a track. A track with clips is refused unless confirm is true; then its clips go too, with the materials, effects, animations and other extras that only those clips used (anything another clip uses stays). The main (first video) track, compound clips and clips in a group are refused. Later tracks change number, so read the timeline again. Undo with capcut_undo until saved.',
   { draft: z.string(), ...tlArg, trackIndex: z.number().int().min(0), confirm: z.boolean().optional().describe('required when the track has clips') },
   wrap(async (a) => ({ draft: a.draft, ...edit(a, 'delete_track', d => d.deleteTrack(a.trackIndex, { confirm: a.confirm === true })) })));
+
+s.tool('capcut_set_canvas', 'Set the picture size, aspect ratio and/or frame rate of a timeline (CC-030). ratio is "original", "16:9", "9:16", "4:3", "3:4", "1:1", "2:1", "2.35:1" or "1.85:1"; a preset ratio alone uses its standard size (16:9 1920x1080, 9:16 1080x1920, 4:3 1440x1080, 3:4 1080x1440, 1:1 1080x1080, 2:1 2160x1080, 2.35:1 2538x1080, 1.85:1 1998x1080; the sizes are my choice), "original" keeps the current size. width and height (even whole numbers, 64 to 8192, given together) set a size: with a ratio they must match it, without one the ratio becomes the matching preset or "original". fps is 24, 25, 30, 50 or 60. Clip times and positions are NOT changed (positions are fractions of the canvas, so the framing changes; reframing is a later tool). Other timelines and compound clips are not changed: set each timeline you want. The answer gives the new and previous values. dryRun: true shows them and changes nothing. Only "9:16" / "original" and 30 / 60 fps appear in the real projects surveyed; others are accepted but unconfirmed in CapCut (a warning says so). Session edit: capcut_save keeps it, capcut_undo steps back.',
+  { draft: z.string(), ...tlArg, ratio: z.enum(Object.keys(CANVAS_PRESETS)).optional(), width: z.number().int().optional(), height: z.number().int().optional(), fps: z.number().optional(), dryRun: z.boolean().optional().describe('only report old and new values') },
+  wrap(async a => {
+    const o = { ratio: a.ratio, width: a.width, height: a.height, fps: a.fps };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.setCanvas({ ...o, dryRun: true }) };   // a read: no session is opened
+    return edit(a, 'set_canvas', d => ({ draft: a.draft, ...d.setCanvas(o) }));
+  }));
 
 s.tool('capcut_move_segment', 'Move a segment to a new start time and optionally another track.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number(), trackIndex: z.number().int().optional() },

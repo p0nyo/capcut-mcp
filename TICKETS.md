@@ -212,11 +212,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: CapCut's native reverse. Warn about disk use on long clips.
   - Done when: First and last frames are swapped, and length is unchanged.
 
-- [ ] **CC-030 · Project settings** · Size S · Evidence A · Needs CC-002
+- [~] **CC-030 · Project settings** · Size S · Evidence A · Needs CC-002
   - Tool: `set_canvas(draft, ratio, width, height, fps)`
   - Scope: Change ratio, resolution and frame rate.
   - Out of scope: Repositioning clips to suit (CC-123).
   - Done when: CapCut shows the new settings, and clip times are unchanged.
+  - Result: Built and reviewed (1 review; only test, README and preset-list gaps, since fixed). `set_canvas` writes `canvas_config` ratio/width/height and top-level `fps` per timeline only (nothing in draft_meta_info); clip times and positions untouched (byte-equal tested). Ratios: original, 16:9, 9:16, 4:3, 3:4, 1:1, 2:1, 2.35:1, 1.85:1 (CapCut's own list); custom sizes even 64..8192 within 1% of the ratio; fps 24/25/30/50/60. Only 9:16, original (1080x1920), 30 and 60 fps exist in real data; the rest is unconfirmed, with warnings. Text sizes are absolute, so a size change changes how big text looks. Awaiting Treyson's check in CapCut.
 
 - [ ] **CC-031 · Manage timelines** · Size M · Evidence A · Needs CC-003
   - Tool: `create_timeline`, `duplicate_timeline`, `rename_timeline`, `reorder_timelines`

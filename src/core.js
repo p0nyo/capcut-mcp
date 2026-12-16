@@ -1155,6 +1155,11 @@ function scaleKeyframes(seg, ratio, newDur) {
     });
   }
 }
+// canvas presets for set_canvas: ratio -> [width, height]. Only "9:16" and "original" have been seen in real projects (CC-030).
+export const CANVAS_PRESETS = { 'original': null, '16:9': [1920, 1080], '9:16': [1080, 1920], '4:3': [1440, 1080], '3:4': [1080, 1440], '1:1': [1080, 1080], '2:1': [2160, 1080], '2.35:1': [2538, 1080], '1.85:1': [1998, 1080] };
+export const CANVAS_FPS = [24, 25, 30, 50, 60], CANVAS_MIN = 64, CANVAS_MAX = 8192;
+function presetFor(w, h) { for (const [r, d] of Object.entries(CANVAS_PRESETS)) if (d && d[0] === w && d[1] === h) return r; return null; }
+
 export class CapCutDraft {
   constructor(name, timeline) {
     this.name = checkName(name);
@@ -2283,6 +2288,55 @@ export class CapCutDraft {
       }
     }
     return { ok: issues.length === 0, issues, warnings };
+  }
+
+  // ---------- project settings (CC-030) ----------
+  // What real CapCut projects show (35 timeline files: 13 project files and 22 timeline folders, mirrored copies counted twice):
+  //  - the picture size lives in the timeline file only: canvas_config { ratio, width, height, background } (the same four keys in all 35)
+  //    and the top-level fps. draft_meta_info.json holds no ratio, fps or canvas size (only the sizes of media files), so nothing there changes.
+  //  - ratio is "9:16" in 23 timelines and "original" in 12; width x height is 1080x1920 in all 35, "original" ones included. No other
+  //    ratio or size has been seen, so the other preset names (16:9, 1:1, 4:3, 3:4, 2:1, 2.35:1, 1.85:1) are the ones in CapCut's bundled video_template_ratio.json (with 9:16); their strings and the standard sizes here are NOT verified in a saved project.
+  //  - fps is 30 in 33 timelines and 60 in 2. Times are microseconds everywhere (target_timerange, source_timerange, keyframe time_offset,
+  //    fades, animations), so a frame rate change touches no time; `is_drop_frame_timecode` is false and is left alone.
+  //  - clip positions (clip.transform, scale) are fractions of the canvas, so changing the size repositions nothing: the framing changes.
+  //  - a compound clip (materials.drafts[].draft) carries its own canvas_config and fps; those are not touched.
+  //  - draft_agency_config.json has an export "video_resolution" (720); it is an export option, not the canvas, and is not touched.
+  setCanvas({ ratio, width, height, fps, dryRun = false } = {}) {
+    const c = this.content;
+    if (ratio === undefined && width === undefined && height === undefined && fps === undefined) throw new Error('nothing to set: give a ratio, width and height, or fps');
+    if (!isPlain(c.canvas_config) || !Number.isFinite(c.canvas_config.width) || !Number.isFinite(c.canvas_config.height)) throw new Error('this timeline has no usable canvas_config; nothing was changed');
+    const cc = c.canvas_config;
+    if ((width === undefined) !== (height === undefined)) throw new Error('give width and height together (or neither, to use the ratio\'s standard size)');
+    if (ratio !== undefined && !(typeof ratio === 'string' && Object.hasOwn(CANVAS_PRESETS, ratio))) throw new Error(`ratio must be one of ${Object.keys(CANVAS_PRESETS).map(r => JSON.stringify(r)).join(', ')}; got ${JSON.stringify(ratio)}`);
+    for (const [k, v] of [['width', width], ['height', height]]) if (v !== undefined && (!Number.isInteger(v) || v % 2 !== 0 || v < CANVAS_MIN || v > CANVAS_MAX)) throw new Error(`${k} must be an even whole number from ${CANVAS_MIN} to ${CANVAS_MAX}; got ${JSON.stringify(v)}`);
+    if (fps !== undefined && !(typeof fps === 'number' && CANVAS_FPS.includes(fps))) throw new Error(`fps must be one of ${CANVAS_FPS.join(', ')}; got ${JSON.stringify(fps)}`);
+    if (fps !== undefined && !Number.isFinite(c.fps)) throw new Error('this timeline has no usable fps value; nothing was changed');
+    const before = { ratio: cc.ratio, width: cc.width, height: cc.height, fps: c.fps };
+    const next = { ...before };
+    if (width !== undefined) {
+      next.width = width; next.height = height;
+      if (ratio === undefined) next.ratio = presetFor(width, height) ?? 'original';
+      else if (ratio !== 'original') {
+        const [a, b] = ratio.split(':').map(Number);
+        if (Math.abs(height * a - width * b) / (width * b) > 0.01) throw new Error(`${width}x${height} is not ${ratio} (within 1%); give a size that matches the ratio, or ratio "original" for a free size`);
+        next.ratio = ratio;
+      } else next.ratio = 'original';
+    } else if (ratio !== undefined) {
+      next.ratio = ratio;
+      if (ratio !== 'original') [next.width, next.height] = CANVAS_PRESETS[ratio];   // "original" keeps the current size
+    }
+    if (fps !== undefined) next.fps = fps;
+    const changed = Object.keys(before).filter(k => before[k] !== next[k]);
+    const warnings = [];
+    if (changed.some(k => k !== 'fps')) warnings.push('clips are not repositioned or rescaled: positions and scales are fractions of the canvas, so the framing changes with the new size (reframing is a later tool, CC-123)');
+    if (changed.includes('fps')) warnings.push('clip times are not changed (they are in microseconds), so some clips may start or end between frames of the new rate');
+    if (Array.isArray(c.materials?.drafts) && c.materials.drafts.length) warnings.push('compound clips keep their own canvas and frame rate');
+    if ((changed.includes('ratio') && !['9:16', 'original'].includes(next.ratio)) || (changed.includes('fps') && ![30, 60].includes(next.fps))) warnings.push('only "9:16", "original", 30 and 60 fps appear in the real projects surveyed; the other ratio names come from CapCut\'s bundled ratio list, and the sizes, limits and other rates are my choice; they have not been confirmed by opening one in CapCut');
+    const out = { ratio: next.ratio, width: next.width, height: next.height, fps: next.fps, was: before, changed, ...(dryRun && { dryRun: true }), ...(warnings.length && { warnings }) };
+    if (dryRun || !changed.length) return out;
+    if (width !== undefined || ratio !== undefined) { cc.ratio = next.ratio; cc.width = next.width; cc.height = next.height; }
+    if (fps !== undefined) c.fps = next.fps;
+    return out;
   }
 
   // ---------- save ----------
