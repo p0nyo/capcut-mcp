@@ -1171,6 +1171,10 @@ export const CANVAS_PRESETS = { 'original': null, '16:9': [1920, 1080], '9:16': 
 export const CANVAS_FPS = [24, 25, 30, 50, 60], CANVAS_MIN = 64, CANVAS_MAX = 8192;
 function presetFor(w, h) { for (const [r, d] of Object.entries(CANVAS_PRESETS)) if (d && d[0] === w && d[1] === h) return r; return null; }
 
+// canvas backgrounds (CC-042), see setBackground
+const BG_TYPES = ['none', 'color', 'blur', 'image'], BG_BLUR_LEVELS = [0.0625, 0.375, 0.75, 1], BG_AFTER = new Set(['material_animations', 'sound_channel_mappings', 'vocal_separations', 'loudnesses', 'material_colors']);
+const BG_NAME = m => ({ none: 'none', canvas_color: m.color ? 'color' : 'none', canvas_blur: 'blur', canvas_image: 'image' }[m.type] || m.type) + (m.type === 'canvas_color' && m.color ? ` ${m.color}` : m.type === 'canvas_blur' ? ` ${m.blur}` : '');
+
 export class CapCutDraft {
   constructor(name, timeline) {
     this.name = checkName(name);
@@ -1183,6 +1187,7 @@ export class CapCutDraft {
     this.meta = fs.existsSync(this.metaPath) ? JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) : null;
     this.metaRaw = this.meta ? fs.readFileSync(this.metaPath, 'utf8') : null;
     this.cover = null;        // a staged project cover { bytes, source, base }, written when the project is saved; replaced as a whole, never edited in place
+    this.staged = [];         // image files to copy into the project when it is saved (set_background): [{ dest, bytes, name }]; replaced as a whole, never edited in place
     this.metaSwaps = [];      // [oldPath, newPath] pairs for the media list in draft_meta_info.json, written when the main timeline is saved
     this._tpl = null;
     this.history = [];        // undo steps, oldest first: { label, snap } where snap is the content (JSON text) before that edit
@@ -1194,11 +1199,11 @@ export class CapCutDraft {
   // UNDO_MAX_STEPS steps and UNDO_MAX_CHARS characters of snapshots in total; the oldest go first, but the latest step is always kept.
   // A failed edit is rolled back and leaves no step; an edit that changes nothing leaves no step either.
   edit(label, fn) {
-    const snap = JSON.stringify(this.content), swaps = JSON.stringify(this.metaSwaps), cover = this.cover;
+    const snap = JSON.stringify(this.content), swaps = JSON.stringify(this.metaSwaps), cover = this.cover, staged = this.staged;
     let r;
-    try { r = fn(); } catch (e) { this.content = JSON.parse(snap); this.metaSwaps = JSON.parse(swaps); this.cover = cover; throw e; }
-    if (JSON.stringify(this.content) !== snap || JSON.stringify(this.metaSwaps) !== swaps || this.cover !== cover) {
-      this.history.push({ label, snap, swaps, cover }); this.stepCount++;
+    try { r = fn(); } catch (e) { this.content = JSON.parse(snap); this.metaSwaps = JSON.parse(swaps); this.cover = cover; this.staged = staged; throw e; }
+    if (JSON.stringify(this.content) !== snap || JSON.stringify(this.metaSwaps) !== swaps || this.cover !== cover || this.staged !== staged) {
+      this.history.push({ label, snap, swaps, cover, staged }); this.stepCount++;
       let total = this.history.reduce((n, h) => n + h.snap.length, 0);
       while (this.history.length > 1 && (this.history.length > UNDO_MAX_STEPS || total > UNDO_MAX_CHARS)) { total -= this.history.shift().snap.length; this.historyLost++; }
     }
@@ -1211,6 +1216,7 @@ export class CapCutDraft {
     this.content = JSON.parse(h.snap);
     this.metaSwaps = JSON.parse(h.swaps ?? '[]');
     this.cover = h.cover ?? null;
+    this.staged = h.staged ?? [];
     return { undone: true, undid: h.label, stepsLeft: this.history.length, ...(this.historyLost && { olderStepsDropped: this.historyLost }), unsavedEdits: this.hasUnsavedEdits() };
   }
   templates() {
@@ -2057,6 +2063,78 @@ export class CapCutDraft {
     refs.splice(at, 0, r.id);
     return { ...result(), changed: true, blendId: r.id };
   }
+  // ---------- canvas background (CC-042) ----------
+  // A clip's background is its `canvases` material, listed once in extra_material_refs. Real projects (13 projects, 209 clips,
+  // read-only): every clip has exactly one; 207 are the default { type "canvas_color", color "", blur 0, image "", album_image "",
+  // image_id "", image_name "", source_platform 0, team_id "" }, one is `canvas_blur` with blur 0.375 (the other fields as the
+  // default), one has type "none" (fields as the default). No real canvas_image and no real canvas with a colour exists, so:
+  //  - colour: stored as "#RRGGBB" in `color` (UNVERIFIED in CapCut: only the empty default was seen);
+  //  - blur: CapCut offers four levels; 0.375 is the one seen, the others (0.0625, 0.75, 1) are UNVERIFIED. Any 0..1 value snaps
+  //    to the nearest level;
+  //  - image: the file is checked like a cover image (ffsafe whitelist), staged in the session and copied to
+  //    <project>/Resources/canvas_image/<id>.<ext> when the project is saved; `image` holds that absolute path and `image_name` the
+  //    file's name. UNVERIFIED in CapCut (Evidence B: the real folder and fields are unknown; needs a sample);
+  //  - none: back to the default (canvas_color, empty), the form 207 of 209 real clips have.
+  // The canvas is changed in place (same place in the list); a shared one is copied first (replaceExtra); extra canvases of a clip
+  // (raw edits) are removed; a clip without one gets one (placed before the animation / channel extras). Only video and image clips.
+  setBackground(segId, { type, color, blur, file } = {}) {
+    const { tr, s } = this._find(segId), c = this.content;
+    if (tr.type !== 'video') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips have a background`);
+    if (!(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; set the background on the clips inside it' : 'not a video or image clip'}`);
+    if (!BG_TYPES.includes(type)) throw new Error(`type must be one of ${BG_TYPES.map(t => JSON.stringify(t)).join(', ')}`);
+    for (const [k, v, t] of [['color', color, 'color'], ['blur', blur, 'blur'], ['file', file, 'image']]) if (v !== undefined && v !== null && type !== t) throw new Error(`${k} only goes with type "${t}"`);
+    const canvases = this.clipExtras(segId, 'canvases'), cur = canvases[0], warnings = [];
+    const fields = { color: '', blur: 0, image: '', image_name: '' };
+    let stage = null;
+    if (type === 'color') {
+      const m = typeof color === 'string' && /^#?([0-9a-f]{6}|[0-9a-f]{3})$/i.exec(color.trim());
+      if (!m) throw new Error('color must be "#rrggbb" (or "#rgb")');
+      let h = m[1].toUpperCase(); if (h.length === 3) h = [...h].map(x => x + x).join('');
+      fields.color = '#' + h;
+      warnings.push('the colour format is UNVERIFIED in CapCut: no real project holds a canvas colour');
+    } else if (type === 'blur') {
+      if (blur != null && (typeof blur !== 'number' || !Number.isFinite(blur) || blur < 0 || blur > 1)) throw new Error('blur must be a number from 0 to 1 (snapped to the nearest CapCut level: ' + BG_BLUR_LEVELS.join(', ') + ')');
+      const want = blur ?? (cur?.material.type === 'canvas_blur' && BG_BLUR_LEVELS.includes(cur.material.blur) ? cur.material.blur : 0.375);
+      fields.blur = BG_BLUR_LEVELS.reduce((a, b) => (Math.abs(b - want) < Math.abs(a - want) ? b : a));
+      if (blur != null && fields.blur !== blur) warnings.push(`blur ${blur} snapped to the nearest level, ${fields.blur}`);
+      if (fields.blur !== 0.375) warnings.push('only the level 0.375 appears in real projects; the other levels are UNVERIFIED');
+    } else if (type === 'image') {
+      if (typeof file !== 'string' || !file) throw new Error('type "image" needs file (absolute path of an image)');
+      const info = checkCoverImage(file);
+      const ext = /^\.[a-z0-9]{1,5}$/.test(path.extname(file).toLowerCase()) ? path.extname(file).toLowerCase() : '.png';
+      const dest = path.join(this.dir, 'Resources', 'canvas_image', `${uid()}${ext}`);
+      fields.image = dest; fields.image_name = path.basename(file);
+      stage = { dest, bytes: fs.readFileSync(file), name: fields.image_name };
+      warnings.push('the image background is UNVERIFIED in CapCut (no real project holds one): the file is copied to Resources/canvas_image and its path stored; needs a sample');
+      if (info.width <= 0) throw new Error(`could not read the size of ${file}`);
+    } else if (file != null) throw new Error('file only goes with type "image"');
+    const kind = { none: 'canvas_color', color: 'canvas_color', blur: 'canvas_blur', image: 'canvas_image' }[type];
+    const all = { type: kind, ...fields, album_image: '', image_id: '', source_platform: 0, team_id: '' };
+    const keep = ['type', 'color', 'blur', 'image', 'image_name', 'album_image', 'image_id'];
+    const out = () => ({ segmentId: segId, background: { type, ...(type === 'color' && { color: fields.color }), ...(type === 'blur' && { blur: fields.blur }), ...(type === 'image' && { image: fields.image, imageName: fields.image_name }) }, ...(cur && { was: BG_NAME(cur.material) }), ...(warnings.length && { warnings }) });
+    if (cur) {
+      const m = cur.material, same = !stage && keep.every(k => m[k] === all[k]) && canvases.length === 1 && refList(s).filter(x => x === cur.id).length === 1;
+      const extraIds = canvases.slice(1).map(x => x.id);
+      for (const id of extraIds) removeExtra(c, s, id);
+      if (same) return { ...out(), changed: false };
+      const rep = replaceExtra(c, s, cur.id, x => Object.assign(x, all));
+      const l = refList(s); for (let i = l.length - 1; i >= 0; i--) if (l[i] === rep.id && l.indexOf(rep.id) !== i) l.splice(i, 1);   // listed once
+      if (stage) this.staged = [...this.staged, stage];
+      return { ...out(), changed: true, canvasId: rep.id, ...(rep.copied && { copied: true }), ...(stage && { willCopy: [{ from: file, to: path.relative(this.dir, stage.dest).split(path.sep).join('/') }] }) };
+    }
+    if (type === 'none') return { ...out(), changed: false };
+    const r = attachExtra(c, s, 'canvases', { ...all, type: kind });
+    const refs = s.extra_material_refs; refs.splice(refs.lastIndexOf(r.id), 1);
+    let at = refs.length; for (let i = 0; i < refs.length; i++) if (BG_AFTER.has(findMat(c, refs[i])[0])) { at = i; break; }
+    refs.splice(at, 0, r.id);
+    if (stage) this.staged = [...this.staged, stage];
+    return { ...out(), changed: true, canvasId: r.id, ...(stage && { willCopy: [{ from: file, to: path.relative(this.dir, stage.dest).split(path.sep).join('/') }] }) };
+  }
+  // staged background images that a canvas of this timeline still names (the others are never written)
+  stagedImagesInUse() {
+    const used = new Set((this.content.materials?.canvases || []).map(m => m?.image));
+    return this.staged.filter(f => used.has(f.dest));
+  }
   // ---------- clip animations (video and image clips) ----------
   // Format, from one real project (an "in" animation on a video clip; everything else here follows CapCut's own panel and is
   // UNVERIFIED in CapCut, see README): a clip lists one `material_animations` material (type sticker_animation,
@@ -2690,12 +2768,16 @@ export class CapCutDraft {
       }
       this.cover = null;
     }
+    // staged background images that a canvas still names are copied into the project before the timeline is written
+    const imageFiles = this.stagedImagesInUse();
+    for (const f of imageFiles) { fs.mkdirSync(path.dirname(f.dest), { recursive: true }); writeAtomic(f.dest, f.bytes); }
+    this.staged = [];
     const out = JSON.stringify(this.content);
     for (const f of targets) writeAtomic(f, out);
     this.raw = out;
     const metaPaths = swapping ? applyMetaSwaps(this.meta, this.metaSwaps) : 0;
     if (this.meta && this.tl.main) { this.meta.tm_duration = this.content.duration; writeAtomic(this.metaPath, JSON.stringify(this.meta)); }
-    return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, ...(coverFiles && { coverFilesWritten: coverFiles, coverBackups }), ...(swapping && { mediaListPathsUpdated: metaPaths }), durationSec: +(this.content.duration / US).toFixed(3), validation: v };
+    return { saved: this.name, ...(this.tl.explicit && { timeline: this.tl.id ?? this.content.id }), backup, filesWritten: targets.length, ...(coverFiles && { coverFilesWritten: coverFiles, coverBackups }), ...(imageFiles.length && { filesCopied: imageFiles.map(f => path.relative(this.dir, f.dest).split(path.sep).join('/')) }), ...(swapping && { mediaListPathsUpdated: metaPaths }), durationSec: +(this.content.duration / US).toFixed(3), validation: v };
   }
 }
 

@@ -461,6 +461,10 @@ s.tool('capcut_set_blend', 'Set, change or remove the blend mode of a video or i
     return edit(a, 'set_blend', d => d.setBlend(a.segmentId, { mode, amount: a.amount }));
   }));
 
+s.tool('capcut_set_background', 'Set the canvas background of a video or image clip: the area around it when it is scaled down (CC-042). type "none" (the default look: no colour), "color" (color "#rrggbb"), "blur" (blur 0..1, snapped to the nearest of the four CapCut levels 0.0625, 0.375, 0.75, 1; default 0.375 or the clip\'s current level) or "image" (file: absolute path of an image; it is checked like a cover image, then COPIED into <project>/Resources/canvas_image when you save, and the result says which files were copied). The clip\'s canvas is changed in place; a canvas shared with another clip is copied first. Text, audio, sticker and compound clips are refused. Only the colour-less default and blur 0.375 were seen in real projects, so colour, the other blur levels and image are UNVERIFIED in CapCut. Session edit: call capcut_save (CapCut closed) to keep it; capcut_undo steps back.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video or image clip (see capcut_read_timeline)'), type: z.enum(['none', 'color', 'blur', 'image']), color: z.string().optional().describe('"#rrggbb", with type "color"'), blur: z.number().min(0).max(1).optional().describe('0..1, with type "blur"'), file: z.string().optional().describe('absolute path of an image, with type "image"') },
+  wrap(async a => edit(a, 'set_background', d => d.setBackground(a.segmentId, { type: a.type, color: a.color, blur: a.blur, file: a.file }))));
+
 // ---- clip animations ----
 // Find the animation the caller named: first among the animations this project already uses (the full entry is reused), then in the
 // local catalogue. Returns the asset for CapCutDraft.setAnimation. Never downloads anything.

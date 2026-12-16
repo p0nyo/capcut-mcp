@@ -255,11 +255,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: At least three modes look right on an overlay in CapCut.
   - Result: Built and reviewed (1 review, tests and small fixes). `set_blend(draft, segmentId, mode, amount)` writes a `mix_mode` material (from the installed app's MixMode.json: ten modes, by label/nameId/id) before `canvases` in the clip's refs; changing replaces in place, null/normal/off removes it cleanly; text/audio/sticker/compound refused, main-track clip warned. `amount` 0..1 maps to the material `value`. Real data holds only ONE blended clip (Linear burn), so this is thin evidence; the other nine modes and `value` as strength are inferred. Awaiting Treyson's check.
 
-- [ ] **CC-042 · Canvas background** · Size S · Evidence A · Needs CC-004
+- [~] **CC-042 · Canvas background** · Size S · Evidence A · Needs CC-004
   - Tool: `set_background(draft, segmentId, type, color, blur, file)`
   - Scope: Colour, blur, own image, or none. Image needs a sample if it doesn't work at first.
   - Out of scope: CapCut's online backgrounds.
   - Done when: The area around a scaled-down clip shows each type.
+  - Result: Built and reviewed (approved first time). `set_background(draft, segmentId, type none|color|blur|image, color, blur, file)` edits the clip's one `canvases` material in place (shared one copied; none = the default canvas_color). Colour `#RRGGBB`; blur snaps to 0.0625/0.375/0.75/1 (only 0.375 seen in real data). Image goes through the ffsafe checks, staged and copied at save to `<project>/Resources/canvas_image/<UUID>.<ext>`. Real data has no coloured or image canvas, so colour format, other blur levels and the whole image part are UNVERIFIED (image needs a sample from Treyson). Awaiting Treyson's check.
 
 - [ ] **CC-043 · Basic masks** · Size M · Evidence B · Needs CC-004
   - Tool: `set_mask(draft, segmentId, shape, x, y, width, height, rotation, feather, invert, round)`
