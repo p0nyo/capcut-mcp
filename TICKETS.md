@@ -509,11 +509,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Music drops and returns smoothly, and running it twice doesn't stack.
   - Result: Built and reviewed (2 reviews, approved; last small fixes tested). `capcut_duck_music` adds volume keyframes to one music track under speech on the voice tracks (defaults -12 dB, 0.4 s ramps). Speech is found by local loudness, so other changing sound on a voice track counts too. Running again replaces its own keyframes and never stacks; user or edited keyframes are refused; a volume you set by hand inside the ducked range is not noticed. UNVERIFIED in CapCut: keyframe playback and whether they survive a CapCut save. Awaiting Treyson's check.
 
-- [ ] **CC-103 · Voice effects** · Size M · Evidence A · Needs CC-010
+- [~] **CC-103 · Voice effects** · Size M · Evidence A · Needs CC-010
   - Tool: `set_voice_effect(draft, segmentId, asset, strength)`
   - Scope: Voice filters and effects already downloaded, plus removal.
   - Out of scope: Cloning or imitating a specific person's voice.
   - Done when: The effect is audible, and its strength matches CapCut's slider.
+  - Result: Built and reviewed (2 reviews, approved). `capcut_set_voice_effect` and `capcut_remove_voice_effect`: one voice effect per clip from the project or a downloaded catalogue asset, with its sliders. Cloned, AI-converted, speaker, speech-to-song and user-made voices are refused (existing ones can only be removed). Only one real audio-clip sample: UNVERIFIED audibility, slider scale, video-clip layout. Awaiting Treyson's check.
 
 - [ ] **CC-104 · Pitch** · Size S · Evidence C · Needs CC-007
   - Tool: `set_pitch(draft, segmentId, semitones)`

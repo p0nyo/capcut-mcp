@@ -65,6 +65,12 @@ const FIELDS = `json_extract(v,'$.common_attr.id') AS id, json_extract(v,'$.comm
   COALESCE(
     CASE WHEN json_valid(json_extract(v,'$.common_attr.extra')) THEN json_extract(json_extract(v,'$.common_attr.extra'),'$.is_vip') END,
     CASE WHEN json_valid(json_extract(v,'$.common_attr.business_info.json_str')) THEN json_extract(json_extract(v,'$.common_attr.business_info.json_str'),'$.is_vip') END) AS vip,
+  CASE WHEN json_extract(v,'$.common_attr.effect_type') = 26 AND json_valid(json_extract(v,'$.common_attr.extra')) THEN
+    COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.is_voice_conversion'),0) NOT IN (0,'false','')
+    OR COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.speaker_id'),'') <> ''
+    OR COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.tone_model_type'),'') <> ''
+    OR COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.sts_style_id'),'') <> ''
+    OR COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.is_ugc'),0) NOT IN (0,'false','') END AS vc,
   json_extract(v,'$.sticker.sticker_type') AS stk`;
 const SQL = `
 WITH b AS MATERIALIZED (
@@ -84,7 +90,7 @@ SELECT cat, ${FIELDS}, NULL AS artist FROM items
 WHERE json_extract(v,'$.common_attr.effect_type') IN (${Object.keys(TYPE_BY_EFFECT_TYPE).join(',')})
 UNION ALL
 SELECT NULL, CAST(json_extract(i.value,'$.id') AS TEXT), json_extract(i.value,'$.web_id'), -1, NULL, json_extract(i.value,'$.title'),
-  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, NULL, json_extract(i.value,'$.author')
+  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, NULL, NULL, json_extract(i.value,'$.author')
 FROM songs i;`;
 
 const str = v => (v == null || v === '') ? null : String(v);
@@ -95,6 +101,7 @@ function toItem(r, label) {
   const type = TYPE_BY_EFFECT_TYPE[r.et];
   if (!type || !str(r.id) && !str(r.eid)) return null;
   const it = { id: str(r.id) || str(r.eid), resourceId: str(r.eid) || str(r.id), name, type, category: str(r.cat)?.trim() || null, isPro: r.vip == null ? null : !!r.vip, dbSource: label };
+  if (r.vc) it.imitatesVoice = true;   // CC-103: AI voice conversion, speech to song or a user-made voice; never applied
   if (type === 'sticker' && (r.stk === 1 || r.stk === 2)) it.animated = r.stk === 2;
   const kinds = type === 'animation' ? ANIMATION_KIND : type === 'text_animation' ? TEXT_ANIMATION_KIND : null;
   if (kinds?.[r.st]) it.kind = kinds[r.st];
@@ -179,7 +186,7 @@ async function build(dbs, sig) {
     let added = 0;
     for (const it of rows) {
       const key = `${it.type}\0${it.resourceId || it.id}`, at = seen.get(key);
-      if (at !== undefined) { if (!items[at].category && it.category) items[at].category = it.category; continue; }
+      if (at !== undefined) { if (it.imitatesVoice) items[at].imitatesVoice = true; if (!items[at].category && it.category) items[at].category = it.category; continue; }
       if (items.length >= MAX_ITEMS) { truncated = true; continue; }
       seen.set(key, items.length); items.push(it); added++;
     }
@@ -228,7 +235,7 @@ export async function searchAssets({ query = '', type, limit = 20 } = {}) {
   const results = hits.slice(0, lim).map(([, it]) => {
     const { lower, ...pub } = it;
     return { id: pub.id, resourceId: pub.resourceId, name: pub.name, type: pub.type, ...(pub.kind && { kind: pub.kind }), ...(pub.artist && { artist: pub.artist }),
-      category: pub.category, isPro: pub.isPro, ...(pub.animated !== undefined && { animated: pub.animated }), downloaded: downloaded(it, dir), dbSource: pub.dbSource };
+      category: pub.category, isPro: pub.isPro, ...(pub.animated !== undefined && { animated: pub.animated }), ...(pub.imitatesVoice && { imitatesVoice: true }), downloaded: downloaded(it, dir), dbSource: pub.dbSource };
   });
   return {
     query, ...(type && { type }), total: hits.length, returned: results.length, results,
@@ -259,6 +266,7 @@ export function localAsset(id, dir = assetCacheDir()) {
     const list = Array.isArray(x?.setting?.effect_adjust_params) ? x.setting.effect_adjust_params : [];
     out.params = list.filter(p => p && typeof p.effect_key === 'string' && p.effect_key).map(p => ({ name: p.effect_key, default: typeof p.default === 'number' ? p.default : null, min: typeof p.min === 'number' ? p.min : null, max: typeof p.max === 'number' ? p.max : null }));
     out.markers = Object.keys(x || {}).concat(Object.keys(x?.setting || {}).map(k => 'setting.' + k)).filter(k => /beauty_face|beauty_body/i.test(k));
+    if (Array.isArray(x?.setting?.audio_effect_parameters_change)) out.voiceParams = x.setting.audio_effect_parameters_change;   // CC-103
   } catch { /* no extra.json: the settings are unknown */ }
   return out;
 }
@@ -284,6 +292,21 @@ export async function findFilter(query) {
   if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(a => ({ id: a.id, name: a.name, category: a.category })) };
   if (pick(await searchAssets({ query, type: 'effect', limit: 100 })).length) return { isEffect: true };
   return { none: true };
+}
+
+// Find one voice effect by id or exact name (CC-103). { found } or { none } or { ambiguous: [...] }.
+export async function findVoiceEffect(query) {
+  const q = norm(String(query).trim());
+  const r = await searchAssets({ query, type: 'voice_effect', limit: 100 });
+  const ids = new Map(r.results.filter(a => norm(a.id) === q || (a.resourceId && norm(a.resourceId) === q) || norm(a.name) === q).map(a => [a.resourceId || a.id, a]));
+  if (ids.size === 1) return { found: [...ids.values()][0] };
+  if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(a => ({ id: a.id, name: a.name, category: a.category, imitatesVoice: !!a.imitatesVoice })) };
+  return { none: true };
+}
+
+// Does the catalogue mark this voice as AI, cloned or user-made (in any of its databases)? Throws when the catalogue cannot be read.
+export async function voiceImitates(resourceId) {
+  return (await getIndex()).items.some(it => it.type === 'voice_effect' && it.imitatesVoice && (it.resourceId === resourceId || it.id === resourceId));
 }
 
 // Find one ready-made text effect by id or exact name (CC-084). { found } or { none } or { ambiguous: [...] }.

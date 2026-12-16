@@ -19,9 +19,10 @@ import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords
 import { installModel, MODELS } from './modelinstall.js';
 import { restrictedReason, paramsOfMaterial } from './effects.js';
 import { projectAssets, projectFill, folderFill, textEffectMaterial } from './textfx.js';
+import { cloneReason, paramDefs } from './voicefx.js';
 import { findSource, ADJUSTS } from './adjust.js';
 import { HSL_BANDS } from './hsl.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, TYPES as ASSET_TYPES, findSticker, localSticker } from './catalogue.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker } from './catalogue.js';
 import { stickersNamed } from './stickers.js';
 
 const US = 1e6;
@@ -96,15 +97,21 @@ s.tool('capcut_list_used_assets', `List the assets a project already uses, on ev
     return { draft, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), total: all.length, ...(all.length > max && { truncated: true }), assets: all.slice(0, max) };
   }));
 
-s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_assets) onto a clip of another project, or of the same one, with fresh ids for the copied materials. Session edit on the target (call capcut_save for toDraft); the source is only read and never changed. A text effect, text bubble or text style goes on a text clip, a blend mode on a video clip, a shape on a shape clip, a sound on an audio clip, another effect on a clip of the same track type; a clip already holding one of that kind has it replaced. A wrong match is refused. A sticker goes on a sticker clip that holds a sticker (UNVERIFIED in CapCut). The clip keeps its time and place; whole clips cannot be copied yet.',
+s.tool('capcut_copy_asset', 'Copy one asset of a clip (see capcut_list_used_assets) onto a clip of another project, or of the same one, with fresh ids for the copied materials. Session edit on the target (call capcut_save for toDraft); the source is only read and never changed. A text effect, text bubble or text style goes on a text clip, a blend mode on a video clip, a shape on a shape clip, a sound on an audio clip, a voice effect on any clip with sound (it replaces the clip\'s own; cloned, AI-converted, speaker and user-made voices are refused), another effect on a clip of the same track type; a clip already holding one of that kind has it replaced. A wrong match is refused. A sticker goes on a sticker clip that holds a sticker (UNVERIFIED in CapCut). The clip keeps its time and place; whole clips cannot be copied yet.',
   { fromDraft: z.string(), fromTimeline: z.string().optional().describe('timeline name or ID of the source; default is the main timeline'), fromSegment: z.string().describe('the clip that uses the asset'), asset: z.string().describe('the asset id from capcut_list_used_assets (from.asset)'),
     toDraft: z.string(), toTimeline: z.string().optional().describe('timeline name or ID of the target; default is the main timeline'), toSegment: z.string().describe('the clip that gets the asset') },
   wrap(async a => {
-    const read = view(a.fromDraft, a.fromTimeline).d;
-    return edit({ draft: a.toDraft, timeline: a.toTimeline }, 'copy_asset', d => {
+    const read = view(a.fromDraft, a.fromTimeline).d, warnings = [];
+    const voice = (read.content.materials?.audio_effects || []).find(m => m?.id === a.asset);
+    if (voice) {
+      const { why, warning } = await voiceRefusal(voice, read.content, view(a.toDraft, a.toTimeline).d.content);
+      if (why) throw refuseVoice(voice.name, why);
+      if (warning) warnings.push(warning);
+    }
+    return withWarnings(edit({ draft: a.toDraft, timeline: a.toTimeline }, 'copy_asset', d => {
       const source = keyOf(a.fromDraft, a.fromTimeline) === keyOf(a.toDraft, a.toTimeline) ? d : read;   // one timeline: the target session itself, so "same clip" is caught
       return { draft: a.toDraft, ...d.copyAssetFrom(source, a.fromSegment, a.asset, a.toSegment) };
-    });
+    }), warnings);
   }));
 
 s.tool('capcut_copy_segments', 'Copy whole clips with everything they carry (speed, effects, animations, fades, masks, keyframes, text and its style), within one timeline or into another timeline or project. The earliest copied clip starts at atSec and the others keep their distance in time and their track layout (clips from several tracks go to several tracks, in order). atSec defaults to right after the end of the latest copied clip when copying within one timeline, and to 0 when copying elsewhere. Each source track goes to a track of the same type: within one timeline the same track when the span is free, otherwise a new track; into another timeline the first free track of that type, otherwise a new one. Nothing is ever put on top of an existing clip: with toTrackIndex (one source track only) a clash is refused instead of moved to a new track. The copy never shares anything with the original: the media material is cloned (same file path, new id, as CapCut does for a copy; no media file is copied) and so are all extras, with new ids, and keyframes get new ids. Not carried: group membership (copies are never grouped), the media list in draft_meta_info.json, track settings (a new track is plain). Refused with nothing changed: compound clips (CC-026), text templates, clip kinds not checked against real projects (video, image, audio, text, shape, video effect clips are supported), unknown segment ids, a time or track that does not fit. Session edit on the target (one undo step on toDraft; call capcut_save for it); the source is only read and never changed.',
@@ -115,7 +122,8 @@ s.tool('capcut_copy_segments', 'Copy whole clips with everything they carry (spe
   wrap(async a => {
     const same = keyOf(a.fromDraft, a.fromTimeline) === keyOf(a.toDraft, a.toTimeline);
     const read = same ? null : view(a.fromDraft, a.fromTimeline).d;
-    return edit({ draft: a.toDraft, timeline: a.toTimeline }, 'copy_segments', d => ({ draft: a.toDraft, ...d.copySegmentsFrom(same ? d : read, a.segmentIds, { atUs: sec(a.atSec), toTrackIndex: a.toTrackIndex }) }));
+    const warnings = await carriedVoiceWarnings((read || view(a.toDraft, a.toTimeline).d).content, a.segmentIds);
+    return withWarnings(edit({ draft: a.toDraft, timeline: a.toTimeline }, 'copy_segments', d => ({ draft: a.toDraft, ...d.copySegmentsFrom(same ? d : read, a.segmentIds, { atUs: sec(a.atSec), toTrackIndex: a.toTrackIndex }) })), warnings);
   }));
 
 s.tool('capcut_detach_audio', 'Put the sound of a video clip on an audio track and mute the video clip (CC-027). The new audio clip has the same position, length, source range, speed (a speed curve too), volume and volume keyframes, and the video clip\'s fade is copied. It goes on the first audio track that is free for that whole span, otherwise on a new audio track; it is never put on top of another clip. The video clip keeps its picture and its place (also in a group) and is muted the way CapCut mutes a clip: volume 0; its volume keyframes move to the audio clip. Not carried: beats, audio effects, channel mappings, loudness and vocal separation (a warning names them). Refused with nothing changed: a video without an audio stream (checked in the project and in the file), images, text, stickers, compound clips, reversed clips, clips on other kinds of track. A warning is given when an audio clip of the same file and source range already exists (detached before). The answer gives the new clip as segmentId. The audio material is built like capcut_add_audio builds one (type extract_music, path of the video file); no real CapCut example of a detached clip was available, so this is unconfirmed in CapCut. dryRun: true shows what would happen and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back.',
@@ -438,7 +446,10 @@ s.tool('capcut_trim_segment', 'Change a segment start / duration / source in-poi
 
 s.tool('capcut_replace_media', 'Swap the file behind ONE clip and keep everything else: timing, position and scale, speed, effects, animations, fades and keyframes. A file shared with other clips (the halves of a split clip, a file used twice) stays as it is for them: this clip gets its own new material, and the old one is removed only when no other clip uses it. The new file must be the same kind as the clip (video for a video clip, image for an image clip, audio-only file for an audio clip; swapping video and image is refused) and long enough for the part of the source the clip plays (srcStartSec plus the clip source length, which is its length times its speed); a too-short file is refused with the numbers (50 ms leeway). Images have no length limit. srcStartSec defaults to the clip\'s current in-point. A video without sound is refused while the clip has a fade, beats, voice effects, vocal separation, loudness or volume keyframes in use (remove those first). If the picture shape changes the clip keeps its scale and position and a warning says so. Needs ffprobe. file must be an absolute path to a regular file without line breaks in its name. Session edit, one undo step; capcut_save keeps it.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), file: z.string().describe('absolute path of the new media file'), srcStartSec: z.number().min(0).optional().describe('in-point inside the new file, seconds; default keeps the clip\'s current one') },
-  wrap(async (a) => edit(a, 'replace_media', d => d.replaceMedia(a.segmentId, a.file, { srcStartUs: sec(a.srcStartSec) }))));
+  wrap(async (a) => {
+    const warnings = await carriedVoiceWarnings(view(a.draft, a.timeline).d.content, [a.segmentId]);
+    return withWarnings(edit(a, 'replace_media', d => d.replaceMedia(a.segmentId, a.file, { srcStartUs: sec(a.srcStartSec) })), warnings);
+  }));
 
 s.tool('capcut_split_segment', 'Split a segment into two at a timeline time.',
   { draft: z.string(), ...tlArg, segmentId: z.string(), atSec: z.number() },
@@ -818,6 +829,92 @@ s.tool('capcut_remove_filter', 'Remove a filter (CC-064): a filter clip on its o
   wrap(async a => {
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeFilter({ segmentId: a.segmentId, dryRun: true }) };
     return edit(a, 'remove_filter', d => ({ draft: a.draft, ...d.removeFilter({ segmentId: a.segmentId }) }));
+  }));
+
+// ---- voice effects (CC-103) ----
+// First a voice effect this timeline already uses (reused as written), then a downloaded one from the local catalogue. Never invents an id or a
+// path. A voice that clones or imitates a speaker is refused, whether a project or the catalogue says so.
+const refuseVoice = (name, why) => new Error(`"${name}" is refused: ${why}. Voice cloning and imitating a person's voice are not supported`);
+const CATALOGUE_MARK = 'CapCut\'s catalogue marks it as an AI or user-made voice';
+// The one check of whether a voice may be applied or changed: the marks of every material of that voice in `contents`, then the catalogue.
+async function voiceRefusal(material, ...contents) {
+  const id = material.resource_id;
+  const same = id ? contents.flatMap(c => c.materials?.audio_effects || []).filter(m => m?.resource_id === id) : [];
+  const why = [material, ...same].map(cloneReason).find(Boolean);
+  if (why || !id) return { why };
+  try { return { why: await voiceImitates(id) ? CATALOGUE_MARK : null }; }
+  catch (e) { return { why: null, warning: `CapCut's catalogue could not be read (${e.message}), so whether "${material.name}" is an AI or cloned voice was checked from the project's own marks only` }; }
+}
+// the voice effect materials on the given clips
+function clipVoices(content, segmentIds) {
+  const byId = new Map((content.materials?.audio_effects || []).map(m => [m?.id, m]));
+  return (content.tracks || []).flatMap(t => t.segments || []).filter(s => segmentIds.includes(s.id))
+    .flatMap(s => (s.extra_material_refs || []).map(r => byId.get(r)).filter(Boolean).map(m => ({ segmentId: s.id, material: m })));
+}
+// for tools that carry a clip's own voice effect along (copy_segments, replace_media): allowed, but said
+async function carriedVoiceWarnings(content, segmentIds) {
+  const out = [];
+  for (const { segmentId, material } of clipVoices(content, segmentIds)) {
+    const { why, warning } = await voiceRefusal(material, content);
+    if (why) out.push(`clip ${segmentId} carries the voice effect "${material.name}", which this tool would not apply (${why}); it was kept as it is on the clip (capcut_remove_voice_effect takes it off)`);
+    if (warning) out.push(warning);
+  }
+  return out;
+}
+const withWarnings = (r, more) => (more.length ? { ...r, warnings: [...new Set([...(r.warnings || []), ...more])] } : r);
+async function resolveVoiceEffect(content, query) {
+  const q = String(query ?? '').trim().normalize('NFKC').toLowerCase();
+  if (!q) throw new Error('asset must be a name or an id');
+  const same = x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q;
+  const all = (content.materials?.audio_effects || []).filter(m => m && m.type === 'audio_effect' && m.resource_id);
+  const mine = new Map(all.filter(m => [m.id, m.resource_id, m.name].some(same)).map(m => [m.resource_id, m]));
+  if (mine.size > 1) throw new Error(`"${query}" matches ${mine.size} voice effects this timeline uses (${[...mine.values()].map(m => `${m.name} ${m.resource_id}`).join('; ')}); use the id`);
+  if (mine.size === 1) {
+    const [t] = mine.values(), { why, warning } = await voiceRefusal(t, content);
+    if (why) throw refuseVoice(t.name, why);
+    return { asset: { resourceId: t.resource_id, name: t.name, path: t.path, params: t.audio_adjust_params, template: t }, warning };
+  }
+  let r;
+  try { r = await findVoiceEffect(query); } catch (e) { throw new Error(`"${query}" is not a voice effect this timeline uses, and the catalogue could not be read: ${e.message}`); }
+  if (r.ambiguous) {
+    if (r.ambiguous.every(a => a.imitatesVoice)) throw refuseVoice(query, 'every voice of that name is an AI or user-made voice');
+    throw new Error(`"${query}" matches several voice effects (${r.ambiguous.map(a => `${a.name} [${a.id}]${a.imitatesVoice ? ' (AI voice, refused)' : ''}`).join('; ')}); use the id`);
+  }
+  if (r.none) throw new Error(`no voice effect "${query}" in this timeline or in CapCut's cached catalogue (see capcut_search_assets with type voice_effect)`);
+  const f = r.found, resourceId = f.resourceId || f.id;
+  if (f.imitatesVoice) throw refuseVoice(f.name, CATALOGUE_MARK);
+  const { why } = await voiceRefusal({ resource_id: resourceId, name: f.name }, content);   // the project may mark it under another name
+  if (why) throw refuseVoice(f.name, why);
+  const local = localAsset(resourceId);
+  if (!local.downloaded) throw new Error(`"${f.name}" is not downloaded in CapCut on this computer (this tool does not download anything and does not invent its folder). Use it once in CapCut's voice effects panel, then try again`);
+  return { asset: { resourceId, name: f.name, path: local.path, params: paramDefs(local.voiceParams) } };
+}
+const VOICE_VALUE = z.number().min(0).max(100);
+s.tool('capcut_set_voice_effect', 'Add or change the voice effect of one audio clip or one video clip with sound (CC-103); a clip holds one, so another asset replaces it. asset: name or id of a voice effect this timeline already uses (reused as written), else one from the local catalogue that CapCut has downloaded (capcut_search_assets type voice_effect); nothing is downloaded or invented. strength: the effect\'s slider, 0 to 100 as in CapCut; an effect with other or several sliders takes params by name, e.g. { "pitch": 80, "timbre": 30 } (the answer lists them). A new effect starts at its own defaults. To change the values give segmentId with strength or params; asset may be left out. Voices that clone or imitate a speaker (AI voice conversion, speech to song, user-made voices) are refused. dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. UNVERIFIED in CapCut (see the warnings).',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the audio or video clip (see capcut_read_timeline)'), asset: z.string().optional().describe('voice effect name or id (needed for a new one)'),
+    strength: VOICE_VALUE.optional().describe('0 to 100'), params: z.record(z.string(), VOICE_VALUE).optional().describe('other sliders by name, 0 to 100'), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const content = view(a.draft, a.timeline).d.content, warnings = [];
+    let asset;
+    if (a.asset != null) {
+      const r = await resolveVoiceEffect(content, a.asset);
+      asset = r.asset; if (r.warning) warnings.push(r.warning);
+    } else {
+      for (const { material } of clipVoices(content, [a.segmentId])) {
+        const { why, warning } = await voiceRefusal(material, content);
+        if (why) throw refuseVoice(material.name, `${why}; it can only be removed`);
+        if (warning) warnings.push(warning);
+      }
+    }
+    const o = { segmentId: a.segmentId, asset, strength: a.strength, params: a.params };
+    if (a.dryRun) return withWarnings({ draft: a.draft, ...view(a.draft, a.timeline).d.setVoiceEffect({ ...o, dryRun: true }) }, warnings);
+    return withWarnings(edit(a, 'set_voice_effect', d => ({ draft: a.draft, ...d.setVoiceEffect(o) })), warnings);
+  }));
+s.tool('capcut_remove_voice_effect', 'Take the voice effect off a clip (CC-103). The effect material goes when no other clip uses it; nothing else is touched. dryRun: true shows the result. Session edit, one undo step.',
+  { draft: z.string(), ...tlArg, segmentId: z.string(), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeVoiceEffect({ segmentId: a.segmentId, dryRun: true }) };
+    return edit(a, 'remove_voice_effect', d => ({ draft: a.draft, ...d.removeVoiceEffect({ segmentId: a.segmentId }) }));
   }));
 
 // ---- basic adjustments (CC-065) ----
