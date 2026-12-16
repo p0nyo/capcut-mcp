@@ -308,11 +308,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Length in CapCut matches our calculation within one frame.
   - Result: Built and reviewed (1 review, fixes tested). `set_speed_curve(draft, segmentId, points | preset | remove, speed, ripple, dryRun)` for video/audio clips; five presets of our own (ramp-up, ramp-down, bounce, pulse, hero-time). New length = source length x integral of 1/speed with straight lines between points (exact per segment, checked against numerical integration on 3000 random curves, error 4e-8). Overlap refused (or ripple later clips on the same track); keyframes retimed; fades/animations not refitted (warned); split/trim/set_props speed and set_cover refuse curve clips; `validate` warns when a clip is off its curve. No real project holds a speed curve, so `speed_points` field name, x as source time, linear interpolation and CapCut's resulting length are UNVERIFIED. Awaiting Treyson's check.
 
-- [ ] **CC-050 · Keep pitch** · Size S · Evidence A · Needs CC-004
+- [~] **CC-050 · Keep pitch** · Size S · Evidence A · Needs CC-004
   - Tool: `keepPitch` option on `set_props`
   - Scope: Choose whether pitch changes with speed, for audio and video clips.
   - Out of scope: Changing pitch alone (CC-104).
   - Done when: A 1.5x voice clip sounds right in both modes.
+  - Result: Built and reviewed (1 review, fixes tested). `keepPitch` on `set_props` for video and audio clips, stored as the clip's `is_tone_modify` (keepPitch = not is_tone_modify); can combine with `speed`; works on speed-curve clips; carried by split, copy, replace and detach; new clips start at CapCut's default. Real data supports the direction: default false after a speed change, 5x and 10x video always true. No sample pairs the switch with the field, so polarity is UNVERIFIED in CapCut, and CapCut may force pitch change at some speeds. Awaiting Treyson's check.
 
 - [ ] **CC-051 · Motion blur and smooth slow motion** · Size M · Evidence C · Needs CC-007
   - Tool: `set_motion_blur`, `smoothing` option on speed tools

@@ -172,6 +172,7 @@ function harvest(content) {
       if (!mat) continue;
       const refs = (seg.extra_material_refs || []).map(id => { const [k, m] = findMat(content, id); return m ? { k, m: clone(m) } : null; }).filter(Boolean);
       t[type] = { seg: clone(seg), mat: clone(mat), refs };
+      if (typeof t[type].seg.is_tone_modify === 'boolean') t[type].seg.is_tone_modify = false;   // a new clip has CapCut's default (pitch kept), not the setting of the clip it was cloned from (CC-050)
       t[type].seg.group_id = '';   // a new clip is never in the group of the clip it was cloned from (CC-024)
     }
   }
@@ -928,6 +929,7 @@ function describeClip(content, { ti, seg }, mode) {
   const spd = extras.find(o => o.x.key === 'speeds');
   const speed = typeof seg.speed === 'number' ? seg.speed : (typeof spd?.x.material.speed === 'number' ? spd.x.material.speed : 1);
   const isText = matKey === 'texts' || m?.type === 'text';
+  const hasPitch = tr.type === 'audio' ? matKey === 'audios' : tr.type === 'video' && matKey === 'videos' && m?.type !== 'photo';   // CC-050
   const kfs = describeKeyframes(seg);
   const o = {
     id: seg.id, material: m ? mediaName(m) : null,
@@ -937,6 +939,7 @@ function describeClip(content, { ti, seg }, mode) {
   if (!full) {
     if (isText && m) o.text = describeText(m, 60).text;
     if (speed !== 1) o.speed = speed;
+    if (hasPitch && seg.is_tone_modify === true) o.keepPitch = false;
     if (typeof seg.volume === 'number' && seg.volume !== 1) o.volume = seg.volume;
     if (seg.visible === false) o.visible = false;
     if (seg.reverse === true) o.reverse = true;
@@ -953,6 +956,7 @@ function describeClip(content, { ti, seg }, mode) {
   o.material = m ? prune({ key: matKey, id: m.id, type: m.type, name: mediaName(m), path: m.path, width: m.width, height: m.height, durSec: sec3(m.duration) }) : null;
   o.materialMissing = m ? undefined : seg.material_id;
   o.speed = speed;
+  if (hasPitch) o.keepPitch = seg.is_tone_modify !== true;
   o.volume = typeof seg.volume === 'number' ? seg.volume : null;
   o.visible = seg.visible !== false;
   if (seg.reverse === true) o.reverse = true;
@@ -1943,7 +1947,7 @@ export class CapCutDraft {
       const seg = clone(tpl.seg);
       seg.id = mk(); seg.material_id = mat.id; seg.extra_material_refs = refs;
       seg.target_timerange = { start: t.start, duration: t.duration }; seg.source_timerange = { start: st.start, duration: st.duration };
-      seg.speed = typeof s.speed === 'number' ? s.speed : 1; seg.volume = typeof s.volume === 'number' ? s.volume : 1;
+      seg.speed = typeof s.speed === 'number' ? s.speed : 1; seg.is_tone_modify = typeof s.is_tone_modify === 'boolean' ? s.is_tone_modify : false; seg.volume = typeof s.volume === 'number' ? s.volume : 1;
       seg.clip = null; seg.visible = true; seg.group_id = ''; delete seg.reverse;
       seg.common_keyframes = clone(volKf);
       freshIdsIn(seg, mk);
@@ -2168,7 +2172,7 @@ export class CapCutDraft {
       }
       const warnings = [];
       if (!remove) warnings.push('the speed curve is UNVERIFIED in CapCut: no real project holds one; the field names (curve_speed.speed_points, point objects { x, y }, mode 1), the units (x 0..1 of the source range, y a speed multiplier) and x meaning source time and the straight-line speed between points are our own choice, so the length CapCut shows may differ');
-      if (tr.type === 'audio' || (c.materials?.videos || []).some(m => m.id === s.material_id && m.has_audio !== false)) warnings.push('the sound follows the speed: its pitch changes with it unless CapCut keeps pitch (not set by this tool)');
+      if (tr.type === 'audio' || (c.materials?.videos || []).some(m => m.id === s.material_id && m.has_audio !== false)) warnings.push('the sound follows the speed: its pitch changes with it unless the clip keeps its pitch (set keepPitch with capcut_set_props)');
       if (had && !oldPts) warnings.push('the clip already had a speed curve in a layout this tool does not know; it was replaced');
       if (clipExtras(c, s, 'audio_fades').some(x => x.material.fade_in_duration > 0 || x.material.fade_out_duration > 0) || clipExtras(c, s, 'material_animations').some(x => objs(x.material.animations).length)) if (delta !== 0) warnings.push('the clip length changed: its fades and animations are not refitted (capcut_validate says if they no longer fit)');
       if (clipExtras(c, s, 'transitions').length && delta !== 0) warnings.push('the clip has a transition and its length changed: check the join with the next clip');
@@ -2722,7 +2726,18 @@ export class CapCutDraft {
     const noCrop = edges && p.crop === null && (mat.crop === undefined || (isPlain(mat.crop) && Object.entries(FULL_CROP).every(([k, v]) => mat.crop[k] === v)));   // removing a crop that is not there changes nothing
     return { edges: noCrop ? null : edges, fitEdges: edges, fit, mat, flipH: has('flipH') ? p.flipH : undefined, flipV: has('flipV') ? p.flipV : undefined };
   }
+  // keepPitch (CC-050): the clip's own `is_tone_modify` (video and audio segments; 4 of 17 sped-up audio and 53 of 99 sped-up video clips in real
+  // projects say true, the rest false, and 11 video clips at speed 1 say true). CapCut's menu label for it is "Change audio pitch" (po key
+  // pc_new_speed_keep_pitch), so true = the pitch follows the speed and keepPitch = !is_tone_modify. That polarity is read from the label, not
+  // from a sample that pairs the toggle with the field: UNVERIFIED in CapCut. A clip without the field counts as keeping the pitch.
+  _keepPitchCheck(segId, tr, s, v) {
+    if (typeof v !== 'boolean') throw new Error('keepPitch must be true or false');
+    if (tr.type !== 'video' && tr.type !== 'audio') throw new Error(`segment ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; keepPitch only works on video and audio clips`);
+    const main = findMat(this.content, s.material_id);
+    if (tr.type === 'video' ? !(main[0] === 'videos' && main[1]?.type !== 'photo') : main[0] !== 'audios') throw new Error(`segment ${segId} is ${main[0] === 'drafts' ? 'a compound clip' : main[1]?.type === 'photo' ? 'a photo' : 'not a plain video or audio clip'}; keepPitch only works on video and audio clips`);
+  }
   setProps(segId, props = {}) { const { tr, s } = this._find(segId);
+    if (props.keepPitch !== undefined && props.keepPitch !== null) this._keepPitchCheck(segId, tr, s, props.keepPitch);
     const vis = this._visual(segId, tr, s, props);
     if (vis) {
       if (vis.edges) {          // crop lives in the media material; a material another clip also uses is copied first, so only this clip changes
@@ -2769,6 +2784,7 @@ export class CapCutDraft {
     if (p.opacity != null) seg.clip.alpha = p.opacity;
     }
     if (p.volume != null) seg.volume = p.volume;
+    if (p.keepPitch != null) seg.is_tone_modify = !p.keepPitch;
     if (p.visible != null) seg.visible = p.visible;
     if (p.speed != null) { seg.speed = p.speed; const spId = (seg.extra_material_refs || []).find(id => findMat(this.content, id)[0] === 'speeds'); if (spId) { const [, sp] = findMat(this.content, spId); if (sp) sp.speed = p.speed; } }
   }
