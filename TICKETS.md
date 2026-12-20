@@ -536,11 +536,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Background noise measures lower, and the voice stays in sync.
   - Result: `reduce_noise` (strength 1-100, restore, dryRun) cleans the whole source with ffmpeg afftdn into `Resources/mcp_denoise` and swaps it in; originals kept, re-runs never stack, restore works. Sync verified on mp4/mov/mkv/flv/ts. 3 review rounds. UNVERIFIED in CapCut; checks in CHECKS.md (mcp-check-noise).
 
-- [ ] **CC-107 · Music and sounds** · Size M · Evidence A · Needs CC-010
+- [~] **CC-107 · Music and sounds** · Size M · Evidence A · Needs CC-010
   - Tool: `search_audio(query, kind)`, `add_library_audio(draft, asset, atSec)`
   - Scope: Find and add CapCut songs and sounds already on the Mac, showing any licence information the catalogue holds.
   - Out of scope: Downloading tracks; deciding whether music is safe to post.
   - Done when: One downloaded song and one sound play in CapCut.
+  - Result: `search_audio` (name/id/artist, song/sound, licence info, exact big ids) and `add_library_audio` (adds only items CapCut already downloaded; refuses others, non-audio tracks, ambiguous names; Pro warning). 1 review round, test gaps fixed. UNVERIFIED in CapCut; song/sound kind is inferred; checks in CHECKS.md (mcp-check-music).
 
 - [ ] **CC-108 · Separate vocals** · Size L · Evidence – · Needs CC-022
   - Tool: `separate_vocals(file or segmentId, keep)`

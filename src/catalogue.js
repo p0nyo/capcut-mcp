@@ -6,6 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import { spawn } from 'child_process';
 
 // ---- where the catalogue and the downloaded assets live (override with CAPCUT_CATALOGUE_DIR / CAPCUT_ASSET_CACHE_DIR) ----
@@ -86,18 +87,31 @@ items AS MATERIALIZED (
   UNION ALL
   SELECT cats.cname, i.value FROM b, json_each(b.body, '$.data.category_resources') cr JOIN json_each(CASE WHEN cr.type = 'object' THEN cr.value ELSE '{}' END, '$.effect_item_list') i
     LEFT JOIN cats ON cats.url = b.url AND cats.cid = cr.key WHERE b.url LIKE '/artist/v1/panel/%' AND i.type = 'object')
-SELECT cat, ${FIELDS}, NULL AS artist FROM items
+SELECT cat, ${FIELDS}, NULL AS artist, NULL AS tag, NULL AS dur, NULL AS comm, NULL AS scope, NULL AS paid, NULL AS genres FROM items
 WHERE json_extract(v,'$.common_attr.effect_type') IN (${Object.keys(TYPE_BY_EFFECT_TYPE).join(',')})
 UNION ALL
 SELECT NULL, CAST(json_extract(i.value,'$.id') AS TEXT), json_extract(i.value,'$.web_id'), -1, NULL, json_extract(i.value,'$.title'),
-  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, NULL, NULL, json_extract(i.value,'$.author')
+  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, NULL, NULL, json_extract(i.value,'$.author'),
+  json_extract(i.value,'$.tag'), json_extract(i.value,'$.duration'), json_extract(i.value,'$.is_commerce'), json_extract(i.value,'$.commercial_scope'),
+  json_extract(i.value,'$.paid_type'), json_extract(i.value,'$.genres')
 FROM songs i;`;
 
 const str = v => (v == null || v === '') ? null : String(v);
+// CC-107: what the catalogue holds about one song or sound. Whether it is a sound effect is not a field of its own: it is read from the tag
+// ("Sound effect"), else from genres (only songs have them), else from the length (30 s or less). That reading is ours, not CapCut's.
+function audioInfo(r) {
+  const tag = str(r.tag);
+  let genres = []; try { const g = typeof r.genres === 'string' ? JSON.parse(r.genres) : r.genres; if (Array.isArray(g)) genres = g.filter(x => typeof x === 'string' && x).slice(0, 5); } catch { /* none */ }
+  const dur = Number(r.dur), durationSec = r.dur != null && r.dur !== '' && Number.isFinite(dur) && dur >= 0 ? dur : null;
+  const kind = tag && /sound\s*effect/i.test(tag) ? 'sound' : genres.length ? 'song' : durationSec != null && durationSec <= 30 ? 'sound' : 'song';
+  const flag = v => v == null || v === '' ? null : v === 1 || v === true || v === '1' || v === 'true';
+  const scope = r.scope == null || r.scope === '' || !Number.isFinite(Number(r.scope)) ? null : Number(r.scope);
+  return { kind, tag, genres, durationSec, paidType: str(r.paid), isCommerce: flag(r.comm), commercialScope: scope };
+}
 function toItem(r, label) {
   const name = str(r.name);
   if (!name) return null;
-  if (r.et === -1) return { id: str(r.id), resourceId: str(r.eid), name, type: 'song', category: null, artist: str(r.artist), isPro: r.vip == null ? null : !!r.vip, dbSource: label };
+  if (r.et === -1) return { id: str(r.id), resourceId: str(r.eid), name, type: 'song', category: null, artist: str(r.artist), isPro: r.vip == null ? null : !!r.vip, dbSource: label, audio: audioInfo(r) };
   const type = TYPE_BY_EFFECT_TYPE[r.et];
   if (!type || !str(r.id) && !str(r.eid)) return null;
   const it = { id: str(r.id) || str(r.eid), resourceId: str(r.eid) || str(r.id), name, type, category: str(r.cat)?.trim() || null, isPro: r.vip == null ? null : !!r.vip, dbSource: label };
@@ -346,5 +360,60 @@ export async function findAnimation(query, kind, family = 'video') {
   if (right.length > 1) return { ambiguous: right.slice(0, 8).map(a => ({ id: a.id, name: a.name, kind: a.kind, category: a.category })) };
   if (exact.length) return { wrongKind: [...new Set(exact.map(a => a.kind))] };
   if ((await matches(other)).length) return { otherFamily: true };
+  return { none: true };
+}
+
+// ---- songs and sounds (CC-107) ----
+export const AUDIO_KINDS = ['song', 'sound'];
+export const musicCacheDir = () => process.env.CAPCUT_MUSIC_CACHE_DIR || path.join(path.dirname(assetCacheDir()), 'music');
+const publicAudio = (it, dir) => {
+  const a = it.audio || {}, local = localSong(it.id, dir);
+  return { id: it.id, name: it.name, kind: a.kind || 'song', ...(it.artist && { artist: it.artist }), ...(a.durationSec != null && { durationSec: a.durationSec }), ...(a.genres?.length && { genres: a.genres }), ...(a.tag && { tag: a.tag }),
+    downloaded: local.downloaded,
+    licence: { isPro: it.isPro, paidType: a.paidType, isCommerce: a.isCommerce, commercialScope: a.commercialScope,
+      note: 'As the catalogue holds it: isPro is the paid_type (subscribe = CapCut Pro); isCommerce and commercialScope are CapCut\'s own flags and what their numbers mean is not documented. This is not a ruling on whether the music is safe to post.' },
+    dbSource: it.dbSource };
+};
+// Symlinks: a cache file that is a symlink is followed (statSync), as CapCut itself would; only a listed path with a separator or dots is refused. The list is CapCut's own file and is trusted no further than that.
+// Is the file of this song or sound in CapCut's music cache? CapCut lists it in <cache>/music/downLoadcfg under hex = md5(id) (read-only).
+export function localSong(id, dir = musicCacheDir()) {
+  if (typeof id !== 'string' || !id) return { downloaded: false };
+  try {
+    const list = JSON.parse(fs.readFileSync(path.join(dir, 'downLoadcfg'), 'utf8'))?.list;
+    const hex = crypto.createHash('md5').update(id).digest('hex');
+    const hits = (Array.isArray(list) ? list : []).filter(e => e && e.hex === hex && typeof e.path === 'string' && e.path && !/[\\/]|^\.+$/.test(e.path));
+    for (const e of hits.reverse()) { const f = path.join(dir, e.path); if (fs.statSync(f).isFile()) return { downloaded: true, file: f, writtenPath: inContainer(f) }; }
+  } catch { /* no list, or no file */ }
+  return { downloaded: false };
+}
+export async function searchAudio({ query = '', kind, downloadedOnly = false, limit = 20 } = {}) {
+  if (kind != null && kind !== 'any' && !AUDIO_KINDS.includes(kind)) throw new Error(`unknown kind "${kind}"; use song, sound or any`);
+  const q = norm(String(query).trim());
+  if (!q && kind == null && !downloadedOnly) throw new Error('give a query, a kind (song or sound), or downloadedOnly');
+  const lim = Math.min(100, Math.max(1, Math.floor(Number(limit) || 20)));
+  const idx = await getIndex(), dir = musicCacheDir();
+  const hits = [];
+  for (const it of idx.items) {
+    if (it.type !== 'song') continue;
+    if (kind && kind !== 'any' && it.audio?.kind !== kind) continue;
+    let r = rank(it, q);
+    if (r < 0 && it.artist && norm(it.artist).includes(q)) r = 6;
+    if (r < 0) continue;
+    if (downloadedOnly && !localSong(it.id, dir).downloaded) continue;
+    hits.push([r, it]);
+  }
+  hits.sort((a, b) => a[0] - b[0] || a[1].name.length - b[1].name.length || (a[1].lower < b[1].lower ? -1 : a[1].lower > b[1].lower ? 1 : 0));
+  const results = hits.slice(0, lim).map(([, it]) => publicAudio(it, dir));
+  return { query, kind: kind || 'any', ...(downloadedOnly && { downloadedOnly: true }), total: hits.length, returned: results.length, results,
+    catalogue: { note: 'Only what CapCut has cached on this computer: browse a category in CapCut to add more. Not an online search. Songs and sounds share one list; kind is our reading of the tag, genres and length.', lastChange: idx.newest, indexedAt: new Date(idx.builtAt).toISOString() } };
+}
+// One song or sound by id or exact name, for adding it. { found } or { none } or { ambiguous }. `found` has the public fields plus `file` and `writtenPath` when downloaded.
+export async function findAudio(query, kind) {
+  const q = norm(String(query).trim());
+  const idx = await getIndex(), dir = musicCacheDir();
+  const exact = idx.items.filter(it => it.type === 'song' && (!kind || kind === 'any' || it.audio?.kind === kind) && (norm(it.id) === q || (it.resourceId && norm(it.resourceId) === q) || it.lower === q));
+  const ids = new Map(exact.map(it => [it.id, it]));
+  if (ids.size === 1) { const it = [...ids.values()][0]; return { found: { ...publicAudio(it, dir), ...localSong(it.id, dir) } }; }
+  if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(it => ({ id: it.id, name: it.name, kind: it.audio?.kind, artist: it.artist })) };
   return { none: true };
 }
