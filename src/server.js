@@ -23,7 +23,7 @@ import { projectAssets, projectFill, folderFill, textEffectMaterial } from './te
 import { cloneReason, paramDefs } from './voicefx.js';
 import { findSource, ADJUSTS } from './adjust.js';
 import { HSL_BANDS } from './hsl.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker } from './catalogue.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker, searchAudio, findAudio } from './catalogue.js';
 import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 
@@ -61,6 +61,34 @@ s.tool('capcut_search_assets', `Search names and IDs of the effects, transitions
   { query: z.string().optional().describe('text to look for in names, or an ID; may be empty when type is given'), type: z.enum(ASSET_TYPES).optional().describe('only this kind of asset'),
     limit: z.number().int().min(1).max(100).optional().describe('how many results, default 20, at most 100') },
   wrap(async ({ query, type, limit }) => searchAssets({ query, type, limit })));
+
+s.tool('capcut_search_audio', 'Search the songs and sounds CapCut has cached on this computer (CC-107). Read-only, offline: only what CapCut has listed, not its whole online library. query matches a name, an ID or an artist (case-insensitive; exact ID, exact name, name start, word start, part of a name, artist, in that order). kind: song, sound or any (default). downloadedOnly: only those whose file is already on this computer (found through CapCut\'s music cache list; nothing is downloaded). Each result has id, name, kind, artist, durationSec (whole seconds), genres, downloaded (true or false) and licence: isPro (CapCut Pro), paidType, isCommerce and commercialScope as the catalogue holds them, with a note. The catalogue has no field for song versus sound effect: kind is our reading of its tag, genres and length (UNVERIFIED). The licence fields are shown, not interpreted, and say nothing about whether the music is safe to post.',
+  { query: z.string().optional().describe('name, ID or artist; may be empty when kind or downloadedOnly is given'), kind: z.enum(['song', 'sound', 'any']).optional().describe('default any'),
+    downloadedOnly: z.boolean().optional().describe('only items whose file is already on this computer'), limit: z.number().int().min(1).max(100).optional().describe('default 20, at most 100') },
+  wrap(async ({ query, kind, downloadedOnly, limit }) => searchAudio({ query, kind, downloadedOnly, limit })));
+
+s.tool('capcut_add_library_audio', 'Put a song or sound of CapCut\'s own library, already downloaded on this computer, on an audio track (CC-107). asset: an id or exact name from capcut_search_audio (an ambiguous name lists the ids; kind narrows it). Nothing is downloaded: an item whose file is not in CapCut\'s music cache is refused. The clip is built like the audio clips of add_audio (atSec, durSec, srcStartSec, trackIndex, volume, speed), and the material is written the way CapCut writes library music (type music with music_id for a song, type sound with effect_id for a sound effect, the file in CapCut\'s music cache). The answer repeats the licence fields (see capcut_search_audio) and warns for a Pro item. dryRun: true shows what would be added and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. UNVERIFIED in CapCut: that it opens and plays, and that a library item written like this is not flagged or asked to download again.',
+  { draft: z.string(), ...tlArg, asset: z.string().describe('song or sound id, or exact name'), kind: z.enum(['song', 'sound', 'any']).optional().describe('narrows a name that fits both'),
+    atSec: z.number(), durSec: z.number().optional().describe('default: the whole file'), srcStartSec: z.number().optional(), trackIndex: z.number().int().optional().describe('an audio track (index in the tracks list); default: the first audio track, or a new one'),
+    trackRenderIndex: z.number().int().optional(), volume: z.number().optional(), speed: z.number().optional(), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    if (typeof a.asset !== 'string' || !a.asset.trim()) throw new Error('asset must be a song or sound id or name');
+    const r = await findAudio(a.asset, a.kind);
+    if (r.ambiguous) throw new Error(`"${a.asset}" fits several: ${r.ambiguous.map(x => `${x.id} (${x.name}${x.artist ? ', ' + x.artist : ''}, ${x.kind})`).join('; ')}. Give the id`);
+    if (!r.found) throw new Error(`no song or sound "${a.asset}" in the catalogue (capcut_search_audio shows what CapCut has cached; browse the category in CapCut to add more)`);
+    const f = r.found, warnings = [];
+    if (!f.downloaded) throw new Error(`"${f.name}" (${f.id}) is not downloaded: its file is not in CapCut's music cache. Download it in CapCut first; nothing is downloaded here`);
+    if (f.licence.isPro) warnings.push('this item is marked Pro (paid_type subscribe): CapCut may require a subscription to export it');
+    if (f.licence.isPro == null) warnings.push('the catalogue does not say whether this item is free or Pro');
+    if (f.licence.isCommerce == null) warnings.push('the catalogue holds no commercial-use flag for this item');
+    warnings.push('UNVERIFIED in CapCut: that this clip opens and plays, and that the licence flags mean what they seem to; nothing here says the music is safe to post');
+    const o = optsFrom(a), library = { type: f.kind === 'sound' ? 'sound' : 'music', id: f.id, name: f.name, path: f.writtenPath };
+    const item = { id: f.id, name: f.name, kind: f.kind, ...(f.artist && { artist: f.artist }), licence: f.licence };
+    if (a.dryRun) { view(a.draft, a.timeline); return withWarnings({ draft: a.draft, dryRun: true, wouldAdd: item, atSec: a.atSec, note: 'nothing was changed' }, warnings); }
+    const out = edit(a, 'add_library_audio', d => d.addLibraryAudio(f.file, library, o));
+    const trackIndex = view(a.draft, a.timeline).d.content.tracks.findIndex(t => (t.segments || []).some(x => x.id === out.segmentId));
+    return withWarnings({ draft: a.draft, segmentId: out.segmentId, trackIndex, startSec: a.atSec, endSec: out.endUs / US, asset: item }, warnings);
+  }));
 
 // Reading never opens a session or changes anything. If a session for this project and timeline holds unsaved edits,
 // the read comes from it and says so; otherwise it comes from disk, so it also sees changes made outside.

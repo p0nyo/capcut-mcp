@@ -1666,10 +1666,17 @@ export class CapCutDraft {
     const dur = opts.durUs != null ? opts.durUs : (kind === 'image' ? 5 * US : Math.round((probeDur(file) - (opts.srcStartUs || 0)) / speed));
     if (!(dur > 0)) throw new Error('clip duration must be positive');
     const track = this._resolveTrack(opts, kind === 'audio' ? 'audio' : 'video');   // before adding anything, so a bad track leaves no trace
+    if (opts.library && track.type !== 'audio') throw new Error(`track ${this.content.tracks.indexOf(track)} is a ${track.type} track; library music and sounds go on an audio track`);
     const mat = clone(tpl.mat); mat.id = uid(); mat.path = file.replace(/\\/g, '/'); mat.material_name = path.basename(file); mat.type = type;
     if (kind !== 'audio') { const { w, h } = probeWH(file); mat.width = w; mat.height = h; }
     if (kind === 'audio') { mat.name = path.basename(file); for (const k of ['music_id', 'effect_id', 'resource_id', 'source_from']) if (typeof mat[k] === 'string') mat[k] = ''; }
     if (kind !== 'image') mat.duration = probeDur(file);
+    if (opts.library) {   // CC-107: a song or sound of CapCut's own library, laid out like the ones CapCut writes (type music / sound, its id in music_id / effect_id)
+      const L = opts.library, song = L.type === 'music';
+      Object.assign(mat, { type: L.type, name: L.name, path: L.path, category_name: song ? 'search_audio' : 'heycan_search_sound', category_id: '0', app_id: 1775,
+        music_id: song ? L.id : '', effect_id: song ? '' : L.id, resource_id: '', source_from: '', music_source: '', copyright_limit_type: 'none' });
+      delete mat.material_name;
+    }
     ['local_material_id', 'origin_material_id', 'local_id', 'request_id', 'aigc_history_id', 'aigc_item_id'].forEach(k => { if (k in mat) mat[k] = ''; });
     const matKey = kind === 'audio' ? 'audios' : (kind === 'image' ? 'videos' : 'videos'); // CapCut stores images in videos[]
     this._mats(matKey).push(mat);
@@ -1689,6 +1696,8 @@ export class CapCutDraft {
   addVideo(file, opts = {}) { return this._addMedia('video', file, opts); }
   addImage(file, opts = {}) { return this._addMedia('image', file, opts); }
   addAudio(file, opts = {}) { return this._addMedia('audio', file, opts); }
+  // CC-107: library = { type: 'music' | 'sound', id, name, path } (path as it is written into the project)
+  addLibraryAudio(file, library, opts = {}) { return this._addMedia('audio', file, { ...opts, library }); }
 
   // ---------- replace the file behind one clip (CC-022) ----------
   // Only this clip changes. A material can be shared (the halves of a split clip, a file used twice), so the clip gets a

@@ -20,7 +20,7 @@ const wrap = data => JSON.stringify({ ret: '0', log_id: SECRET.log_id, sign: SEC
 export const byCategory = (kind, ...items) => ({ url: `/artist/v1/effect/get_resources_by_category_id_AAAA_${kind}_App Store`, body: wrap({ effect_item_list: items }) });
 export const panel = (categoryId, categoryName, ...items) => ({ url: `/artist/v1/panel/get_panel_info_BBBB${categoryId}__App Store_get_all_resource`,
   body: wrap({ categories: [{ category_id: categoryId, category_name: categoryName }], category_resources: { [categoryId]: { effect_item_list: items } } }) });
-export const songs = (...list) => ({ url: '/lv/v1/get_collection_songs_CCCC', body: wrap({ songs: list.map(([id, title, author, paid]) => ({ id, web_id: `web${id}`, title, author, paid_type: paid || 'free', preview_url: `https://cdn.invalid/p?token=${SECRET.token}` })) }) });
+export const songs = (...list) => ({ url: '/lv/v1/get_collection_songs_CCCC', body: wrap({ songs: list.map(([id, title, author, paid, extra]) => ({ id, web_id: `web${id}`, title, author, paid_type: paid || 'free', ...extra, preview_url: `https://cdn.invalid/p?token=${SECRET.token}` })) }) });
 
 const lit = s => `'${String(s).replace(/'/g, "''")}'`;
 const inserts = rows => rows.map((r, i) => `INSERT INTO http_cache(url, response_body, version, timestamp) VALUES (${lit(r.url)}, ${lit(r.body)}, 1, ${i});`).join('\n');
