@@ -543,11 +543,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: One downloaded song and one sound play in CapCut.
   - Result: `search_audio` (name/id/artist, song/sound, licence info, exact big ids) and `add_library_audio` (adds only items CapCut already downloaded; refuses others, non-audio tracks, ambiguous names; Pro warning). 1 review round, test gaps fixed. UNVERIFIED in CapCut; song/sound kind is inferred; checks in CHECKS.md (mcp-check-music).
 
-- [ ] **CC-108 · Separate vocals** · Size L · Evidence – · Needs CC-022
+- [!] **CC-108 · Separate vocals** · Size L · Evidence – · Needs CC-022
   - Tool: `separate_vocals(file or segmentId, keep)`
   - Scope: Choose a local model, ask before installing it, then create voice and music files.
   - Out of scope: CapCut's own vocal isolation; separating individual instruments.
   - Done when: Both files match the source length and play in sync.
+  - Result: Blocked, nothing built. No model route fits the install rules: Demucs, Spleeter and Open-Unmix need Python (not allowed), and the only ONNX vocal models (UVR MDX-Net, about 30-70 MB) are hosted on a community GitHub account, not the model authors, with no licence stated. To unblock: accept that source (and allow GitHub release hosts in `src/modelinstall.js`), then build MDX-Net via onnxruntime-node.
 
 ## 7. Smart editing with local substitutes
 
