@@ -529,11 +529,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Beats are within 50 ms on a click track, and cuts land within one frame of them.
   - Result: Built and reviewed (1 review; 3 blockers fixed and tested, not re-reviewed). `capcut_detect_beats` (own detector, no new dependency) and `capcut_cut_to_beats` ("trim" packs clips to the beats by shortening ends; "split" moves nothing). Generated click tracks and music met the 50 ms and one-frame targets; real songs are untried and tempo changes give wrong beats. UNVERIFIED in CapCut: saved beat marks (unit and display). Awaiting Treyson's check.
 
-- [ ] **CC-106 · Noise reduction** · Size M · Evidence – · Needs CC-022
+- [~] **CC-106 · Noise reduction** · Size M · Evidence – · Needs CC-022
   - Tool: `reduce_noise(draft, segmentId, strength)`
   - Scope: Make a cleaned copy with ffmpeg and swap it in, keeping the original.
   - Out of scope: CapCut's AI voice enhancement.
   - Done when: Background noise measures lower, and the voice stays in sync.
+  - Result: `reduce_noise` (strength 1-100, restore, dryRun) cleans the whole source with ffmpeg afftdn into `Resources/mcp_denoise` and swaps it in; originals kept, re-runs never stack, restore works. Sync verified on mp4/mov/mkv/flv/ts. 3 review rounds. UNVERIFIED in CapCut; checks in CHECKS.md (mcp-check-noise).
 
 - [ ] **CC-107 · Music and sounds** · Size M · Evidence A · Needs CC-010
   - Tool: `search_audio(query, kind)`, `add_library_audio(draft, asset, atSec)`

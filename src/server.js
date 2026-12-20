@@ -7,7 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import fs from 'fs';
 import path from 'path';
-import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR, CANVAS_PRESETS } from './core.js';
+import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR, CANVAS_PRESETS, capcutRunning } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
 import { resolveFont } from './fonts.js';
 import { blendModes, findBlendMode, blendNames } from './blend.js';
@@ -133,6 +133,15 @@ s.tool('capcut_detach_audio', 'Put the sound of a video clip on an audio track a
   wrap(async a => {
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.detachAudio(a.segmentId, { dryRun: true }) };
     return edit(a, 'detach_audio', d => ({ draft: a.draft, ...d.detachAudio(a.segmentId) }));
+  }));
+
+s.tool('capcut_reduce_noise', 'Reduce steady background noise (hiss, hum, fan, room noise) in ONE audio clip or video clip with sound (CC-106), locally with ffmpeg\'s FFT denoiser; CapCut\'s own AI voice enhancement is not used. A cleaned COPY of the whole source file is written into the project folder (Resources/mcp_denoise) and the clip is pointed at it; the original file is never changed. An audio clip gets a WAV; a video clip gets a MOV with the picture stream copied unchanged and the sound as PCM (no encoder delay, so sound and picture stay in step). Everything else about the clip stays (trim, speed, effects, keyframes, cut-out, stabilization), and other clips using the same file keep the original. strength 1-100 (default 50, roughly 10 to 30 dB less noise at 50 on made-up speech, about 5 dB at 1); running it again starts from the original, so it never stacks. restore: true points the clip back at the original. The noise is sampled from a pause without speech; without one the result is weaker and a warning says so. The answer gives the measured noise level before and after. The cleaned file is written immediately (not at save) and needs CapCut closed and enough free disk space; capcut_undo or capcut_discard restore the clip but leave the file, which a later run reuses. dryRun: true writes nothing and reports what would happen. Refused with nothing changed: no sound, images, text, compound or reversed clips, a missing file, files over 2 hours, video codecs a MOV cannot carry. A cloned project still points at the files of the project they were made in. Needs ffmpeg. UNVERIFIED in CapCut. Session edit: capcut_save keeps it.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the clip (see capcut_read_timeline)'), strength: z.number().int().min(1).max(100).optional(), restore: z.boolean().optional().describe('go back to the original file (not with strength)'), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const opts = { strength: a.strength, restore: !!a.restore };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.reduceNoise(a.segmentId, { ...opts, dryRun: true }) };
+    if (capcutRunning()) throw new Error('CapCut is running. Quit it first: this tool writes a file into the project folder.');
+    return edit(a, 'reduce_noise', d => ({ draft: a.draft, ...d.reduceNoise(a.segmentId, opts) }));
   }));
 
 // Media tools work on every timeline of the project (a material can be used by several), so they take no `timeline`.

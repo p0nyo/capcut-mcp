@@ -28,4 +28,6 @@ cp.execFileSync = (cmd, args = [], opts) => {
   if (!answer) { process.stderr.write(`fake-system: no answer for ${cmd} ${args.join(' ')}\n`); process.exit(99); }
   return answer();
 };
+// a full disk, for the space checks
+if (process.env.TEST_FREE_BYTES !== undefined) fs.statfsSync = () => ({ bavail: Number(process.env.TEST_FREE_BYTES), bsize: 1 });
 syncBuiltinESMExports();

@@ -10,6 +10,7 @@ import { measureLoudness, MIN_MEASURE_US } from './loudness.js';
 import { DUCK, speechInFile, mergeRanges, duckPoints, duckState, duckRecord, signPoints, keepDuckMark } from './duck.js';
 import { clipFacts } from './transcribe.js';
 import { cutTimes } from './beats.js';
+import { DENOISE, plan as planDenoise, make as makeDenoised, readRecord, writeRecord, levelOf } from './denoise.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
@@ -871,7 +872,7 @@ export function listDrafts() {
 }
 
 // is CapCut running? (writing while open gets clobbered by autosave)
-function capcutRunning() {
+export function capcutRunning() {
   if (process.platform === 'darwin') {
     try { execFileSync('/usr/bin/pgrep', ['-x', 'CapCut']); return true; }
     catch (e) { return e.status !== 1; }   // 1 = no match; anything else is unknown, so assume running
@@ -2275,6 +2276,91 @@ export class CapCutDraft {
         sourceStartSec: +(st.start / US).toFixed(6), speed: seg.speed, volume: seg.volume, videoVolumeWas: wasVolume ?? 1, videoVolume: 0, fadeCopied, volumeKeyframesMoved: volKf.reduce((n, g) => n + objs(g.keyframe_list).length, 0),
         ...(warnings.length && { warnings }) };
     });
+  }
+  // ---------- noise reduction (CC-106, see denoise.js) ----------
+  // Point one clip at a cleaned copy of its file (or back at the original). Only the path changes: the sound has the same
+  // timing and length and the picture is the same stream, so trim, speed, cut-out, stabilization, effects and keyframes all
+  // stay, which is why this is not replaceMedia. A material another clip uses is copied first. A library sound loses its
+  // library ids (CapCut would fetch the library file again); every changed field is remembered in the record beside the copy.
+  // The cleaned file is written here, not at save (other tools read it in the same session); the timeline only on save.
+  // Call inside edit(), or with dryRun.
+  reduceNoise(segId, { strength, restore = false, dryRun = false } = {}) {
+    if (typeof segId !== 'string' || !segId) throw new Error('segmentId must be a clip id');
+    if (restore && strength !== undefined) throw new Error('give strength or restore, not both');
+    const power = strength ?? DENOISE.strength;
+    if (!restore && !(Number.isInteger(power) && power >= 1 && power <= 100)) throw new Error('strength must be a whole number from 1 to 100');
+    const c = this.content, { tr, s } = this._find(segId), what = `segment ${segId}`, warnings = [];
+    if (tr.type !== 'video' && tr.type !== 'audio') throw new Error(`${what} is on a ${tr.type} track; only video and audio clips have sound`);
+    const [key, old] = findMat(c, s.material_id);
+    if (key === 'drafts' || clipExtras(c, s).some(x => x.key === 'drafts')) throw new Error(`${what} is a compound clip; clean the clips inside it`);
+    if (!old || key !== (tr.type === 'audio' ? 'audios' : 'videos')) throw new Error(`${what} is not a plain ${tr.type} clip`);
+    if (old.type === 'photo') throw new Error(`${what} is an image; it has no sound`);
+    if (tr.type === 'video' && old.has_audio === false) throw new Error(`${what} has no sound (the project marks its media as silent)`);
+    if (s.reverse === true) throw new Error(`${what} is reversed: CapCut plays its own reversed file, which this tool cannot clean`);
+    if (typeof old.path !== 'string' || !old.path) throw new Error(`${what} has no media file path`);
+    const abs = resolveStored(old.path, this.dir).abs, record = readRecord(abs, this.dir);
+    if (!record && abs && path.basename(path.dirname(abs)) === DENOISE.dir) throw new Error(`${what} already plays a cleaned file whose record (${path.basename(abs)}.json) is missing, unreadable or does not match it, so it is not cleaned again; restore the original with capcut_replace_media or capcut_undo`);
+    const source = record ? record.source : old.path, sourceAbs = resolveStored(source, this.dir).abs;
+    if (restore && !record) return { segmentId: segId, changed: false, message: `${what} already plays its original file` };
+    if (!sourceAbs || !fs.existsSync(sourceAbs)) throw new Error(`the original file of ${what} is missing: ${source}; nothing was changed`);
+    let target, result;
+    const AUDIO_TYPES = ['music', 'extract_music', 'record', 'sound', 'video_original_sound', 'text_to_audio', 'text_reading'];
+    // only the fields this tool itself changes are taken from the record, and only as text
+    const fields = ['local_material_id', 'origin_material_id', 'local_id', 'request_id', ...(key === 'audios' ? ['type', 'music_id', 'effect_id', 'resource_id', 'source_from', 'music_source', 'category_id'] : [])];
+    const stored = record?.materials?.[old.id] ?? Object.values(record?.materials || {})[0];
+    const saved = Object.fromEntries(fields.filter(k => typeof stored?.[k] === 'string' && stored[k].length <= 500 && typeof old[k] === 'string' && (k !== 'type' || AUDIO_TYPES.includes(stored[k]))).map(k => [k, stored[k]]));
+    if (restore) {
+      target = source;
+      result = { restored: true };
+    } else {
+      const p = planDenoise(sourceAbs, this.dir, { kind: tr.type === 'audio' ? 'audio' : 'video', strength: power, minSec: (old.duration || 0) / 1e6, stored: source });
+      if (p.exists && p.out.replace(/\\/g, '/') === old.path) return { segmentId: segId, changed: false, strength: power, file: old.path, message: `${what} is already cleaned at strength ${power}` };
+      if (!p.noise.pause) warnings.push('no pause without speech was found (at least 0.4 s, 10 dB quieter than the loud parts), so the noise could not be sampled: the reduction is weaker and may touch the voice; listen to it');
+      if (p.info.dropped > 0 && tr.type === 'video') warnings.push('the cleaned video keeps the picture and the first sound stream only (other streams such as extra sound tracks or timecode are left out)');
+      if (clipExtras(c, s, 'vocal_separations').some(x => (x.material.choice ?? 0) !== 0 || !!x.material.production_path)) warnings.push('the clip has CapCut\'s vocal separation on, which plays a file CapCut made from the old sound; turn it off and on again in CapCut');
+      if (tr.type === 'video') {
+        const det = this._detachedAudio({ tr, s, m: old });
+        if (det) warnings.push(`the sound of this clip is also on audio clip ${det}; clean that clip too (this changes only the video clip)`);
+        if (s.volume === 0) warnings.push('the clip is muted, so the change is not heard until its volume is raised');
+      }
+      target = p.out.replace(/\\/g, '/');
+      result = { strength: power, noiseReductionDb: p.settings.nr, ...(record && { previousStrength: record.strength }) };
+      if (dryRun) return { segmentId: segId, dryRun: true, changed: true, ...result, file: target, source, estimatedBytes: p.exists ? 0 : p.bytes, noiseBeforeDb: levelOf(p.db, p.noise.quiet), ...(warnings.length && { warnings }) };
+      const measured = makeDenoised(p);
+      Object.assign(result, measured, { reusedFile: p.exists });
+      if (!(measured.noiseAfterDb <= measured.noiseBeforeDb - 1)) warnings.push('the measured noise is hardly lower; this file may have little steady noise');
+    }
+    if (dryRun) return { segmentId: segId, dryRun: true, changed: true, ...result, file: target, source, ...(warnings.length && { warnings }) };
+    // the material: this clip's own, in place; a copy when another clip uses it
+    const others = [];
+    for (const t of c.tracks || []) for (const x of t.segments || []) if (x !== s && x.material_id === old.id) others.push(x);
+    let nm = old;
+    if (others.length) {
+      nm = clone(old); nm.id = idMaker(c)();
+      if (old.material_id === old.id) nm.material_id = nm.id;
+      const fadeOf = seg => clipExtras(c, seg).find(x => x.key === 'audio_fades')?.material;
+      if (key === 'videos' && 'audio_fade' in nm) {
+        const mine = fadeOf(s);
+        nm.audio_fade = mine ? clone(mine) : null;
+        if (old.audio_fade && mine && old.audio_fade.id === mine.id) { const f = fadeOf(others[0]); old.audio_fade = f ? clone(f) : null; }
+      }
+      c.materials[key].splice(c.materials[key].indexOf(old) + 1, 0, nm);
+      s.material_id = nm.id;
+    }
+    const before = old.path, swap = o => { for (const k of Object.keys(o)) { if (o[k] === before) o[k] = target; else if (o[k] && typeof o[k] === 'object') swap(o[k]); } };
+    swap(nm);
+    if (restore) Object.assign(nm, saved);
+    else {
+      const was = { ...saved };
+      for (const k of fields) {
+        const v = k === 'type' ? 'extract_music' : '';
+        if (typeof nm[k] === 'string' && nm[k] !== v) { if (!(k in was)) was[k] = nm[k]; nm[k] = v; }
+      }
+      const out = resolveStored(target, this.dir).abs, cur = readRecord(out, this.dir);
+      writeRecord(out, { source, strength: power, materials: { ...cur?.materials, [nm.id]: was } });
+      warnings.push('UNVERIFIED in CapCut: that it plays the cleaned file from the project\'s Resources folder and keeps the path when it saves');
+    }
+    return { segmentId: segId, changed: true, ...result, file: nm.path, source, materialId: nm.id, sharedWith: others.map(x => x.id), ...(warnings.length && { warnings }) };
   }
   // ---------- volume and loudness (CC-101) ----------
   // A clip's loudness is `volume`, a LINEAR amplitude factor (1 = unchanged). Real projects (16 timelines, read-only) hold values
