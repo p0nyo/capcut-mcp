@@ -28,6 +28,7 @@ import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 import { scenesInFile, SCENES } from './scenes.js';
 import { silencesInFile, isFiller, PAUSES } from './pauses.js';
+import { TRANSCRIPT, layoutSignature, parseWordIds, planCuts, passagesOf, remember, recall } from './transcript.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -687,6 +688,80 @@ s.tool('capcut_remove_ranges', `Remove the approved time ranges from the timelin
     const rs = a.ranges.map(r => { if (!(r.endSec > r.startSec)) throw new Error(`range ${r.id || ''}: endSec must be after startSec`); return { startUs: sec(r.startSec), endUs: sec(r.endSec), noPad: r.kind === 'filler' }; });
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeRanges(rs, o) };
     return edit(a, 'remove_ranges', d => ({ draft: a.draft, ...d.removeRanges(rs, o) }));
+  }));
+
+// capcut_read_transcript / capcut_keep_transcript (CC-122)
+// The clips of one video/audio track whose speech is read, and the words of each as ids w1, w2 ... in timeline order.
+const transcriptClips = (d, trackIndex) => {
+  const tracks = d.content.tracks || [];
+  let ti = trackIndex;
+  if (ti === undefined) { ti = tracks.findIndex(t => (t.type === 'video' || t.type === 'audio') && (t.segments || []).length); if (ti < 0) throw new Error('there is no video or audio clip on this timeline'); }
+  const tr = tracks[ti];
+  if (!tr) throw new Error(`there is no track ${ti}`);
+  if (tr.type !== 'video' && tr.type !== 'audio') throw new Error(`track ${ti} is a ${tr.type} track; only video and audio tracks have speech`);
+  const clips = [], skipped = [];
+  for (const seg of (tr.segments || []).filter(x => x && x.target_timerange).sort((x, y) => x.target_timerange.start - y.target_timerange.start)) {
+    try { clips.push(clipFacts(d.content, d.dir, tr, ti, seg)); } catch (e) { skipped.push({ segmentId: seg.id, reason: e.message }); }
+  }
+  if (!clips.length) throw new Error(`no clip on track ${ti} can be transcribed${skipped.length ? ': ' + skipped[0].reason : ''}`);
+  for (let i = 1; i < clips.length; i++) if (clips[i].targetStartUs < clips[i - 1].targetStartUs + clips[i - 1].targetDurUs) throw new Error(`clips ${clips[i - 1].segmentId} and ${clips[i].segmentId} overlap on track ${ti}; a transcript needs clips one after the other`);
+  return { ti, clips, skipped, hasTracks: tracks.map((t, i) => ({ i, t })).filter(x => (x.t.type === 'video' || x.t.type === 'audio') && (x.t.segments || []).length).map(x => x.i) };
+};
+const wordView = w => ({ id: w.id, text: w.text, startSec: sec3(w.startUs), endSec: sec3(w.endUs) });
+
+s.tool('capcut_read_transcript', `Read the speech of one video or audio track as numbered words, so that you can choose what to keep with capcut_keep_transcript (CC-122). Changes nothing. trackIndex picks the track (default: the first video or audio track with clips; a voice that exists on two tracks is read from one only); every clip on it is transcribed with the local whisper tool (as capcut_transcribe; trim, position and constant speed are followed) and the words are numbered w1, w2 ... in timeline order across clips, with startSec/endSec on the TIMELINE. The answer lists passages (runs of words with no pause of ${TRANSCRIPT.passageGapUs / US} s or more inside one clip) and is paged: offset (word number to start at, default 0) and limit (default ${TRANSCRIPT.pageWords}, at most ${TRANSCRIPT.maxPageWords}); nextOffset says where the next page starts. The transcript is remembered by this server for capcut_keep_transcript: reading again after nothing changed gives the same ids without transcribing again; capcut_keep_transcript applies its ids to the latest read of this timeline, so pass the transcriptId from this answer to be sure they come from this read; the staleness check only fingerprints the clip layout and media paths, so read again after replacing the contents of a media file; if the clips of the track change (a cut, a move, a trim, a speed change), the ids are stale and the track must be read again. Clips that cannot be transcribed (images, reversed, speed curve, missing media) are listed in skipped. Word times from whisper are approximate. ${LOCAL_NOTE}`,
+  { draft: z.string(), ...tlArg, trackIndex: z.number().int().min(0).optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(TRANSCRIPT.maxPageWords).optional(), ...speechArgs },
+  wrap(async a => {
+    const { d } = view(a.draft, a.timeline), { ti, clips, skipped, hasTracks } = transcriptClips(d, a.trackIndex);
+    for (const c of clips) if (!fs.existsSync(c.file)) throw new Error(`the media file of clip ${c.segmentId} is missing on this computer`);
+    const key = keyOf(a.draft, a.timeline), signature = layoutSignature(clips), want = `${a.language || ''}\0${a.model || ''}`;
+    let t = recall(key);
+    if (!t || t.signature !== signature || t.want !== want) {
+      const words = []; let timingNote;
+      for (const c of clips) {
+        const r = await transcribeClip(c, a); if (r.timingNote) timingNote = r.timingNote;
+        for (const w of r.words) words.push({ text: w.text, startUs: w.startUs, endUs: w.endUs, segmentId: c.segmentId });
+      }
+      words.sort((x, y) => x.startUs - y.startUs || x.endUs - y.endUs);
+      if (words.length > TRANSCRIPT.maxIds) throw new Error(`more than ${TRANSCRIPT.maxIds} words; read a shorter track`);
+      words.forEach((w, i) => { w.id = `w${i + 1}`; });
+      t = { signature, want, trackIndex: ti, words, clips, skipped, timingNote };
+      remember(key, t);
+    }
+    const total = t.words.length, offset = Math.min(a.offset ?? 0, total), limit = a.limit ?? TRANSCRIPT.pageWords, end = Math.min(total, offset + limit);
+    return { draft: a.draft, trackIndex: ti, ...(hasTracks.length > 1 && { otherTracksWithClips: hasTracks.filter(i => i !== ti) }), timesAre: 'seconds on the timeline',
+      transcriptId: signature, wordCount: total, offset, shown: end - offset, ...(end < total && { nextOffset: end }),
+      clips: clips.map(c => ({ segmentId: c.segmentId, startSec: sec3(c.targetStartUs), endSec: sec3(c.targetStartUs + c.targetDurUs), speed: c.speed })),
+      ...(t.skipped.length && { skipped: t.skipped }), ...(t.timingNote && { timingNote: t.timingNote }),
+      passages: passagesOf(t.words, offset, end).map(p => ({ segmentId: p.segmentId, firstId: p.firstId, lastId: p.lastId, startSec: sec3(p.startUs), endSec: sec3(p.endUs), text: p.words.map(w => w.text).join(' '), words: p.words.map(wordView) })),
+      note: 'pass the ids to keep (w3, or ranges like "w5-w9") to capcut_keep_transcript; everything else on this track is removed' };
+  }));
+
+s.tool('capcut_keep_transcript', `Keep only the chosen words of a transcript and remove the rest, closing the gaps (CC-122; ids from capcut_read_transcript of the same project, timeline and track, which must be read first). wordIds lists the words to keep: ids such as "w3" or ranges such as "w5-w9" (kept in transcript order, a repeated id counts once with a warning). Every run of removed words becomes one cut, and the cutting is capcut_remove_ranges: a ripple delete on EVERY track except skipTracks (clips are split at the cut, captions and other clips that cross it are shortened or removed, everything later moves left), so captions and other tracks stay in step. Silence next to a kept word keeps padSec (default ${TRANSCRIPT.padSec}) so speech is not clipped; cuts are moved inward to whole frames, so up to one frame of a removed word can remain. A run of removed words at the start or end of the track is cut out up to the track's edge; pauses between kept words that follow each other are NOT cut (use capcut_find_pauses for those). Refused with nothing changed: no earlier read, or the clips of the track changed since the read (stale ids; read again), an unknown id, an empty list, ids not in transcript order (reordering passages is not supported: moving passages would need every track cut at every passage edge and put back together, and a caption that spans two passages has no right place), and everything capcut_remove_ranges refuses (reversed, speed-curve or compound clips at a cut, a transition at a cut, keyframed captions that would be shortened, markers, a group spanning skipped and cut tracks). Whisper's word times are approximate: dryRun true shows the cuts (cutsSec with the words each removes) and changes nothing, so check them first. Without transcriptId the ids apply to the latest read of this timeline (recommended: pass transcriptId from that read). The stale check only fingerprints the clip layout and media paths, not the contents of a media file: read again after replacing a file. One session edit, one undo step.`,
+  { draft: z.string(), ...tlArg, wordIds: z.array(z.union([z.string().max(30), z.number().int()])).min(1).max(TRANSCRIPT.maxIds), transcriptId: z.string().max(40).optional().describe('the transcriptId of the read these ids come from; refused if the track has changed since'),
+    padSec: z.number().min(0).max(2).optional().describe(`silence kept next to each kept word, default ${TRANSCRIPT.padSec}`), skipTracks: rippleArgs.skipTracks, dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const key = keyOf(a.draft, a.timeline), t = recall(key);
+    if (!t) throw new Error('there is no transcript of this project and timeline in this session; call capcut_read_transcript first; nothing changed');
+    const { d } = view(a.draft, a.timeline), now = transcriptClips(d, t.trackIndex);
+    if (layoutSignature(now.clips) !== t.signature || (a.transcriptId && a.transcriptId !== t.signature)) throw new Error('the transcript is stale: the clips of the track changed since capcut_read_transcript (or the ids come from an older read); read it again and choose the ids again; nothing changed');
+    const nums = parseWordIds(a.wordIds, t.words.length), warnings = [];
+    for (let i = 1; i < nums.length; i++) if (nums[i] < nums[i - 1]) throw new Error(`the ids are not in transcript order (w${nums[i]} comes after w${nums[i - 1]}); reordering passages is not supported, so give the ids in the order of the transcript; nothing changed`);
+    const kept = new Set(nums.map(n => n - 1));
+    if (kept.size < nums.length) warnings.push(`${nums.length - kept.size} repeated id(s) were counted once`);
+    const padUs = a.padSec === undefined ? Math.round(TRANSCRIPT.padSec * US) : sec(a.padSec);
+    const first = t.clips[0], last = t.clips[t.clips.length - 1];
+    const { cuts, skipped } = planCuts(t.words, kept, { padUs, trackStartUs: first.targetStartUs, trackEndUs: last.targetStartUs + last.targetDurUs });
+    const out = { draft: a.draft, trackIndex: t.trackIndex, wordCount: t.words.length, keptCount: kept.size, removedWordCount: t.words.length - kept.size,
+      cutsSec: cuts.map(c => ({ startSec: sec3(c.startUs), endSec: sec3(c.endUs), removesWords: c.firstWord === c.lastWord ? `w${c.firstWord}` : `w${c.firstWord}-w${c.lastWord}`, text: t.words.slice(c.firstWord - 1, c.lastWord).map(w => w.text).join(' ') })),
+      ...(skipped.length && { cutsSkipped: skipped }) };
+    if (t.skipped.length) warnings.push(`${t.skipped.length} clip(s) on the track have no transcript (skipped in the read) and are cut like the rest where a cut passes them`);
+    if (!cuts.length) return { ...out, removedCount: 0, removedSec: 0, note: 'every word is kept; nothing was removed', ...(warnings.length && { warnings }) };
+    const o = { padUs: 0, skipTracks: a.skipTracks, dryRun: !!a.dryRun };   // the padding is already in the cuts
+    const rs = cuts.map(c => ({ startUs: c.startUs, endUs: c.endUs, noPad: true }));
+    const done = a.dryRun ? view(a.draft, a.timeline).d.removeRanges(rs, o) : edit(a, 'keep_transcript', dd => dd.removeRanges(rs, o));
+    const w = [...(done.warnings || []), ...warnings]; delete done.warnings;
+    return { ...out, ...done, ...(w.length && { warnings: w }), ...(!a.dryRun && { note: 'the earlier transcript is stale now; read it again before another keep' }) };
   }));
 
 let BLEND_LIST = ''; try { BLEND_LIST = ' The installed app offers: ' + blendNames(blendModes()).join(', ') + '.'; } catch { /* listed in the error when used */ }
