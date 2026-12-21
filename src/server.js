@@ -26,6 +26,7 @@ import { HSL_BANDS } from './hsl.js';
 import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker, searchAudio, findAudio } from './catalogue.js';
 import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
+import { scenesInFile, SCENES } from './scenes.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -605,6 +606,48 @@ s.tool('capcut_cut_to_beats', 'Make the cuts of a video track fall on beats. Giv
       return { draft: a.draft, ...d.cutToBeats(a.trackIndex, beats, { every: a.every, startBeat: a.startBeat, mode: a.mode, minUs: sec(a.minClipSec), dryRun: a.dryRun }) };
     };
     return a.dryRun ? run(view(a.draft, a.timeline).d) : edit(a, 'cut_to_beats', run);
+  }));
+
+// capcut_detect_scenes / capcut_split_scenes (CC-120)
+const sceneOpts = {
+  sensitivity: z.number().min(0).max(1).optional().describe(`0 to 1, default ${SCENES.defaultSensitivity}: higher finds more (weaker) cuts`),
+  minSceneSec: z.number().min(0.04).max(3600).optional().describe(`shortest scene, default ${SCENES.minSceneSec} s: of two cuts closer than this only the stronger stays`),
+};
+const sceneRange = (a, clip) => ({ ...(clip && { startUs: clip.srcStartUs, durUs: clip.srcDurUs }), sensitivity: a.sensitivity, minSceneSec: a.minSceneSec });
+s.tool('capcut_detect_scenes', `Find the hard cuts of a video, locally (ffmpeg; nothing is sent). Give file, or draft and segmentId (a video clip: only the part it uses is analysed; times are also given on the timeline, following trim, position and constant speed). Answers each cut as the time of the first frame of the new scene (file seconds, and timeline seconds for a clip), with a score from 0 to 1. Variable frame rate is fine (every frame's own time is used). Fades, dissolves and other soft transitions are not counted, only abrupt changes, so a fast flash or a very gradual cut-like change can be missed or doubled; raise sensitivity if cuts are missing, lower it if scenes are split by action or camera moves. Scenes shorter than minSceneSec are merged (the stronger cut stays). Reads at most ${SCENES.maxSec / 3600} hours of picture and stops after ${SCENES.timeoutMs / 60000} minutes (then analyse a shorter part). No cuts gives an empty list. Changes nothing; use capcut_split_scenes to split.`,
+  { file: z.string().optional().describe('a video file (instead of draft and segmentId)'), draft: z.string().optional(), ...tlArg, segmentId: z.string().optional(), ...sceneOpts },
+  wrap(async a => {
+    if (!a.file === !a.segmentId) throw new Error('give either file, or draft and segmentId');
+    const ms = t => +t.toFixed(3);
+    if (a.file) {
+      if (a.draft) throw new Error('draft goes with segmentId, not with file');
+      const file = path.resolve(a.file);
+      if (!fs.existsSync(file)) throw new Error(`there is no file ${a.file}`);
+      const r = scenesInFile(file, sceneRange(a));
+      return { cutCount: r.cuts.length, sceneCount: r.cuts.length + 1, cuts: r.cuts.map(c => ({ sec: ms(c.timeUs / US), score: +c.score.toFixed(3) })) };
+    }
+    if (!a.draft) throw new Error('segmentId needs a draft');
+    const d = view(a.draft, a.timeline).d, clip = d.sceneClip(a.segmentId);
+    if (!fs.existsSync(clip.file)) throw new Error('the clip\'s media file is missing on this computer');
+    const r = scenesInFile(clip.file, sceneRange(a, clip));
+    return { segmentId: a.segmentId, speed: clip.speed, cutCount: r.cuts.length, sceneCount: r.cuts.length + 1,
+      cuts: r.cuts.map(c => ({ sourceSec: ms((clip.srcStartUs + c.timeUs) / US), timelineSec: ms((clip.targetStartUs + c.timeUs / clip.speed) / US), score: +c.score.toFixed(3) })) };
+  }));
+
+s.tool('capcut_split_scenes', 'Split video clips at their hard cuts (CC-120): finds the cuts as capcut_detect_scenes does, then splits each clip there exactly as capcut_split_segment does (each piece keeps trim, speed, keyframes and extras; a fade in stays on the first piece and a fade out on the last, transitions at the outer ends only). Cuts are placed on the first frame of the timeline at or after the cut, following trim, position and constant speed. Give segmentIds (one or several video clips; a file used by several clips is analysed for the part each uses). Refused with nothing changed: a clip that is reversed, has a speed curve, is a compound clip, or a still image. No cuts is not an error: nothing is split and the answer says so. dryRun: true shows the pieces and changes nothing. Session edit, one undo step for all the clips: capcut_save keeps it. Soft transitions (fades, dissolves) are not found.',
+  { draft: z.string(), ...tlArg, segmentIds: z.array(z.string()).min(1).max(200), ...sceneOpts, dryRun: z.boolean().optional() },
+  wrap(async a => {
+    if (new Set(a.segmentIds).size !== a.segmentIds.length) throw new Error('segmentIds has a clip twice');
+    const d = a.dryRun ? view(a.draft, a.timeline).d : get(a.draft, a.timeline), fps = d.content?.fps > 0 ? d.content.fps : 30, found = new Map();
+    for (const id of a.segmentIds) {
+      const clip = d.sceneClip(id);
+      if (!fs.existsSync(clip.file)) throw new Error(`the media file of clip ${id} is missing on this computer`);
+      found.set(id, scenesInFile(clip.file, sceneRange(a, clip)).cuts.map(c => clip.srcStartUs + c.timeUs));
+    }
+    const run = dd => ({ draft: a.draft, clips: a.segmentIds.map(id => ({ ...dd.splitScenes(id, found.get(id), { minUs: Math.round(US / fps) }), cutsFound: found.get(id).length })) });
+    const out = a.dryRun ? run(d) : d.edit('split_scenes', () => run(d));
+    const total = out.clips.reduce((n, c) => n + c.splitCount, 0);
+    return { ...out, splitCount: total, ...(total === 0 && { note: 'no hard cut was found inside the clips, so nothing was split (try a higher sensitivity)' }) };
   }));
 
 let BLEND_LIST = ''; try { BLEND_LIST = ' The installed app offers: ' + blendNames(blendModes()).join(', ') + '.'; } catch { /* listed in the error when used */ }

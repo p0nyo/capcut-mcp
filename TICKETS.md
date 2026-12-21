@@ -554,11 +554,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
 
 These stand in for CapCut AI features that can't be started from a project file. Results will differ from CapCut's.
 
-- [ ] **CC-120 · Scene detection** · Size M · Evidence – · Needs CC-020
+- [~] **CC-120 · Scene detection** · Size M · Evidence – · Needs CC-020
   - Tool: `detect_scenes(file or segmentId, sensitivity)`, `split_scenes`
   - Scope: Find hard cuts with ffmpeg, list them, and split the clip if asked.
   - Out of scope: Soft transitions; describing scenes.
   - Done when: All hard cuts in a test video are found within one frame.
+  - Result: `detect_scenes` (file or segment; sensitivity, min scene length) and `split_scenes` (one undo step; maps source time to timeline through trim, position and speed; snaps to project frames). Hard cuts found within one frame on generated h264, mpeg4, vp8, mkv and variable-rate videos; fades are not counted. 1 review round, minors fixed. UNVERIFIED on real footage and in CapCut; checks in CHECKS.md (mcp-check-scenes).
 
 - [ ] **CC-121 · Remove silences and filler words** · Size L · Evidence – · Needs CC-020, CC-089
   - Tool: `find_pauses(draft, segmentId, minSec)`, `remove_ranges(draft, ranges)`

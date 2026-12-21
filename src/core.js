@@ -8,7 +8,8 @@ import { execFileSync } from 'child_process';
 import { applyMetaSwaps, inspectMedia, resolveStored } from './media.js';
 import { measureLoudness, MIN_MEASURE_US } from './loudness.js';
 import { DUCK, speechInFile, mergeRanges, duckPoints, duckState, duckRecord, signPoints, keepDuckMark } from './duck.js';
-import { clipFacts } from './transcribe.js';
+import { clipFacts, toTimeline } from './transcribe.js';
+import { inSourceRange, frameAtOrAfter } from './scenes.js';
 import { cutTimes } from './beats.js';
 import { DENOISE, plan as planDenoise, make as makeDenoised, readRecord, writeRecord, levelOf } from './denoise.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
@@ -2631,6 +2632,57 @@ export class CapCutDraft {
       warnings: ['UNVERIFIED in CapCut: no real project holds saved beats (user_beats); check that the marks show on the clip and sit on the beat',
         ...(had?.material.enable_ai_beats ? ['CapCut\'s automatic beats are switched on for this clip and were left as they are'] : [])] };
   }
+  // split clip s at each of `cuts` (timeline µs, ascending) that leaves both pieces at least minUs long; a transition stays at the clip's
+  // outer end, a fade in on the first piece and a fade out on the last (shortened to fit, with a warning). Appends to made and warnings.
+  _splitClipAt(s, cuts, minUs, made, warnings) {
+    const c = this.content, end = x => x.target_timerange.start + x.target_timerange.duration, fadeOf = x => clipExtras(c, x, 'audio_fades')[0]?.material;
+    const mustBeCuttable = x => {
+      if (x.reverse === true) throw new Error(`refused, nothing changed: clip ${x.id} is reversed, so which end of its file a cut removes is not known`);
+      if ((findMat(c, x.material_id)[0] !== 'videos') || (typeof x.raw_segment_id === 'string' && x.raw_segment_id) || clipExtras(c, x).some(e => e.key === 'drafts')) throw new Error(`refused, nothing changed: clip ${x.id} is not a plain video or image clip (a compound clip?)`);
+      if (this._speedCurveOf(x)) throw new Error(`refused, nothing changed: clip ${x.id} has a speed curve; remove it first (capcut_set_speed_curve remove)`);
+    };
+    let left = s;
+    const had = { ...fadeOf(s) };
+    for (const at of cuts) {
+      if (at - left.target_timerange.start < minUs || end(left) - at < minUs) continue;
+      mustBeCuttable(left);
+      const fade = fadeOf(left), transitions = clipExtras(c, left, 'transitions');
+      const { right } = this.splitSegment(left.id, at), r = this._find(right).s;
+      for (const x of transitions) removeExtra(c, left, x.id);
+      if (fade?.fade_in_duration > 0 || fade?.fade_out_duration > 0) {
+        this.setFade(left.id, { inUs: Math.min(fade.fade_in_duration || 0, left.target_timerange.duration), outUs: 0 });
+        this.setFade(right, { inUs: 0, outUs: Math.min(fade.fade_out_duration || 0, r.target_timerange.duration) });
+      }
+      this._splitTextAnimations(left, r);
+      made.push({ atSec: at / US, segmentId: left.id, newSegmentId: right });
+      left = r;
+    }
+    const short = [['in', had.fade_in_duration, fadeOf(s)], ['out', had.fade_out_duration, fadeOf(left)]]
+      .filter(([side, was, now]) => left !== s && was > (now?.[`fade_${side}_duration`] || 0));
+    for (const [side, was, now] of short) warnings.push(`the fade ${side} of clip ${s.id} was shortened from ${was / US} s to ${(now?.[`fade_${side}_duration`] || 0) / US} s to fit its piece`);
+  }
+  // ---------- scenes (CC-120) ----------
+  // a video clip's facts for scene detection (file, source range, speed, place); video clips only
+  sceneClip(segId) {
+    const { tr, s } = this._find(segId), ti = this.content.tracks.indexOf(tr);
+    if (tr.type !== 'video') throw new Error(`clip ${segId} is on a ${tr.type} track; scenes are found in video clips only`);
+    try { return clipFacts(this.content, this.dir, tr, ti, s); }
+    catch (e) { throw new Error(e.message.replace('is a still image; it has no speech', 'is a still image; it has no scenes').replace('the speech cannot be placed exactly', 'its cuts cannot be placed exactly').replace('its speech cannot be transcribed', 'its cuts cannot be placed')); }
+  }
+  // Split clip segId at cuts given as SOURCE times (µs in the media file), mapped to the timeline (trim, position and constant speed
+  // followed) and moved to the next frame of the timeline (never earlier than the cut). Same splitting as capcut_split_segment (halves own their extras, keyframes
+  // are cut). A cut closer than minUs to a piece's edge, or off the clip's part of the file, is skipped.
+  splitScenes(segId, sourceCutsUs, { minUs = 100000, dryRun = false } = {}) {
+    if (!Array.isArray(sourceCutsUs) || !sourceCutsUs.every(t => Number.isFinite(t) && t >= 0)) throw new Error('cuts must be times in the file, zero or later');
+    return this._dry(dryRun, () => {
+      const clip = this.sceneClip(segId), { s } = this._find(segId), fps = typeof this.content.fps === 'number' && this.content.fps > 0 ? this.content.fps : 30;
+      const cuts = [...new Set(inSourceRange(sourceCutsUs, clip.srcStartUs, clip.srcStartUs + clip.srcDurUs).map(t => frameAtOrAfter(toTimeline(clip, t), fps)))].sort((a, b) => a - b);
+      const made = [], warnings = [];
+      this._splitClipAt(s, cuts, minUs, made, warnings);
+      this._recalcDuration();
+      return { segmentId: segId, splitCount: made.length, splits: made, pieces: [segId, ...made.map(m => m.newSegmentId)], ...(warnings.length && { warnings }) };
+    });
+  }
   // Cut a video track to the beat. Cut points are every Nth beat, on the nearest frame.
   // mode "trim": the track's clips, in order, are laid back to back from where the first one starts (gaps are closed); each
   //   ends on the next cut point at least minUs after its start, by trimming its END. A clip is never stretched: one that
@@ -2663,29 +2715,7 @@ export class CapCutDraft {
       const report = { trackIndex, mode, every, ...(startBeat > 1 && { startBeat }) };
       if (mode === 'split') {
         const made = [];
-        for (const s of clips) {
-          let left = s;
-          const had = { ...fadeOf(s) };
-          for (const at of cuts) {
-            if (at - left.target_timerange.start < minUs || end(left) - at < minUs) continue;
-            mustBeCuttable(left);
-            const fade = fadeOf(left), transitions = clipExtras(c, left, 'transitions');
-            const { right } = this.splitSegment(left.id, at), r = this._find(right).s;
-            // what belongs to the clip's two ends stays at its own end only
-            for (const x of transitions) removeExtra(c, left, x.id);
-            // and neither may be longer than its piece
-            if (fade?.fade_in_duration > 0 || fade?.fade_out_duration > 0) {
-              this.setFade(left.id, { inUs: Math.min(fade.fade_in_duration || 0, left.target_timerange.duration), outUs: 0 });
-              this.setFade(right, { inUs: 0, outUs: Math.min(fade.fade_out_duration || 0, r.target_timerange.duration) });
-            }
-            this._splitTextAnimations(left, r);
-            made.push({ atSec: at / US, segmentId: left.id, newSegmentId: right });
-            left = r;
-          }
-          const short = [['in', had.fade_in_duration, fadeOf(s)], ['out', had.fade_out_duration, fadeOf(left)]]
-            .filter(([side, was, now]) => left !== s && was > (now?.[`fade_${side}_duration`] || 0));
-          for (const [side, was, now] of short) warnings.push(`the fade ${side} of clip ${s.id} was shortened from ${was / US} s to ${(now?.[`fade_${side}_duration`] || 0) / US} s to fit its piece`);
-        }
+        for (const s of clips) this._splitClipAt(s, cuts, minUs, made, warnings);
         if (!made.length) warnings.push('no beat falls inside a clip of this track, so nothing was split');
         this._recalcDuration();
         return { ...report, splitCount: made.length, splits: made.slice(0, 500), durationSec: c.duration / US, ...(warnings.length && { warnings }) };
