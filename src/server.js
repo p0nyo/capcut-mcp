@@ -27,6 +27,7 @@ import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFi
 import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 import { scenesInFile, SCENES } from './scenes.js';
+import { silencesInFile, isFiller, PAUSES } from './pauses.js';
 
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
@@ -648,6 +649,44 @@ s.tool('capcut_split_scenes', 'Split video clips at their hard cuts (CC-120): fi
     const out = a.dryRun ? run(d) : d.edit('split_scenes', () => run(d));
     const total = out.clips.reduce((n, c) => n + c.splitCount, 0);
     return { ...out, splitCount: total, ...(total === 0 && { note: 'no hard cut was found inside the clips, so nothing was split (try a higher sensitivity)' }) };
+  }));
+
+// capcut_find_pauses / capcut_remove_ranges (CC-121)
+s.tool('capcut_find_pauses', `List the silences and the filler words (um, uh, er, hmm ...) of a video or audio clip, so that you can pick what to cut. Changes nothing. Give draft and segmentId. Silences come from the sound itself (ffmpeg silencedetect: quieter than noiseDb, ${PAUSES.noiseDb} dB by default, at least minSec long on the timeline, default ${PAUSES.minSec} s); filler words come from the transcript (needs the whisper tool of capcut_transcribe; word times are approximate, so give a filler a little room). kinds picks "silence", "filler" or both (default both; without a speech model the silences are still listed, with fillersSkipped saying why). Extra filler words (single words) can be given in fillers. Every item has an id (s1, s2 ... and f1, f2 ...), kind, startSec and endSec on the TIMELINE (the clip's trim and speed are followed: timeline = clip start + (time in the file - source in-point) / speed), sourceStartSec/sourceEndSec in the file, and for a filler its text. Pass the ones you approve, as { kind, startSec, endSec }, to capcut_remove_ranges. Reversed clips and clips with a speed curve are refused. ${LOCAL_NOTE}`,
+  { draft: z.string(), ...tlArg, segmentId: z.string(), minSec: z.number().min(0.05).max(60).optional().describe(`shortest silence listed, default ${PAUSES.minSec}`),
+    noiseDb: z.number().min(-90).max(0).optional().describe(`sound below this level is silence, default ${PAUSES.noiseDb}; raise it (for example -30) when a quiet background hum hides the silences`),
+    kinds: z.array(z.enum(['silence', 'filler'])).min(1).max(2).optional(), fillers: z.array(z.string().min(1).max(30)).max(50).optional().describe('more filler words, one word each'), ...speechArgs },
+  wrap(async a => {
+    const kinds = new Set(a.kinds || ['silence', 'filler']), minSec = a.minSec ?? PAUSES.minSec;
+    const { d } = view(a.draft, a.timeline), clip = clipAudioSource(d.content, d.dir, a.segmentId);
+    if (!fs.existsSync(clip.file)) throw new Error(`the media file of clip ${a.segmentId} is missing on this computer`);
+    const items = [], out = { draft: a.draft, segmentId: a.segmentId, timesAre: 'seconds on the timeline (trim and speed applied)', clipStartSec: sec3(clip.targetStartUs), clipEndSec: sec3(clip.targetStartUs + clip.targetDurUs), speed: clip.speed };
+    const tl = rel => clip.targetStartUs + rel / clip.speed;
+    if (kinds.has('silence')) {
+      silencesInFile(clip.file, { startUs: clip.srcStartUs, durUs: clip.srcDurUs, minSrcSec: minSec * clip.speed, noiseDb: a.noiseDb })
+        .forEach(([x, y], i) => items.push({ id: `s${i + 1}`, kind: 'silence', startSec: sec3(tl(x)), endSec: sec3(tl(y)), durSec: sec3((y - x) / clip.speed), sourceStartSec: sec3(clip.srcStartUs + x), sourceEndSec: sec3(clip.srcStartUs + y) }));
+    }
+    if (kinds.has('filler')) {
+      try {
+        const r = await transcribeClip(clip, a), extra = a.fillers || [];
+        r.words.filter(w => isFiller(w.text, extra)).forEach((w, i) => items.push({ id: `f${i + 1}`, kind: 'filler', text: w.text, startSec: sec3(w.startUs), endSec: sec3(w.endUs), durSec: sec3(w.endUs - w.startUs),
+          sourceStartSec: sec3(clip.srcStartUs + (w.startUs - clip.targetStartUs) * clip.speed), sourceEndSec: sec3(clip.srcStartUs + (w.endUs - clip.targetStartUs) * clip.speed) }));
+        out.wordsHeard = r.words.length; if (r.timingNote) out.timingNote = r.timingNote;
+      } catch (e) { if (kinds.size === 1) throw e; out.fillersSkipped = e.message; }
+    }
+    items.sort((x, y) => x.startSec - y.startSec || x.endSec - y.endSec);
+    return { ...out, silenceCount: items.filter(i => i.kind === 'silence').length, fillerCount: items.filter(i => i.kind === 'filler').length, items: items.slice(0, 1000), ...(items.length > 1000 && { itemsTruncated: true }),
+      note: 'nothing was changed; pass the items you approve to capcut_remove_ranges' };
+  }));
+
+s.tool('capcut_remove_ranges', `Remove the approved time ranges from the timeline and close the gaps (CC-121; the ranges come from capcut_find_pauses, startSec/endSec on the timeline). A ripple delete of each range on EVERY track except skipTracks: video and audio clips that cross a range edge are split there like capcut_split_segment (a fade in stays on the first piece, a fade out on the last), the parts inside are deleted, text/sticker/effect/filter clips (captions) that cross an edge are shortened and the ones fully inside are deleted, and everything after moves left by the range's length, so the tracks stay in step. Ranges that overlap or touch are merged first. Each merged range keeps padSec (default ${PAUSES.padSec}) at both ends, so the edges of speech are not clipped (an end that belongs to a range with kind "filler" keeps no padding: the word is what goes), and is moved inward to whole frames; a range shorter than a frame after that is skipped (listed under skipped). Ranges past the end of the timeline are skipped. Refused with nothing changed: a split of a reversed, speed-curve or compound clip; a clip with a transition at a cut; a shortened caption with keyframes; markers or other time-anchored data in the timeline (as capcut_ripple_delete); a group with clips on a skipped track and on a cut one. skipTracks (for example music that should not be cut) are not moved, so they drift out of step: listed in warnings. Split-off pieces are not in the group of the piece before the cut (as after capcut_split_segment). dryRun true shows the result and changes nothing. One session edit, one undo step: capcut_save keeps it, capcut_undo takes it back.`,
+  { draft: z.string(), ...tlArg, ranges: z.array(z.object({ id: z.string().max(40).optional(), kind: z.enum(['silence', 'filler']).optional().describe('as in capcut_find_pauses; a filler keeps no padding at its own edge, because the word itself is what is removed'), startSec: z.number().min(0), endSec: z.number().positive() })).min(1).max(PAUSES.maxRanges),
+    padSec: z.number().min(0).max(2).optional().describe(`kept on each side of a range, default ${PAUSES.padSec}`), skipTracks: rippleArgs.skipTracks, dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const o = { padUs: a.padSec === undefined ? Math.round(PAUSES.padSec * US) : sec(a.padSec), skipTracks: a.skipTracks, dryRun: !!a.dryRun };
+    const rs = a.ranges.map(r => { if (!(r.endSec > r.startSec)) throw new Error(`range ${r.id || ''}: endSec must be after startSec`); return { startUs: sec(r.startSec), endUs: sec(r.endSec), noPad: r.kind === 'filler' }; });
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeRanges(rs, o) };
+    return edit(a, 'remove_ranges', d => ({ draft: a.draft, ...d.removeRanges(rs, o) }));
   }));
 
 let BLEND_LIST = ''; try { BLEND_LIST = ' The installed app offers: ' + blendNames(blendModes()).join(', ') + '.'; } catch { /* listed in the error when used */ }

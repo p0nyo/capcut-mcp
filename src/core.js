@@ -2683,6 +2683,114 @@ export class CapCutDraft {
       return { segmentId: segId, splitCount: made.length, splits: made, pieces: [segId, ...made.map(m => m.newSegmentId)], ...(warnings.length && { warnings }) };
     });
   }
+  // ---------- remove silences and filler words (CC-121) ----------
+  // Cut time spans out of the whole timeline and close them up (a ripple delete of a span, on every track except skipTracks).
+  // ranges: [{ startUs, endUs, noPad? }] on the timeline; they may overlap or touch (merged first). Each merged span loses padUs at both ends
+  // (so the edges of speech are kept; an end that comes from a noPad range, a filler word, keeps nothing), then moves inward to whole frames; one that is then shorter than a frame is skipped and reported.
+  // Video and audio clips that cross a span edge are split there exactly as splitSegment does (a fade in stays on the first piece, a fade
+  // out on the last; pieces after the cut are not in the group of the piece before it, as after any split); the pieces inside the span are
+  // deleted. Text, sticker, effect and filter clips that cross a span edge are shortened instead of split (a caption stays one clip).
+  // Everything that starts at or after the end of a span moves left by its length. Refused with nothing changed: a split of a reversed,
+  // speed-curve or compound clip; a clip with a transition at a cut; a shortened clip with keyframes; time-anchored data (as rippleDelete);
+  // a group that has clips on a skipped track and on a cut one (it would drift apart).
+  removeRanges(ranges, { padUs = 80000, skipTracks = [], dryRun = false } = {}) {
+    if (!Array.isArray(ranges) || !ranges.length) throw new Error('give at least one range');
+    if (ranges.length > 2000) throw new Error('at most 2000 ranges per call');
+    for (const r of ranges) if (!r || !Number.isSafeInteger(r.startUs) || !Number.isSafeInteger(r.endUs) || r.startUs < 0 || r.endUs <= r.startUs) throw new Error('every range needs startSec zero or later and endSec after it');
+    if (!Number.isSafeInteger(padUs) || padUs < 0 || padUs > 2 * US) throw new Error('padSec must be from 0 to 2');
+    return this._dry(dryRun, () => {
+      this._rippleAnchors();
+      const c = this.content, fps = typeof c.fps === 'number' && c.fps > 0 ? c.fps : 30, frame = Math.round(US / fps);
+      const tracks = this._rippleTracks({ skipTracks }), media = new Set(['video', 'audio']);
+      let end = 0; for (const tr of c.tracks) for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
+      const spans = [], skipped = [], merged = [];   // merged: [start, end, padAtStart, padAtEnd]
+      for (const r of [...ranges].sort((x, y) => x.startUs - y.startUs || x.endUs - y.endUs)) {
+        if (r.startUs >= end) { skipped.push({ startSec: r.startUs / US, endSec: r.endUs / US, reason: 'after the end of the timeline' }); continue; }
+        const e = Math.min(r.endUs, end), pad = r.noPad ? 0 : padUs, last = merged[merged.length - 1];
+        if (last && r.startUs <= last[1]) { if (e > last[1]) { last[1] = e; last[3] = pad; } else if (e === last[1]) last[3] = Math.min(last[3], pad); }
+        else merged.push([r.startUs, e, pad, pad]);
+      }
+      for (const [a0, b0, pa, pb] of merged) {
+        const a = Math.round(Math.ceil((a0 + pa) * fps / US - 1e-6) * US / fps), b = Math.round(Math.floor((b0 - pb) * fps / US + 1e-6) * US / fps);
+        if (b - a < frame - 1) skipped.push({ startSec: a0 / US, endSec: b0 / US, reason: 'shorter than one frame once the padding is kept' });
+        else spans.push([a, b]);
+      }
+      if (!spans.length) return { removedCount: 0, removedSec: 0, spans: [], ...(skipped.length && { skipped }), note: 'nothing was removed' };
+      if (skipTracks.length) {   // groups must not drift apart
+        const kept = new Set(); c.tracks.forEach((tr, i) => { if (!tracks.includes(i)) for (const sg of tr.segments || []) kept.add(sg.id); });
+        let list = []; try { list = this._groups(); } catch {}
+        for (const g of list) if (isPlain(g) && Array.isArray(g.group_members) && g.group_members.some(m => kept.has(m)) && g.group_members.some(m => !kept.has(m))) throw new Error(`refused, nothing changed: group ${g.id} has clips on a skipped track and on a track that would be cut, so they would drift apart; ungroup them first or do not skip that track`);
+      }
+      const before = new Map(); for (const tr of c.tracks) for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) before.set(sg.id, sg.target_timerange.start);
+      const durBefore = c.duration, deleted = new Set(), warnings = [], stats = { splits: 0, shortened: 0 };
+      const hasTransition = sg => refList(sg).some(id => findMat(c, id)[0] === 'transitions');
+      const edgesOf = sg => [sg.target_timerange.start, sg.target_timerange.start + sg.target_timerange.duration];
+      const valid = tr => (tr.segments || []).filter(sg => isPlain(sg) && isPlain(sg.target_timerange));
+      const cutSpan = (a, b) => {
+        const d = b - a;
+        for (const ti of tracks) {   // every check before anything of this span changes
+          const tr = c.tracks[ti], isMedia = media.has(tr.type), ordered = valid(tr).sort((x, y) => x.target_timerange.start - y.target_timerange.start);
+          const touched = new Set(ordered.filter(sg => { const [t0, t1] = edgesOf(sg); return t0 < b && t1 > a; }).map(sg => sg.id));
+          ordered.forEach((sg, i) => {
+            const [t0, t1] = edgesOf(sg), nxt = ordered[i + 1];
+            if (isMedia && hasTransition(sg) && (touched.has(sg.id) || (nxt && touched.has(nxt.id) && nxt.target_timerange.start === t1))) throw new Error(`refused, nothing changed: clip ${sg.id} has a transition at a place that would be cut (take the transition off first)`);
+            const crosses = (t0 < a && t1 > a) || (t0 < b && t1 > b);
+            if (!touched.has(sg.id) || !crosses) return;
+            if (isMedia) {
+              if (sg.reverse === true) throw new Error(`refused, nothing changed: clip ${sg.id} is reversed, so which end of its file a cut removes is not known`);
+              if (this._speedCurveOf(sg)) throw new Error(`refused, nothing changed: clip ${sg.id} has a speed curve; remove it first (capcut_set_speed_curve remove)`);
+              if ((typeof sg.raw_segment_id === 'string' && sg.raw_segment_id) || findMat(c, sg.material_id)[0] === 'drafts') throw new Error(`refused, nothing changed: clip ${sg.id} is a compound clip and cannot be cut`);
+            } else if (Array.isArray(sg.common_keyframes) && sg.common_keyframes.some(g => isPlain(g) && Array.isArray(g.keyframe_list) && g.keyframe_list.length)) throw new Error(`refused, nothing changed: ${tr.type} clip ${sg.id} has keyframes and would be shortened by a cut (remove its keyframes first)`);
+          });
+        }
+        for (const ti of tracks) {
+          const tr = c.tracks[ti], isMedia = media.has(tr.type), gone = [], shift = [];
+          if (isMedia) {
+            for (const at of [a, b]) for (const sg of valid(tr).filter(x => edgesOf(x)[0] < at && edgesOf(x)[1] > at)) {
+              const fade = clipExtras(c, sg, 'audio_fades')[0]?.material, wasFirst = edgesOf(sg)[0] >= a;
+              for (const x of clipExtras(c, sg, 'transitions')) removeExtra(c, sg, x.id);
+              const { right } = this.splitSegment(sg.id, at), r = this._find(right).s;
+              stats.splits++;
+              if (fade?.fade_in_duration > 0 || fade?.fade_out_duration > 0) {
+                this.setFade(sg.id, { inUs: Math.min(fade.fade_in_duration || 0, sg.target_timerange.duration), outUs: 0 });
+                this.setFade(right, { inUs: 0, outUs: Math.min(fade.fade_out_duration || 0, r.target_timerange.duration) });
+                if (at === a && fade.fade_out_duration > 0 && r.target_timerange.start + r.target_timerange.duration <= b) warnings.push(`the fade out of clip ${sg.id} was in the removed part, so the piece before the cut has none`);
+                if (at === b && fade.fade_in_duration > 0 && wasFirst) warnings.push(`the fade in of clip ${sg.id} was in the removed part, so the piece after the cut has none`);
+              }
+            }
+            for (const sg of valid(tr)) { const [t0, t1] = edgesOf(sg); if (t0 >= a && t1 <= b) gone.push(sg); else if (t0 >= b) shift.push(sg); }
+          } else {
+            for (const sg of valid(tr)) {
+              const t = sg.target_timerange, t0 = t.start, t1 = t0 + t.duration;
+              if (t0 >= b) { shift.push(sg); continue; }
+              if (t1 <= a) continue;
+              if (t0 >= a && t1 <= b) { gone.push(sg); continue; }
+              stats.shortened++;
+              if (t0 < a && t1 <= b) t.duration = a - t0;       // the end is cut off
+              else if (t0 < a) t.duration -= d;                 // the cut is in the middle
+              else { t.start = a; t.duration = t1 - b; }        // the beginning is cut off: it now starts where the cut was
+              if (tr.type !== 'text' && isPlain(sg.source_timerange) && sg.source_timerange.duration > 0) sg.source_timerange.duration = Math.max(1, Math.round(sg.source_timerange.duration * t.duration / (t1 - t0)));
+              if (clipExtras(c, sg, 'material_animations').length) warnings.push(`${tr.type} clip ${sg.id} was shortened and has an animation; check that its out animation still ends the clip`);
+            }
+          }
+          for (const g of gone) deleted.add(g.id);
+          tr.segments = tr.segments.filter(sg => !gone.includes(sg));
+          this._dropEffects(gone);
+          for (const sg of shift) sg.target_timerange.start -= d;
+        }
+      };
+      for (const [a, b] of [...spans].reverse()) cutSpan(a, b);
+      this._leaveGroups(deleted);
+      const moves = [];
+      c.tracks.forEach((tr, ti) => { for (const sg of tr.segments || []) { const was = before.get(sg.id); if (was !== undefined && isPlain(sg.target_timerange) && was !== sg.target_timerange.start) moves.push({ id: sg.id, ti, from: was, to: sg.target_timerange.start }); } });
+      if (skipTracks.some(i => (c.tracks[i].segments || []).length)) warnings.push(`skipped tracks (${skipTracks.join(', ')}) were not cut or moved, so they no longer line up with the rest`);
+      const r = this._rippleReport(moves, { durBefore, removedCount: spans.length, removedSec: spans.reduce((n, [a, b]) => n + b - a, 0) / US, padSec: padUs / US,
+        spans: spans.map(([a, b]) => ({ startSec: a / US, endSec: b / US })), ...(skipped.length && { skipped }), splitCount: stats.splits, deletedCount: deleted.size, shortenedCount: stats.shortened, tracks });
+      const all = [...new Set([...(r.warnings || []), ...warnings])];
+      if (all.length) r.warnings = all;
+      return r;
+    });
+  }
   // Cut a video track to the beat. Cut points are every Nth beat, on the nearest frame.
   // mode "trim": the track's clips, in order, are laid back to back from where the first one starts (gaps are closed); each
   //   ends on the next cut point at least minUs after its start, by trimming its END. A clip is never stretched: one that

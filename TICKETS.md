@@ -561,11 +561,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: All hard cuts in a test video are found within one frame.
   - Result: `detect_scenes` (file or segment; sensitivity, min scene length) and `split_scenes` (one undo step; maps source time to timeline through trim, position and speed; snaps to project frames). Hard cuts found within one frame on generated h264, mpeg4, vp8, mkv and variable-rate videos; fades are not counted. 1 review round, minors fixed. UNVERIFIED on real footage and in CapCut; checks in CHECKS.md (mcp-check-scenes).
 
-- [ ] **CC-121 · Remove silences and filler words** · Size L · Evidence – · Needs CC-020, CC-089
+- [~] **CC-121 · Remove silences and filler words** · Size L · Evidence – · Needs CC-020, CC-089
   - Tool: `find_pauses(draft, segmentId, minSec)`, `remove_ranges(draft, ranges)`
   - Scope: List silences and words like "um" first, then remove the approved ones, with a little padding.
   - Out of scope: Cutting without showing the list.
   - Done when: Approved ranges are gone, speech isn't clipped, and other tracks stay in sync.
+  - Result: `find_pauses` lists silences (ffmpeg) and filler words (local whisper) and changes nothing; `remove_ranges` ripples out only approved ranges on every track (padding default 0.08 s, skipTracks, dry run, one undo step; frame snapping, trim/speed mapping, fades, groups, captions/stickers/effects handled; risky cases refused with nothing changed). Sync across tracks measured. 1 review round, minors fixed. UNVERIFIED on real recorded speech and in CapCut; whisper can miss fillers; checks in CHECKS.md (mcp-check-pauses).
 
 - [ ] **CC-122 · Edit by transcript** · Size L · Evidence – · Needs CC-121
   - Tool: `read_transcript(draft)`, `keep_transcript(draft, wordIds)`
