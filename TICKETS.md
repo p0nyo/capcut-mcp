@@ -568,11 +568,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: Approved ranges are gone, speech isn't clipped, and other tracks stay in sync.
   - Result: `find_pauses` lists silences (ffmpeg) and filler words (local whisper) and changes nothing; `remove_ranges` ripples out only approved ranges on every track (padding default 0.08 s, skipTracks, dry run, one undo step; frame snapping, trim/speed mapping, fades, groups, captions/stickers/effects handled; risky cases refused with nothing changed). Sync across tracks measured. 1 review round, minors fixed. UNVERIFIED on real recorded speech and in CapCut; whisper can miss fillers; checks in CHECKS.md (mcp-check-pauses).
 
-- [ ] **CC-122 · Edit by transcript** · Size L · Evidence – · Needs CC-121
+- [~] **CC-122 · Edit by transcript** · Size L · Evidence – · Needs CC-121
   - Tool: `read_transcript(draft)`, `keep_transcript(draft, wordIds)`
   - Scope: Read speech as numbered words, then keep, remove or reorder passages.
   - Out of scope: Generating new speech.
   - Done when: The cut matches the chosen words, and captions still line up.
+  - Result: `read_transcript` numbers the speech on one track as words (w1..wN, timeline times, paged, trim and speed followed); `keep_transcript` keeps the chosen words and cuts every removed run on all tracks through `removeRanges` (silence-only padding, dry run, one undo step; stale or unknown ids, out-of-order ids and empty lists refused). Reordering passages is refused (documented). Measured: sound left matches the kept words, captions and picture stay in line; real whisper on synthesized speech gave the expected text. 1 review round, minors fixed. UNVERIFIED on real recorded speech and in CapCut; checks in CHECKS.md (mcp-check-transcript).
 
 - [ ] **CC-123 · Reframe for another ratio** · Size L · Evidence – · Needs CC-030, CC-047
   - Tool: `reframe(draft, timeline, ratio)`
