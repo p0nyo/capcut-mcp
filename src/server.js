@@ -176,6 +176,15 @@ s.tool('capcut_reduce_noise', 'Reduce steady background noise (hiss, hum, fan, r
     return edit(a, 'reduce_noise', d => ({ draft: a.draft, ...d.reduceNoise(a.segmentId, opts) }));
   }));
 
+s.tool('capcut_remove_background', 'Remove the background of ONE video clip or image clip (CC-124), locally: Apple\'s own Vision foreground mask (macOS 14+, part of the operating system: nothing is downloaded or installed, no account) cuts out the people, animals and objects that stand out, frame by frame. A COPY of the whole source file with a transparent background is written into the project folder (Resources/mcp_cutout) and the clip is pointed at it; the original file is never changed. A video gets a ProRes 4444 MOV with an alpha channel (large: roughly 1 to 2 bytes per pixel and frame) and its sound as PCM, an image gets a PNG with alpha. Everything else about the clip stays (trim, speed, keyframes, effects, position and scale), and other clips using the same file keep the original. The layer below shows through only if the clip is on an overlay track above another clip (on the main track the hole is black; a warning says so). dryRun: true writes nothing and reports the frames, the estimated seconds and bytes, the free disk space and the file; always run it first on a long clip, and a run is refused when the disk cannot hold the copy plus 2 GB spare. restore: true points the clip back at the original. The first real run compiles a small Swift helper with the machine\'s own swiftc (Xcode command line tools; nothing is installed for you) into the tool\'s .build folder. Limits: up to 9000 frames (about 5 minutes), no rotated files, pictures that start late, reversed or compound clips; the matte is made at up to 960 px wide frame by frame, so edges are soft and can flicker; a clip with no subject found in any frame is refused. The copy is written immediately (not at save), needs CapCut closed; capcut_undo or capcut_discard restore the clip but leave the file, which a later run reuses. Needs ffmpeg. UNVERIFIED in CapCut (that it plays the alpha). Session edit: capcut_save keeps it.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the clip (see capcut_read_timeline)'), restore: z.boolean().optional().describe('go back to the original file'), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const opts = { restore: !!a.restore };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.removeBackground(a.segmentId, { ...opts, dryRun: true }) };
+    if (capcutRunning()) throw new Error('CapCut is running. Quit it first: this tool writes a file into the project folder.');
+    return edit(a, 'remove_background', d => ({ draft: a.draft, ...d.removeBackground(a.segmentId, opts) }));
+  }));
+
 // Media tools work on every timeline of the project (a material can be used by several), so they take no `timeline`.
 const mediaTimelines = (draft, live) => listTimelines(draft).timelines.filter(t => t.present).map(t => {
   const id = t.id ?? undefined, { d, unsaved } = live ? { d: get(draft, id), unsaved: false } : view(draft, id);
