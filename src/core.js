@@ -12,6 +12,7 @@ import { clipFacts, toTimeline } from './transcribe.js';
 import { inSourceRange, frameAtOrAfter } from './scenes.js';
 import { cutTimes } from './beats.js';
 import { DENOISE, plan as planDenoise, make as makeDenoised, readRecord, writeRecord, levelOf } from './denoise.js';
+import { CUTOUT, plan as planCutout, make as makeCutout, readRecord as readCutoutRecord, writeRecord as writeCutoutRecord, segmenter as cutoutSegmenter, segmenterStatus } from './cutout.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
@@ -2371,6 +2372,81 @@ export class CapCutDraft {
       const out = resolveStored(target, this.dir).abs, cur = readRecord(out, this.dir);
       writeRecord(out, { source, strength: power, materials: { ...cur?.materials, [nm.id]: was } });
       warnings.push('UNVERIFIED in CapCut: that it plays the cleaned file from the project\'s Resources folder and keeps the path when it saves');
+    }
+    return { segmentId: segId, changed: true, ...result, file: nm.path, source, materialId: nm.id, sharedWith: others.map(x => x.id), ...(warnings.length && { warnings }) };
+  }
+  // ---------- background removal (CC-124, see cutout.js) ----------
+  // Point one video or image clip at a copy of its file whose background is transparent (or back at the original). Only the path
+  // changes: the copy has the same size, frame rate and length, so trim, speed, keyframes, effects and the sound all stay, which is
+  // why this is not replaceMedia. A material another clip uses is copied first. The copy is written here, not at save; the
+  // timeline only on save. Call inside edit(), or with dryRun.
+  removeBackground(segId, { restore = false, dryRun = false } = {}) {
+    if (typeof segId !== 'string' || !segId) throw new Error('segmentId must be a clip id');
+    const c = this.content, { tr, s } = this._find(segId), what = `segment ${segId}`, warnings = [];
+    if (tr.type !== 'video') throw new Error(`${what} is on a ${tr.type} track; only video and image clips have a background`);
+    const [key, old] = findMat(c, s.material_id);
+    if (key === 'drafts' || clipExtras(c, s).some(x => x.key === 'drafts')) throw new Error(`${what} is a compound clip; remove the background of the clips inside it`);
+    if (!old || key !== 'videos') throw new Error(`${what} is not a plain video or image clip`);
+    if (s.reverse === true) throw new Error(`${what} is reversed: CapCut plays its own reversed file, which this tool cannot cut out`);
+    if (typeof old.path !== 'string' || !old.path) throw new Error(`${what} has no media file path`);
+    const abs = resolveStored(old.path, this.dir).abs, record = readCutoutRecord(abs, this.dir);
+    if (!record && abs && path.basename(path.dirname(abs)) === CUTOUT.dir) throw new Error(`${what} already plays a cut-out file whose record (${path.basename(abs)}.json) is missing, unreadable or does not match it, so it is not cut out again; restore the original with capcut_replace_media or capcut_undo`);
+    const source = record ? record.source : old.path, sourceAbs = resolveStored(source, this.dir).abs;
+    if (restore && !record) return { segmentId: segId, changed: false, message: `${what} already plays its original file` };
+    if (!sourceAbs || !fs.existsSync(sourceAbs)) throw new Error(`the original file of ${what} is missing: ${source}; nothing was changed`);
+    const kind = old.type === 'photo' ? 'image' : 'video';
+    const fields = ['local_material_id', 'origin_material_id', 'local_id', 'request_id'];
+    const stored = record?.materials?.[old.id] ?? Object.values(record?.materials || {})[0];
+    const saved = Object.fromEntries(fields.filter(k => typeof stored?.[k] === 'string' && stored[k].length <= 500 && typeof old[k] === 'string').map(k => [k, stored[k]]));
+    let target, result;
+    if (restore) {
+      target = source;
+      result = { restored: true };
+    } else {
+      if (record) return { segmentId: segId, changed: false, file: old.path, source, message: `${what} already plays a copy with the background removed (use restore: true to go back)` };
+      const p = planCutout(sourceAbs, this.dir, { kind, stored: source });
+      if (!dryRun) cutoutSegmenter();
+      else {
+        const st = segmenterStatus();
+        if (st === 'unavailable') warnings.push('the cut-out helper cannot be built or run on this machine (needs macOS 14 or newer and the Swift compiler from Xcode or its command line tools), so a real run would be refused');
+        else if (st === 'will compile') warnings.push('the cut-out helper is not built yet; the first real run compiles it with swiftc (a few seconds, written to the tool\'s .build folder)');
+      }
+      if (p.info.variableRate) warnings.push('the file has a variable frame rate; the copy has a constant one, so frames are repeated or dropped where it varied');
+      if (c.tracks.indexOf(tr) === 0) warnings.push('this clip is on the main track: nothing is below it, so the removed background shows black (only a clip placed above another one shows the layer below)');
+      if (old.matting?.flag || clipExtras(c, s).some(x => /matting|cutout/i.test(x.key))) warnings.push('the clip already has CapCut\'s own cut-out turned on; turn it off in CapCut');
+      if (kind === 'video' && s.volume === 0) warnings.push('the clip is muted; the sound in the copy is unchanged');
+      target = p.out.replace(/\\/g, '/');
+      result = { kind, frames: p.frames, estimatedSeconds: p.estimatedSeconds, estimatedBytes: p.exists ? 0 : p.estimatedBytes, freeBytes: p.freeBytes, ...(p.copies === 2 && { diskNote: 'the disk check counts the output size twice because the clip has sound: the picture is written first, then copied together with the sound' }), codec: kind === 'image' ? 'png (rgba)' : 'prores 4444 (ffprobe shows yuva444p12le)' };
+      if (dryRun) return { segmentId: segId, dryRun: true, changed: true, ...result, file: target, source, ...(warnings.length && { warnings }) };
+      const made = makeCutout(p);
+      Object.assign(result, made);
+      if (made.framesWithoutSubject > 0) warnings.push(`no subject was found in ${made.framesWithoutSubject} of ${made.framesCut} frames: the copy is fully transparent there`);
+      if (made.framesAllSubject > 0) warnings.push(`${made.framesAllSubject} frames were judged to be all subject: the background is kept there`);
+      warnings.push('the matte is made frame by frame at up to 960 px wide and scaled up, so edges are soft and can flicker; look at it in motion');
+      warnings.push('UNVERIFIED in CapCut: that it plays the ProRes 4444 / PNG copy with its alpha channel and keeps the path when it saves');
+    }
+    if (dryRun) return { segmentId: segId, dryRun: true, changed: true, ...result, file: target, source, ...(warnings.length && { warnings }) };
+    const others = [];
+    for (const t of c.tracks || []) for (const x of t.segments || []) if (x !== s && x.material_id === old.id) others.push(x);
+    let nm = old;
+    if (others.length) {
+      nm = clone(old); nm.id = idMaker(c)();
+      if (old.material_id === old.id) nm.material_id = nm.id;
+      if ('audio_fade' in nm) {
+        const mine = clipExtras(c, s).find(x => x.key === 'audio_fades')?.material;
+        nm.audio_fade = mine ? clone(mine) : null;
+      }
+      c.materials[key].splice(c.materials[key].indexOf(old) + 1, 0, nm);
+      s.material_id = nm.id;
+    }
+    const before = old.path, swap = o => { for (const k of Object.keys(o)) { if (o[k] === before) o[k] = target; else if (o[k] && typeof o[k] === 'object') swap(o[k]); } };
+    swap(nm);
+    if (restore) Object.assign(nm, saved);
+    else {
+      const was = { ...saved };
+      for (const k of fields) if (typeof nm[k] === 'string' && nm[k] !== '') { if (!(k in was)) was[k] = nm[k]; nm[k] = ''; }
+      const out = resolveStored(target, this.dir).abs, cur = readCutoutRecord(out, this.dir);
+      writeCutoutRecord(out, { source, kind, materials: { ...cur?.materials, [nm.id]: was } });
     }
     return { segmentId: segId, changed: true, ...result, file: nm.path, source, materialId: nm.id, sharedWith: others.map(x => x.id), ...(warnings.length && { warnings }) };
   }

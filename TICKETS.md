@@ -582,11 +582,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: The subject stays in frame on a test clip, and movement isn't jittery.
   - Result: `reframe` works on a copy: sets the ratio, scales each picture clip to fill the frame, and follows the main subject with smoothed, thinned position keyframes (local ffmpeg heuristic, no model download; `focus` fixed point or manual list as override). Measured on generated clips: subject in frame at every sampled frame, no sign flips, at most 30 keyframes; warnings for scene cuts, many held samples and competing objects. Compound, reversed and speed-curve clips refused. 1 review round, minors fixed. UNVERIFIED in CapCut: position unit, turn direction and flip order; heuristic is not a real detector; checks in CHECKS.md (mcp-check-reframe).
 
-- [ ] **CC-124 · Background removal** · Size L · Evidence – · Needs CC-022
+- [~] **CC-124 · Background removal** · Size L · Evidence – · Needs CC-022
   - Tool: `remove_background(draft, segmentId)`
   - Scope: Choose a local model, ask before installing it, then render a copy with a transparent background that CapCut can play.
   - Out of scope: CapCut's auto cutout; hand-painted fixes.
   - Done when: The layer below shows through in CapCut. Time and disk use are reported first.
+  - Result: `remove_background` renders a copy of a clip with the background removed using Apple's built-in Vision foreground mask (small Swift helper compiled locally with the machine's own swiftc into a git-ignored folder; nothing downloaded, no model, no account). Video becomes ProRes 4444 with alpha (checked with ffprobe), stills become RGBA PNG; sound kept; edits kept; original untouched; restore; dry run reports frames, estimated time, size and free disk first and refuses when disk is short. Matte is frame by frame (soft edges, flicker possible; quality on real footage untested). 1 review round, minors fixed. UNVERIFIED: that CapCut plays the alpha and the layer below shows through; checks in CHECKS.md (mcp-check-background).
 
 - [ ] **CC-125 · Text-to-speech** · Size M · Evidence – · Needs CC-088
   - Tool: `speak(draft, text or captionTrack, voice, atSec)`
