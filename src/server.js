@@ -27,6 +27,7 @@ import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFi
 import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 import { scenesInFile, SCENES } from './scenes.js';
+import { REFRAME, SAMPLE_LIMITS } from './reframe.js';
 import { silencesInFile, isFiller, PAUSES } from './pauses.js';
 import { TRANSCRIPT, layoutSignature, parseWordIds, planCuts, passagesOf, remember, recall } from './transcript.js';
 
@@ -650,6 +651,38 @@ s.tool('capcut_split_scenes', 'Split video clips at their hard cuts (CC-120): fi
     const out = a.dryRun ? run(d) : d.edit('split_scenes', () => run(d));
     const total = out.clips.reduce((n, c) => n + c.splitCount, 0);
     return { ...out, splitCount: total, ...(total === 0 && { note: 'no hard cut was found inside the clips, so nothing was split (try a higher sensitivity)' }) };
+  }));
+
+// capcut_reframe (CC-123)
+const REFRAME_RATIOS = Object.keys(CANVAS_PRESETS).filter(r => r !== 'original');
+const rl = k => `${SAMPLE_LIMITS[k][0]} to ${SAMPLE_LIMITS[k][1]}`;
+s.tool('capcut_reframe', `Make a COPY of a project at another aspect ratio and reframe it (CC-123): the copy gets the new ratio and its standard size (as capcut_set_canvas: ${REFRAME_RATIOS.join(', ')}), every video and image clip of the video tracks is scaled to FILL the frame (no bars), and the picture is moved to keep the main subject near the middle, with smooth position keyframes. The original project is never changed. The copy is made with capcut_clone_draft's rules (CapCut must be closed; the original must have no unsaved edits) and named newName (default "<draft> <ratio>", e.g. "Trip 9x16"); the reframe is then a session edit on the copy (one undo step): call capcut_save with draft = the copy's name to keep it. Only the named timeline (default the main one) is reframed; the copy's other timelines are copies of the original's. WHAT FINDS THE SUBJECT: no detection model is downloaded or used. ffmpeg shrinks pictures taken every sampleSec seconds (default ${REFRAME.sampleSec}) to 128x128 grey, and plain code finds the most standing-out blob of local contrast (a bright or dark thing against a calmer background). It does not know people or faces; a busy background or several competing things can mislead it, a flat picture holds the camera still, and the answer reports how many pictures were held for lack of a clear subject. A real detector is a possible later ticket. focus overrides it: { x, y } (fixed) or [{ timeSec, x, y }] (hand-placed, straight lines between, timeSec from the clip's start on the timeline); x and y are 0 to 1 of the picture in the file from the top left, before crop, flip and turn. focus applies to every clip reframed in the call, so give segmentIds for one clip. SMOOTHING (no jitter): low-confidence pictures hold the last good position; a lone wrong picture is dropped (median of three); smoothSec (${rl('smoothSec')}, default ${REFRAME.smoothSec}) smooths the path both ways without lag; the dead zone (deadZone ${rl('deadZone')}, default ${REFRAME.deadZone}, a share of the window width) means the camera only moves when the subject strays from the middle, and then only as far as needed; maxSpeed (${rl('maxSpeed')}, default ${REFRAME.maxSpeed}, window widths per second) limits the move; the subject is never allowed past ${Math.round(REFRAME.safe * 100)}% of the way to the frame edge (this wins over the speed limit); keyframes are then thinned to at most maxKeyframes (${rl('maxKeyframes')}, default ${REFRAME.maxKeyframes}) per property, and a path that hardly moves becomes a fixed position with no keyframes. Respected: the clip's crop (the cropped picture is what fills the frame), flips, a turn of 0, 90, 180 or 270 degrees, a trim, constant speed (source time is mapped to timeline time), clips of another shape than the project, still images (one fixed position), and zoom (${rl('zoom')}, default 1) is an extra zoom on top of the fill; a clip already zoomed in beyond filling its old canvas keeps that extra zoom. Clips with scale or position keyframes are left alone and listed under skipped, unless replaceKeyframes is true (their scale and position keyframes are removed); clips with separate X and Y scale, other turns or rotation keyframes are skipped. Refused with nothing made: compound clips, reversed clips, speed curves, missing or other-computer media (use segmentIds to reframe only some clips; clips on other video tracks, e.g. picture-in-picture overlays, are reframed too unless left out). Text, stickers, effects and other overlays are NOT rearranged or resized (out of scope; they stay at the same fraction of the canvas). dryRun: true reads the pictures and returns the plan (scale, position, keyframe counts, held pictures per clip) and changes and copies nothing. UNVERIFIED in CapCut: the unit of position (taken as half the canvas width or height, y up), the direction of a turn and the order of flip and turn, and whether CapCut shows the result as computed; check the copy in CapCut. Limits: at most ${REFRAME.maxSamples} pictures per clip (the interval grows), ${REFRAME.maxSec / 3600} hours of picture per clip, ffmpeg stops after ${REFRAME.timeoutMs / 60000} minutes.`,
+  { draft: z.string(), ...tlArg, ratio: z.enum(REFRAME_RATIOS), newName: z.string().optional().describe('name of the copy; default "<draft> <ratio>" with ":" replaced by "x"'),
+    segmentIds: z.array(z.string()).min(1).max(500).optional().describe('only these clips (video tracks); default every clip of every video track'),
+    focus: z.union([z.object({ x: z.number(), y: z.number() }), z.array(z.object({ timeSec: z.number(), x: z.number(), y: z.number() })).min(1).max(500)]).optional(),
+    sampleSec: z.number().optional(), smoothSec: z.number().optional(), deadZone: z.number().optional(), maxSpeed: z.number().optional(), maxKeyframes: z.number().int().optional(), zoom: z.number().optional(),
+    replaceKeyframes: z.boolean().optional(), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const name = a.newName ?? `${a.draft} ${a.ratio.replace(':', 'x')}`, dst = path.join(DRAFTS_DIR, name);
+    const { d, unsaved } = view(a.draft, a.timeline);
+    if (name !== path.basename(name) || !name || name.startsWith('.')) throw new Error(`invalid draft name: ${name}`);
+    if (fs.existsSync(dst)) throw new Error(`draft already exists: ${name}; give another newName`);
+    if (unsaved && !a.dryRun) throw new Error('the project has unsaved edits in this session, which a copy would not contain; call capcut_save or capcut_discard first');
+    const { dryRun, newName: _n, draft: _d, timeline: _t, ratio: _r, ...opts } = a;
+    const plan = d.reframePlan(a.ratio, opts);
+    const shown = { ...plan, clips: plan.clips.map(({ _kf, _static, _replace, ...c }) => ({ ...c, ...(dryRun && { path: { positionX: (_kf.positionX || []).map(p => [+(p.us / US).toFixed(3), p.v]), positionY: (_kf.positionY || []).map(p => [+(p.us / US).toFixed(3), p.v]) } }) })) };
+    if (dryRun) return { draft: a.draft, wouldCreate: name, dryRun: true, ...shown, note: 'nothing was copied or changed' };
+    cloneDraft(a.draft, name);
+    try {
+      const copy = get(name, a.timeline);
+      copy.edit('reframe', () => copy.reframeApply(plan));
+      const problems = copy.validate();
+      return { draft: name, copyOf: a.draft, ...shown, validation: problems, next: `the reframe is a session edit on "${name}": call capcut_save with draft "${name}" to write it (capcut_undo steps back)` };
+    } catch (e) {
+      open.delete(keyOf(name, a.timeline));
+      try { fs.rmSync(dst, { recursive: true, force: true }); } catch {}   // the copy made a moment ago, so a failed reframe leaves nothing behind
+      throw e;
+    }
   }));
 
 // capcut_find_pauses / capcut_remove_ranges (CC-121)

@@ -25,6 +25,7 @@ import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMateri
 import { STICKER_RENDER_BASE, buildStickerMaterial, buildStickerSegment } from './stickers.js';
 import { SHAPES, SHAPE_NAMES, shapeKind, checkSize, resizeShape, styleShape, buildShapeMaterial, describeShape } from './shapes.js';
 import { cloneReason, atDefaults, withSettings, showParams, buildVoiceMaterial } from './voicefx.js';
+import { REFRAME, SAMPLE_LIMITS, stepFor, framesOf, subjectOf, followAxis, thinTo, focusAt, checkFocus } from './reframe.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -891,6 +892,7 @@ const cut = (s, n) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n)}
 const baseName = p => (typeof p === 'string' ? p.split(/[\\/]/).pop() : undefined);
 const hex = c => (Array.isArray(c) && c.length >= 3 && c.every(n => typeof n === 'number') ? '#' + c.slice(0, 3).map(n => Math.max(0, Math.min(255, Math.round(n * 255))).toString(16).padStart(2, '0')).join('') : undefined);
 const short = (s, n) => (typeof s === 'string' && s.length > n ? s.slice(0, n - 1) + '…' : s);   // names: cut with an ellipsis
+const clamp01 = v => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0.5));
 const objs = l => (Array.isArray(l) ? l.filter(isPlain) : []);   // list items that are objects; anything else is skipped
 const prune = o => { for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k]; return o; };
 // up to `max` plain values (numbers, booleans, short strings) of a material, so unfamiliar settings stay visible
@@ -4548,6 +4550,137 @@ export class CapCutDraft {
     if (width !== undefined || ratio !== undefined) { cc.ratio = next.ratio; cc.width = next.width; cc.height = next.height; }
     if (fps !== undefined) c.fps = next.fps;
     return out;
+  }
+
+  // ---------- reframe for another ratio (CC-123) ----------
+  // Plan (reads the picture, changes nothing) and apply (writes) are separate so the tool can analyse the original, copy the project, then write only into the copy.
+  // Each clip of a video track is scaled to FILL the new canvas (scale 1 = contained, CC-040) and moved so the subject sits in the middle of the
+  // window, as far as the spare picture allows. Position units: the same as posX / posY of set_props; taken as HALF the canvas width (height) per 1,
+  // y positive UP. UNVERIFIED in CapCut (no real project pairs a position with a known picture shift, and none was made at another ratio).
+  // Picture mapping: the subject is found in the media file, then the clip's crop, flips (before the turn) and a turn of 0/90/180/270 degrees
+  // clockwise are applied to find where it sits in the picture shown. Order of flip and turn, and the turn direction, are UNVERIFIED too.
+  reframePlan(ratio, o = {}) {
+    const c = this.content, cc = c.canvas_config;
+    if (typeof ratio !== 'string' || ratio === 'original' || !Object.hasOwn(CANVAS_PRESETS, ratio)) throw new Error(`ratio must be one of ${Object.keys(CANVAS_PRESETS).filter(r => r !== 'original').map(r => JSON.stringify(r)).join(', ')}; got ${JSON.stringify(ratio)}`);
+    if (!isPlain(cc) || !(cc.width > 0) || !(cc.height > 0)) throw new Error('this timeline has no usable canvas_config; nothing was changed');
+    const opt = { sampleSec: REFRAME.sampleSec, smoothSec: REFRAME.smoothSec, deadZone: REFRAME.deadZone, maxSpeed: REFRAME.maxSpeed, maxKeyframes: REFRAME.maxKeyframes, zoom: 1, ...Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) };
+    for (const [k, [lo, hi]] of Object.entries(SAMPLE_LIMITS)) if (typeof opt[k] !== 'number' || !Number.isFinite(opt[k]) || opt[k] < lo || opt[k] > hi) throw new Error(`${k} must be a number from ${lo} to ${hi}`);
+    if (!Number.isInteger(opt.maxKeyframes)) throw new Error('maxKeyframes must be a whole number');
+    if (opt.focus !== undefined) checkFocus(opt.focus);
+    const [W, H] = CANVAS_PRESETS[ratio], oldW = cc.width, oldH = cc.height;
+    const fps = typeof c.fps === 'number' && c.fps > 0 ? c.fps : 30;
+    const want = opt.segmentIds ? new Set(opt.segmentIds) : null;
+    const warnings = [], skipped = [], refused = [], clips = [];
+    c.tracks.forEach((tr, ti) => {
+      if (tr.type !== 'video') return;
+      for (const s of tr.segments || []) {
+        if (want && !want.has(s.id)) continue;
+        want?.delete(s.id);
+        const [kind, mat] = findMat(c, s.material_id), ref = `clip ${s.id}`;
+        if (kind === 'drafts') { refused.push(`${ref} is a compound clip (reframe the clips inside it separately, or leave it out with segmentIds)`); continue; }
+        if (kind !== 'videos' || !isPlain(mat)) { refused.push(`${ref}: its media is not in this timeline's media list`); continue; }
+        if (s.reverse === true) { refused.push(`${ref} plays backwards`); continue; }
+        if (this._speedCurveOf(s)) { refused.push(`${ref} has a speed curve (its source time cannot be mapped to the timeline exactly)`); continue; }
+        if (!(mat.width > 0) || !(mat.height > 0)) { refused.push(`${ref}: its media has no width and height`); continue; }
+        const still = mat.type === 'photo', r = typeof mat.path === 'string' && mat.path ? resolveStored(mat.path, this.dir) : null;
+        if (!r?.abs || !fs.existsSync(r.abs)) { refused.push(`${ref}: its media file is missing or from another computer (relink it first)`); continue; }
+        const t = s.target_timerange, sr = s.source_timerange;
+        if (!t || !(t.duration > 0) || !Number.isFinite(t.start)) { refused.push(`${ref} has no usable timeline range`); continue; }
+        const sp = (s.extra_material_refs || []).map(id => (c.materials?.speeds || []).find(m => m && m.id === id)).find(Boolean);
+        const speed = typeof s.speed === 'number' && s.speed > 0 ? s.speed : (sp && sp.speed > 0 ? sp.speed : 1);
+        const srcStart = sr && Number.isFinite(sr.start) ? sr.start : 0, srcDur = sr && sr.duration > 0 ? sr.duration : Math.round(t.duration * speed);
+        const sk = why => { skipped.push({ segmentId: s.id, reason: why }); };
+        const cl = isPlain(s.clip) ? s.clip : { scale: { x: 1, y: 1 }, rotation: 0, flip: {} };
+        const sc = isPlain(cl.scale) ? cl.scale : { x: 1, y: 1 };
+        if (Math.abs(sc.x - sc.y) > 1e-9 || (isPlain(s.uniform_scale) && s.uniform_scale.on === false)) { sk('separate X and Y scale (a stretched clip); not changed'); continue; }
+        const rot = typeof cl.rotation === 'number' ? cl.rotation : 0, q = ((rot % 360) + 360) % 360, turn = Math.round(q / 90) % 4;
+        if (Math.abs(q - Math.round(q / 90) * 90) > 0.01) { sk(`it is turned ${rot} degrees; only 0, 90, 180 and 270 are handled; not changed`); continue; }
+        const kfs = objs(s.common_keyframes).filter(g => /^KFType(Scale|Position)/.test(g.property_type) && objs(g.keyframe_list).length);
+        if (kfs.length && !opt.replaceKeyframes) { sk('it has scale or position keyframes (replaceKeyframes: true replaces them); not changed'); continue; }
+        if (objs(s.common_keyframes).some(g => g.property_type === 'KFTypeRotation' && objs(g.keyframe_list).length)) { sk('it has rotation keyframes; not changed'); continue; }
+        const e = isPlain(mat.crop) && ['upper_left_x', 'upper_left_y', 'upper_right_x', 'lower_left_y'].every(k => Number.isFinite(mat.crop[k]))
+          ? { l: mat.crop.upper_left_x, t: mat.crop.upper_left_y, r: 1 - mat.crop.upper_right_x, b: 1 - mat.crop.lower_left_y } : { l: 0, t: 0, r: 0, b: 0 };
+        if (!(e.l >= 0 && e.t >= 0 && e.r >= 0 && e.b >= 0 && e.l + e.r < 1 && e.t + e.b < 1)) { sk('its crop is not usable; not changed'); continue; }
+        const vw = mat.width * (1 - e.l - e.r), vh = mat.height * (1 - e.t - e.b);
+        const geo = (w, h) => { const k0 = Math.min(w / vw, h / vh), bw = k0 * vw, bh = k0 * vh, sw = turn % 2 ? bh : bw, sh = turn % 2 ? bw : bh; return { sw, sh, s0: Math.max(w / sw, h / sh) }; };
+        const was = geo(oldW, oldH), now = geo(W, H);
+        // a clip zoomed in beyond filling the old canvas keeps that extra zoom
+        const extra = sc.x > was.s0 * 1.02 ? sc.x / was.s0 : 1, zoom = opt.zoom * extra, scale = now.s0 * zoom;
+        const dw = now.sw * scale, dh = now.sh * scale, halfX = W / (2 * dw), halfY = H / (2 * dh);
+        clips.push({ s, ti, mat, file: r.abs, still, speed, srcStart, srcDur, startUs: t.start, durUs: t.duration, crop: e, flipH: cl.flip?.horizontal === true, flipV: cl.flip?.vertical === true, turn, scale, zoom, dw, dh, halfX, halfY, hadKeyframes: kfs.length > 0 });
+      }
+    });
+    if (want?.size) throw new Error(`segmentIds not on a video track: ${[...want].join(', ')}`);
+    if (refused.length) throw new Error(`refused, nothing changed: ${refused.join('; ')}`);
+    if (!clips.length) throw new Error(skipped.length ? `nothing to reframe: ${skipped.map(k => `${k.segmentId}: ${k.reason}`).join('; ')}` : 'no video or image clips to reframe on a video track');
+    const out = [], toDisplay = (k, u, v) => {
+      let a = clamp01((u - k.crop.l) / (1 - k.crop.l - k.crop.r)), b = clamp01((v - k.crop.t) / (1 - k.crop.t - k.crop.b));
+      if (k.flipH) a = 1 - a;
+      if (k.flipV) b = 1 - b;
+      for (let i = 0; i < k.turn; i++) [a, b] = [1 - b, a];   // a quarter turn clockwise
+      return [a, b];
+    };
+    const tolT = REFRAME.tol * 2;   // position units are half a canvas
+    for (const k of clips) {
+      const dur = k.durUs / US, step = k.still ? 1 : stepFor(opt.sampleSec, dur);
+      let times = k.still ? [0] : Array.from({ length: Math.floor(dur / step + 1e-9) + 1 }, (_, i) => i * step), samples, mode;
+      if (opt.focus !== undefined) { samples = focusAt(opt.focus, times); mode = 'focus'; }
+      else {
+        const frames = framesOf(k.file, { startUs: k.srcStart, durUs: k.srcDur, speed: k.speed, step, still: k.still });
+        times = times.slice(0, frames.length); samples = frames.slice(0, times.length).map(f => subjectOf(f, k.crop));
+        mode = 'detected';
+      }
+      const disp = samples.map(sm => toDisplay(k, sm.u, sm.v)), ok = samples.map(sm => sm.conf >= 0.25);
+      const ax = (i, half) => followAxis(disp.map(d => d[i]), ok, { dt: step, half, dead: opt.deadZone * 2 * half, smoothSec: opt.smoothSec, maxSpeed: opt.maxSpeed * 2 * half });
+      const fx = ax(0, k.halfX), fy = ax(1, k.halfY);
+      const posX = fx.cam.map(v => k.halfX >= 0.5 - 1e-9 ? 0 : (1 - 2 * v) / (2 * k.halfX)), posY = fy.cam.map(v => k.halfY >= 0.5 - 1e-9 ? 0 : -(1 - 2 * v) / (2 * k.halfY));
+      const kf = {}, stat = {};
+      for (const [name, series] of [['positionX', posX], ['positionY', posY]]) {
+        let pts = series.map((v, i) => ({ t: Math.round(times[i] * US), v }));
+        if (!k.still && pts.at(-1).t < k.durUs) pts.push({ t: k.durUs, v: pts.at(-1).v });
+        const lo = Math.min(...series), hi = Math.max(...series);
+        if (k.still || hi - lo <= tolT) { stat[name] = +((lo + hi) / 2).toFixed(5); continue; }
+        pts = thinTo(pts, tolT, opt.maxKeyframes);
+        kf[name] = pts.map(p => ({ us: p.t, v: +p.v.toFixed(5) }));
+        stat[name] = kf[name][0].v;
+      }
+      const all = Object.values(kf).flat(), speedOf = a => { let m = 0; for (let i = 1; i < a.length; i++) m = Math.max(m, Math.abs(a[i].v - a[i - 1].v) / ((a[i].us - a[i - 1].us) / US)); return m; };
+      const held = Math.max(fx.held, fy.held);
+      out.push({ segmentId: k.s.id, trackIndex: k.ti, kind: k.still ? 'image' : 'video', startSec: +(k.startUs / US).toFixed(3), durSec: +dur.toFixed(3), scale: +k.scale.toFixed(5), ...(k.zoom !== 1 && { zoom: +k.zoom.toFixed(4) }),
+        position: { x: stat.positionX, y: stat.positionY }, follow: k.halfX >= 0.5 - 1e-9 && k.halfY >= 0.5 - 1e-9 ? 'none (the picture has no spare room at this ratio)' : mode,
+        samples: samples.length, sampleEverySec: +step.toFixed(3), heldSamples: held,
+        keyframes: { positionX: kf.positionX?.length || 0, positionY: kf.positionY?.length || 0 },
+        ...(all.length && { fastestMoveCanvasHalvesPerSec: +Math.max(speedOf(kf.positionX || []), speedOf(kf.positionY || [])).toFixed(3) }),
+        ...(k.scale > 5 && { note: `scale ${k.scale.toFixed(2)} is above 5, which CapCut's own slider may not allow (unverified)` }),
+        _kf: kf, _static: stat, _replace: k.hadKeyframes });
+      if (mode === 'detected' && samples.length) {
+        if (held / samples.length > 0.25) warnings.push(`clip ${k.s.id}: no clear subject in ${Math.round(100 * held / samples.length)}% of the pictures, so the camera holds there; give focus to place it by hand`);
+        const cuts = []; let prev = -1;
+        samples.forEach((sm, i) => { if (sm.conf < 0.25) return; if (prev >= 0 && (Math.abs(sm.u - samples[prev].u) > 0.4 || Math.abs(sm.v - samples[prev].v) > 0.4)) cuts.push(+times[i].toFixed(2)); prev = i; });
+        if (cuts.length) warnings.push(`clip ${k.s.id}: the subject jumps a long way between two pictures (a cut or a different object) at ${cuts.slice(0, 5).join(', ')} s; the camera pans across at the speed limit. Split the clip at cuts (capcut_split_scenes) or give focus`);
+        const rivals = samples.filter(sm => sm.rival).length;
+        if (rivals / samples.length > 0.3) warnings.push(`clip ${k.s.id}: in ${Math.round(100 * rivals / samples.length)}% of the pictures a second separate object stands out nearly as much (a logo, a second person), so the camera may follow the wrong one; give focus to pick the subject`);
+      }
+    }
+    warnings.push('the subject is found by a simple contrast heuristic (no detection model), not by recognising people or faces; pictures are sampled every sampleEverySec seconds, and the camera holds from the last sample to the end of the clip', 'position units (half a canvas, y up), the turn direction and the order of flip and turn are UNVERIFIED in CapCut', 'text, stickers, effects and other overlays are not moved or resized: they keep their place as a fraction of the new canvas');
+    if (Array.isArray(c.materials?.drafts) && c.materials.drafts.length) warnings.push('compound clips elsewhere on the timeline keep their own canvas');
+    if (this.tl.main === false) warnings.push('this is not the main timeline');
+    return { ratio, width: W, height: H, was: { ratio: cc.ratio, width: oldW, height: oldH }, fps, clips: out, ...(skipped.length && { skipped }), warnings };
+  }
+  // Write a plan made by reframePlan (on a project with the same clips): the canvas, then per clip the fill scale, the position and the keyframes.
+  // Position keyframes replace the clip's old ones of that property; the clip's own position is the first keyframe (or the fixed value).
+  reframeApply(plan) {
+    for (const k of plan.clips) this._find(k.segmentId);
+    this.setCanvas({ ratio: plan.ratio });
+    for (const k of plan.clips) {
+      const { s } = this._find(k.segmentId);
+      if (k._replace) { this.clearKeyframes(k.segmentId, 'scale'); this.clearKeyframes(k.segmentId, 'positionX'); this.clearKeyframes(k.segmentId, 'positionY'); }
+      s.clip = isPlain(s.clip) ? s.clip : { alpha: 1, flip: { horizontal: false, vertical: false }, rotation: 0, scale: { x: 1, y: 1 }, transform: { x: 0, y: 0 } };
+      s.clip.scale = { x: k.scale, y: k.scale };
+      s.clip.transform = { ...(isPlain(s.clip.transform) ? s.clip.transform : {}), x: k.position.x, y: k.position.y };
+      for (const [name, pts] of Object.entries(k._kf)) this.setKeyframes(k.segmentId, name, pts.map(p => ({ timeUs: p.us, value: p.v })));
+    }
+    return { ratio: plan.ratio, width: plan.width, height: plan.height, clips: plan.clips.length };
   }
 
   // ---------- project cover ----------

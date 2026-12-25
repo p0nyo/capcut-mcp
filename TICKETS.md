@@ -575,11 +575,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: The cut matches the chosen words, and captions still line up.
   - Result: `read_transcript` numbers the speech on one track as words (w1..wN, timeline times, paged, trim and speed followed); `keep_transcript` keeps the chosen words and cuts every removed run on all tracks through `removeRanges` (silence-only padding, dry run, one undo step; stale or unknown ids, out-of-order ids and empty lists refused). Reordering passages is refused (documented). Measured: sound left matches the kept words, captions and picture stay in line; real whisper on synthesized speech gave the expected text. 1 review round, minors fixed. UNVERIFIED on real recorded speech and in CapCut; checks in CHECKS.md (mcp-check-transcript).
 
-- [ ] **CC-123 · Reframe for another ratio** · Size L · Evidence – · Needs CC-030, CC-047
+- [~] **CC-123 · Reframe for another ratio** · Size L · Evidence – · Needs CC-030, CC-047
   - Tool: `reframe(draft, timeline, ratio)`
   - Scope: On a copy, change the ratio, fill the frame, and keep the main subject in view with position keyframes. Ask before adding a detection model.
   - Out of scope: CapCut's auto reframe; rearranging text.
   - Done when: The subject stays in frame on a test clip, and movement isn't jittery.
+  - Result: `reframe` works on a copy: sets the ratio, scales each picture clip to fill the frame, and follows the main subject with smoothed, thinned position keyframes (local ffmpeg heuristic, no model download; `focus` fixed point or manual list as override). Measured on generated clips: subject in frame at every sampled frame, no sign flips, at most 30 keyframes; warnings for scene cuts, many held samples and competing objects. Compound, reversed and speed-curve clips refused. 1 review round, minors fixed. UNVERIFIED in CapCut: position unit, turn direction and flip order; heuristic is not a real detector; checks in CHECKS.md (mcp-check-reframe).
 
 - [ ] **CC-124 · Background removal** · Size L · Evidence – · Needs CC-022
   - Tool: `remove_background(draft, segmentId)`
