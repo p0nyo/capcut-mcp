@@ -129,9 +129,9 @@ const pathKey = stored => crypto.createHash('sha256').update(String(stored)).dig
 const lstat = f => { try { return fs.lstatSync(f); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 
 // <project>/Resources/mcp_enhance must be real folders inside the project: a link would send the files somewhere else
-export function assertOwnFolder(projectDir) {
+export function assertOwnFolder(projectDir, dirName = ENHANCE.dir) {
   let at = projectDir;
-  for (const name of ['Resources', ENHANCE.dir]) {
+  for (const name of ['Resources', dirName]) {
     at = path.join(at, name);
     const st = lstat(at);
     if (!st) return;
