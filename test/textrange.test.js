@@ -211,7 +211,7 @@ test('bad input is refused with a clear message and changes nothing', async t =>
 test('the tool takes what its description says', async t => {
   const w = await world(t, [{ id: 'A', text: 'x' }]);
   const tool = (await w.client.listTools()).tools.find(x => x.name === 'capcut_style_text_range');
-  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['caseSensitive', 'draft', 'dryRun', 'match', 'occurrence', 'range', 'segmentId', 'style', 'timeline']);
+  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['caseSensitive', 'compoundId', 'draft', 'dryRun', 'match', 'occurrence', 'range', 'segmentId', 'style', 'timeline']);
   assert.deepEqual(tool.inputSchema.required.slice().sort(), ['draft', 'segmentId', 'style']);
   assert.equal(tool.inputSchema.properties.range.minItems, 2); assert.equal(tool.inputSchema.properties.range.maxItems, 2);
 });

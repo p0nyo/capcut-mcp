@@ -188,11 +188,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Beat detection (CC-105).
   - Done when: Markers appear at the right frame in CapCut.
 
-- [ ] **CC-026 · Compound clips** · Size L · Evidence A · Needs CC-003
+- [~] **CC-026 · Compound clips** · Size L · Evidence A · Needs CC-003
   - Tool: `read_compound`, optional `compoundId` on edit tools, `create_compound`, `break_compound`
   - Scope: First read and edit inside existing compound clips, then create and break them apart.
   - Out of scope: Compound clips inside compound clips.
   - Done when: An inner edit shows in CapCut, and create then break returns the same timing.
+  - Result: `capcut_read_compound`, `capcut_create_compound`, `capcut_break_compound` built, plus a `compoundId` option on 34 edit tools (read, move, trim, split, delete, props, fades, keyframes, tracks, groups and similar; list in README) that edits inside a compound clip as one undo step; other tools with a `timeline` argument refuse it. Create moves chosen clips into an inner timeline with times rebased to 0 and break restores the same times, tracks and material references (tested on both project styles); break refuses a compound that was trimmed, sped up or transformed, or whose length no longer matches the inside. Nested compounds, grouped clips and clips with keyframe refs are refused. Decisions: an inner edit that changes the inside length does not change the outer clip length (documented); create stores an `mcp_restore` note on the compound record to restore the added track and render order. Review: 1 round, approved; found a leftover empty track, changed render_index, silent length mismatch, missing tests; all fixed. UNVERIFIED in CapCut: that a compound made here opens (the `subdraft/` files and cover are not written, and the `mcp_restore` key is extra); checks in CHECKS.md (mcp-check-compound).
 
 - [~] **CC-027 · Detach audio** · Size M · Evidence B · Needs CC-004
   - Tool: `detach_audio(draft, segmentId)`

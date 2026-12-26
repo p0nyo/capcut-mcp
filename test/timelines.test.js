@@ -103,6 +103,7 @@ describe('choosing a timeline', () => {
       if (name === 'capcut_copy_asset' || name === 'capcut_copy_segments') { assert.deepEqual(p.filter(k => /timeline/i.test(k)).sort(), ['fromTimeline', 'toTimeline'], name); continue; }   // two projects, so one timeline for each
       const expected = !['capcut_list_drafts', 'capcut_clone_draft', 'capcut_list_timelines', 'capcut_search_assets', 'capcut_search_audio', 'capcut_list_text_styles', 'capcut_delete_text_style', 'capcut_find_missing_media', 'capcut_relink_media', 'capcut_install_whisper_model', 'capcut_inspect_media'].includes(name);
       assert.equal(p.includes('timeline'), expected, name);
+      assert.equal(p.includes('compoundId'), (expected && !name.endsWith('_compound')) || name === 'capcut_read_compound', `${name}: compoundId is offered on every tool with timeline (it refuses where it cannot work), and read_compound`);   // CC-026
     }
   });
 });

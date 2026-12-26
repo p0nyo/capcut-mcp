@@ -312,7 +312,7 @@ describe('text bubbles', { skip }, () => {
     const tools = (await w.client.listTools()).tools;
     for (const name of ['capcut_set_text_effect', 'capcut_set_text_bubble']) {
       const s = tools.find(x => x.name === name).inputSchema;
-      assert.deepEqual(Object.keys(s.properties).sort(), ['asset', 'draft', 'dryRun', 'segmentId', 'timeline']);
+      assert.deepEqual(Object.keys(s.properties).sort(), ['asset', 'compoundId', 'draft', 'dryRun', 'segmentId', 'timeline']);
       assert.deepEqual([...s.required].sort(), ['asset', 'draft', 'segmentId']);
       assert.ok(JSON.stringify(s.properties.asset).includes('null'), JSON.stringify(s.properties.asset));
     }
