@@ -31,6 +31,7 @@ import { scenesInFile, SCENES } from './scenes.js';
 import { inspectMedia, FOOTAGE } from './footage.js';
 import { REFRAME, SAMPLE_LIMITS } from './reframe.js';
 import { TRACK } from './track.js';
+import { createTimeline, duplicateTimeline, renameTimeline, reorderTimelines, undoTimelineChange } from './timelines.js';
 import { silencesInFile, isFiller, PAUSES } from './pauses.js';
 import { TRANSCRIPT, layoutSignature, parseWordIds, planCuts, passagesOf, remember, recall } from './transcript.js';
 
@@ -295,6 +296,28 @@ s.tool('capcut_relink_media', 'Point missing media at the files you approve: mat
 
 s.tool('capcut_list_timelines', 'List the timelines of a draft (id, name, which is main, length). Only the main timeline is mirrored at project level; others are edited in place.',
   { draft: z.string() }, wrap(async ({ draft }) => listTimelines(draft)));
+
+// Timeline management (CC-031): these write the files that LIST the timelines straight to disk (like capcut_clone_draft), never the content of an existing timeline.
+const tmCommon = 'Changes only the project list (Timelines/project.json), the tab layout (timeline_layout.json) and the per-timeline settings, and adds a new timeline folder; no existing timeline is touched. Refused while CapCut is open (force:true only overrides a stale .locked file); dryRun:true reports without writing (also while CapCut is open). capcut_undo steps the latest timeline change of the draft back (while this server runs; .mcpbak copies of the changed files stay next to them). UNVERIFIED in CapCut: that the tabs show up as described; see CHECKS.md.';
+s.tool('capcut_create_timeline', `Add an EMPTY timeline (a new tab) to a project: one empty video track, the canvas size, ratio and fps of the main timeline (or of copyFrom). The new timeline is last in the tab order and never the main one. Names are trimmed, unique in the project (ignoring case), 1-100 characters, no control characters. ${tmCommon}`,
+  { draft: z.string(), name: z.string().describe('name of the new timeline'), copyFrom: z.string().optional().describe('timeline (name or ID) to take canvas and fps from; default the main one. Its clips are NOT copied (use capcut_duplicate_timeline)'), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => createTimeline(a.draft, a.name, { copyFrom: a.copyFrom, dryRun: !!a.dryRun, force: !!a.force })));
+
+s.tool('capcut_duplicate_timeline', `Copy a whole timeline (also the main one) as a new tab, last in the tab order, never the main one. Every timeline, track, clip and material in the copy gets a fresh ID, so the copy shares nothing with the original, and the original is not changed. name defaults to "<name>(1)" (then (2) and so on). Refused if the source has unsaved edits in this session (save or discard them first: the copy is made from disk). ${tmCommon}`,
+  { draft: z.string(), timeline: z.string().describe('the timeline to copy (name or ID)'), name: z.string().optional(), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => {
+    const live = open.get(keyOf(a.draft, a.timeline));
+    if (live && live.hasUnsavedEdits()) throw new Error('that timeline has unsaved edits in this session; capcut_save or capcut_discard first (the copy is made from the saved file)');
+    return duplicateTimeline(a.draft, a.timeline, a.name, { dryRun: !!a.dryRun, force: !!a.force });
+  }));
+
+s.tool('capcut_rename_timeline', `Rename a timeline (name or ID, see capcut_list_timelines): the project list and the tab layout change together; the timeline's own files are not touched. ${tmCommon}`,
+  { draft: z.string(), timeline: z.string(), name: z.string().describe('the new name'), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => renameTimeline(a.draft, a.timeline, a.name, { dryRun: !!a.dryRun, force: !!a.force })));
+
+s.tool('capcut_reorder_timelines', `Set the tab order: order lists EVERY timeline once (names or IDs). The main timeline must keep its place in the order (changing which timeline is main is not done here). Writes timeline_layout.json (the tab order); only a project without one gets its project list reordered instead. ${tmCommon}`,
+  { draft: z.string(), order: z.array(z.string()).min(1).max(500).describe('every timeline, in the new order'), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => reorderTimelines(a.draft, a.order, { dryRun: !!a.dryRun, force: !!a.force })));
 
 s.tool('capcut_clone_draft', 'Copy a draft folder to a new name (valid scaffolding). empty:true clears all clips/tracks for a fresh build.',
   { base: z.string(), newName: z.string(), empty: z.boolean().optional() },
@@ -1365,9 +1388,9 @@ s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into 
 s.tool('capcut_validate', 'Check the (in-session) draft for overlaps, duplicate ids/render_index, missing media.',
   { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => get(draft, timeline).validate()));
 
-s.tool('capcut_undo', 'Undo the latest unsaved edit of this draft and timeline, one step per call (up to 50 steps, and less on a very large project). Does nothing, and says so, when there is nothing to undo. Cannot undo a save; use capcut_restore_backup for that.',
+s.tool('capcut_undo', 'Undo the latest unsaved edit of this draft and timeline, one step per call (up to 50 steps, and less on a very large project). With no unsaved edit and no `timeline`, it steps back the latest timeline management change of the draft (capcut_create_timeline, _duplicate_, _rename_, _reorder_timelines; this server session only; refused while CapCut is open). Does nothing, and says so, when there is nothing to undo. Cannot undo a save; use capcut_restore_backup for that.',
   { draft: z.string(), ...tlArg },
-  wrap(async ({ draft, timeline }) => { const live = open.get(keyOf(draft, timeline)); return live ? live.undo() : { undone: false, message: 'nothing to undo: no unsaved edits in this session' }; }));
+  wrap(async ({ draft, timeline }) => { const live = open.get(keyOf(draft, timeline)); const r = live ? live.undo() : { undone: false, message: 'nothing to undo: no unsaved edits in this session' }; return !r.undone && !(timeline && timeline.trim()) && /^nothing to undo: no unsaved edits/.test(r.message) ? undoTimelineChange(draft) : r; }));
 
 s.tool('capcut_list_backups', 'List the .mcpbak backups that saves and restores made for a draft, newest first: file name, time, which timeline, size, and clip count and length when cheap to read. Optionally only one timeline. Backups are never deleted by this server.',
   { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => listBackups(draft, timeline)));
