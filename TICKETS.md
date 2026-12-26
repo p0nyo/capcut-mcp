@@ -589,11 +589,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: The layer below shows through in CapCut. Time and disk use are reported first.
   - Result: `remove_background` renders a copy of a clip with the background removed using Apple's built-in Vision foreground mask (small Swift helper compiled locally with the machine's own swiftc into a git-ignored folder; nothing downloaded, no model, no account). Video becomes ProRes 4444 with alpha (checked with ffprobe), stills become RGBA PNG; sound kept; edits kept; original untouched; restore; dry run reports frames, estimated time, size and free disk first and refuses when disk is short. Matte is frame by frame (soft edges, flicker possible; quality on real footage untested). 1 review round, minors fixed. UNVERIFIED: that CapCut plays the alpha and the layer below shows through; checks in CHECKS.md (mcp-check-background).
 
-- [ ] **CC-125 · Text-to-speech** · Size M · Evidence – · Needs CC-088
+- [~] **CC-125 · Text-to-speech** · Size M · Evidence – · Needs CC-088
   - Tool: `speak(draft, text or captionTrack, voice, atSec)`
   - Scope: Create voiceover with the voices built into macOS and place it on a track, lined up with captions if given.
   - Out of scope: CapCut's voices; cloned voices.
   - Done when: Speech is audible, and any line longer than its caption is reported.
+  - Result: `speak` makes voiceover with the voices already on the Mac (`say`, nothing installed), converts it to WAV in the project's own resources folder and places it on an audio track, either as one block of text at a chosen time or one clip per caption line at that caption's start. Lines longer than their caption (or that run into the next clip) are reported with the overrun in seconds; an optional `fitRate` (1 to 1.5) speeds them up but nothing is ever trimmed. Dry run lists voices and per-line estimates. Measured with the real voice: speech audible (peak about -3 dB), reported length matches the file within 1 ms, silent output refused. 1 review round, minors fixed. UNVERIFIED: that CapCut plays the WAV files from the project's folder; checks in CHECKS.md (mcp-check-speech).
 
 - [ ] **CC-126 · Object tracking** · Size L · Evidence – · Needs CC-047
   - Tool: `track_object(draft, segmentId, box, atSec)`, `follow_track(draft, targetSegmentId, trackData)`

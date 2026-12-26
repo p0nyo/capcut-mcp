@@ -14,6 +14,7 @@ import { cutTimes } from './beats.js';
 import { DENOISE, plan as planDenoise, make as makeDenoised, readRecord, writeRecord, levelOf } from './denoise.js';
 import { CUTOUT, plan as planCutout, make as makeCutout, readRecord as readCutoutRecord, writeRecord as writeCutoutRecord, segmenter as cutoutSegmenter, segmenterStatus } from './cutout.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
+import { SPEECH, listVoices, chooseVoice, cleanSpeech, languageWarning, synthesize, discard as discardSpeech } from './speech.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
 import { GROUP_TEMPLATE } from './grouptemplate.js';
 import { MASK_RANGES, MASK_SHAPES } from './mask.js';
@@ -2374,6 +2375,102 @@ export class CapCutDraft {
       warnings.push('UNVERIFIED in CapCut: that it plays the cleaned file from the project\'s Resources folder and keeps the path when it saves');
     }
     return { segmentId: segId, changed: true, ...result, file: nm.path, source, materialId: nm.id, sharedWith: others.map(x => x.id), ...(warnings.length && { warnings }) };
+  }
+  // ---------- text to speech (CC-125, see speech.js) ----------
+  // One clip of speech made by macOS `say`, or one per caption of a text track (placed at that caption's start). The WAV files are
+  // written here, at once (not at save), into <project>/Resources/mcp_speech with fresh names every run; capcut_undo / capcut_discard
+  // leave them. A line whose speech is longer than its caption, or runs into the next line's speech, is REPORTED with the overrun;
+  // with fitRate it is sped up (pitch kept) by at most that factor, and still reported if it does not fit. Speech is never cut.
+  // Without trackIndex the clips go on new audio tracks (a second one only where speech overlaps); with trackIndex they go on that
+  // audio track, and any overlap (with its clips or between lines) is refused. Call inside edit(), or with dryRun.
+  speak({ text, captionTrack, voice, rate, atUs = 0, trackName, trackIndex, fitRate, dryRun = false } = {}) {
+    const hasText = text !== undefined && text !== null, hasCaps = captionTrack !== undefined && captionTrack !== null;
+    if (hasText === hasCaps) throw new Error('give either text or captionTrack (the index of a text track), not both and not neither');
+    if (hasCaps && atUs) throw new Error('atSec is for text; with captionTrack each line starts where its caption starts');
+    if (rate !== undefined && !(Number.isInteger(rate) && rate >= SPEECH.rateMin && rate <= SPEECH.rateMax)) throw new Error(`rate must be a whole number of words per minute from ${SPEECH.rateMin} to ${SPEECH.rateMax}`);
+    if (fitRate !== undefined && !(typeof fitRate === 'number' && fitRate >= 1 && fitRate <= SPEECH.fitMax)) throw new Error(`fitRate must be a number from 1 to ${SPEECH.fitMax} (the most a line may be sped up)`);
+    if (trackIndex != null) {
+      const tr = this.content.tracks[trackIndex];
+      if (!tr) throw new Error(`no track at index ${trackIndex}`);
+      if (tr.type !== 'audio') throw new Error(`track ${trackIndex} is a ${tr.type} track; speech goes on an audio track`);
+    }
+    const skipped = [], warnings = [];
+    let lines;
+    if (hasText) {
+      if (typeof text !== 'string') throw new Error('text must be a string');
+      if (text.length > SPEECH.maxChars * 4) throw new Error(`the text is too long (at most ${SPEECH.maxChars} characters)`);
+      const t = cleanSpeech(text);
+      if (!t) throw new Error('there is nothing to speak: the text is empty (or only emoji and symbols that a voice cannot read)');
+      if (t.length > SPEECH.maxChars) throw new Error(`the text is too long: ${t.length} characters, at most ${SPEECH.maxChars}; split it, or put it in captions`);
+      lines = [{ text: t, startUs: atUs, durUs: null }];
+    } else {
+      if (!Number.isInteger(captionTrack)) throw new Error('captionTrack must be a track index');
+      const { clips, unreadable } = this.captionsOf(captionTrack);
+      skipped.push(...unreadable);
+      lines = [];
+      for (const c of clips) {
+        const t = cleanSpeech(c.text);
+        if (!t) { skipped.push({ segmentId: c.segmentId, reason: 'nothing to speak (empty, or only emoji and symbols)' }); continue; }
+        if (t.length > SPEECH.maxLineChars) throw new Error(`the caption at ${+(c.startUs / US).toFixed(3)} s has ${t.length} characters; at most ${SPEECH.maxLineChars} per caption; nothing was changed`);
+        lines.push({ text: t, startUs: c.startUs, durUs: c.durUs, segmentId: c.segmentId });
+      }
+      if (!lines.length) throw new Error(`track ${captionTrack} has no caption with speakable text; nothing was changed`);
+      if (lines.length > SPEECH.maxLines) throw new Error(`the track has ${lines.length} captions; at most ${SPEECH.maxLines} per call; nothing was changed`);
+      const total = lines.reduce((n, l) => n + l.text.length, 0);
+      if (total > SPEECH.maxTotalChars) throw new Error(`the captions hold ${total} characters; at most ${SPEECH.maxTotalChars} per call; nothing was changed`);
+    }
+    lines.forEach((l, i) => { l.nextUs = lines.slice(i + 1).map(x => x.startUs).find(x => x > l.startUs); });
+    const voices = listVoices(), v = chooseVoice(voices, voice);
+    const lang = languageWarning(v, lines.map(l => l.text).join(' '));
+    if (lang) warnings.push(lang);
+    const secOf = us => Math.round(us / 1000) / 1000;
+    const window = l => { const w = [l.durUs, l.nextUs !== undefined ? l.nextUs - l.startUs : null].filter(x => x > 0); return w.length ? Math.min(...w) / US : 0; };
+    if (dryRun) {
+      const wpm = rate || 175;
+      return { dryRun: true, voice: v ? v.name : 'system default', rate: rate ?? 'system default', voices: voices.map(x => `${x.name} (${x.lang})`), lineCount: lines.length,
+        characters: lines.reduce((n, l) => n + l.text.length, 0), ...(skipped.length && { skipped }), ...(warnings.length && { warnings }),
+        lines: lines.slice(0, 50).map((l, i) => { const est = Math.round(l.text.split(' ').length / wpm * 60 * 10) / 10; return { line: i + 1, startSec: secOf(l.startUs), ...(l.durUs && { captionSec: secOf(l.durUs) }), estimatedSec: est, ...(l.durUs && est > l.durUs / US && { likelyOverrun: true }) }; }),
+        note: 'estimatedSec is a guess from the word count; the real length is measured when the speech is made' };
+    }
+    const made = synthesize(lines.map(l => ({ text: l.text, windowSec: window(l) })), { projectDir: this.dir, voice: v, rate, fitRate });
+    const files = made.map(m => m.file);
+    const added = [];
+    try {
+      // lanes: one track, or a new one only where speech overlaps (never overlap on one track)
+      const order = lines.map((l, i) => i).sort((a, b) => lines[a].startUs - lines[b].startUs || a - b), laneEnd = [], laneOf = [];
+      const existing = trackIndex != null ? (this.content.tracks[trackIndex].segments || []).map(s => [s.target_timerange.start, s.target_timerange.start + s.target_timerange.duration]) : [];
+      for (const i of order) {
+        const a = lines[i].startUs, b = a + Math.round(made[i].durSec * US);
+        if (trackIndex != null) {
+          const hit = existing.find(([x, y]) => a < y && x < b);
+          if (hit) throw new Error(`the speech at ${secOf(a)} s would overlap a clip on track ${trackIndex}; use another track (leave trackIndex out) or speed it up with fitRate; nothing was changed`);
+          existing.push([a, b]); laneOf[i] = 0; continue;
+        }
+        let l = laneEnd.findIndex(e => e <= a);
+        if (l < 0) { if (laneEnd.length >= SPEECH.maxLanes) throw new Error(`the speech overlaps so much that it would need more than ${SPEECH.maxLanes} tracks (around ${secOf(a)} s); speed it up with fitRate or shorten the captions; nothing was changed`); l = laneEnd.length; laneEnd.push(0); }
+        laneEnd[l] = b; laneOf[i] = l;
+      }
+      const tracks = trackIndex != null ? [trackIndex] : laneEnd.map((_, l) => this.addTrack('audio', (trackName || 'Speech') + (l ? ` ${l + 1}` : '')));
+      const results = lines.map((l, i) => {
+        const durUs = Math.round(made[i].durSec * US);
+        const r = this.addAudio(made[i].file, { atUs: l.startUs, durUs, trackIndex: tracks[laneOf[i]] });
+        const over = l.durUs ? made[i].durSec - l.durUs / US : 0;
+        const into = l.nextUs !== undefined ? (l.startUs + durUs - l.nextUs) / US : 0;
+        const stripped = hasText ? undefined : l.text;
+        added.push(r.segmentId);
+        return { line: i + 1, segmentId: r.segmentId, ...(l.segmentId && { captionSegmentId: l.segmentId }), startSec: secOf(l.startUs), speechSec: Math.round(made[i].durSec * 1000) / 1000,
+          ...(l.durUs && { captionSec: secOf(l.durUs) }), ...(made[i].fit > 1 && { speedUp: made[i].fit, unfittedSec: Math.round(made[i].rawSec * 1000) / 1000 }),
+          ...(over > SPEECH.tolSec && { overrunSec: Math.round(over * 1000) / 1000 }), ...(into > SPEECH.tolSec && { overlapsNextSec: Math.round(into * 1000) / 1000 }),
+          maxDb: Math.round(made[i].maxDb * 10) / 10, meanDb: Math.round(made[i].meanDb * 10) / 10, track: tracks[laneOf[i]], text: (stripped ?? l.text).slice(0, 60) };
+      });
+      const overruns = results.filter(r => r.overrunSec || r.overlapsNextSec).map(r => ({ line: r.line, startSec: r.startSec, ...(r.overrunSec && { overrunSec: r.overrunSec }), ...(r.overlapsNextSec && { overlapsNextSec: r.overlapsNextSec }) }));
+      if (overruns.length) warnings.push(`${overruns.length} line(s) are longer than their caption or run into the next speech (see overruns); nothing was cut. Use fitRate (up to ${SPEECH.fitMax}), a faster rate, or shorter text`);
+      if (made.some(m => m.fit > 1 && m.fit >= (fitRate || 0))) warnings.push('some lines were sped up as far as fitRate allows');
+      warnings.push('UNVERIFIED in CapCut: that it plays these WAVs from the project\'s Resources folder');
+      const last = Math.max(...results.map(r => r.startSec + r.speechSec));
+      return { voice: v ? v.name : 'system default', ...(rate && { rate }), lines: results, tracks, totalSpeechSec: Math.round(made.reduce((n, m) => n + m.durSec, 0) * 1000) / 1000, endSec: Math.round(last * 1000) / 1000,
+        files, ...(overruns.length && { overruns }), ...(skipped.length && { skipped }), ...(warnings.length && { warnings }) };
+    } catch (e) { discardSpeech(files, path.join(this.dir, 'Resources', SPEECH.dir)); throw e; }
   }
   // ---------- background removal (CC-124, see cutout.js) ----------
   // Point one video or image clip at a copy of its file whose background is transparent (or back at the original). Only the path
