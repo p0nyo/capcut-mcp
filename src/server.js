@@ -708,6 +708,42 @@ s.tool('capcut_reframe', `Make a COPY of a project at another aspect ratio and r
     }
   }));
 
+// capcut_list_slots / capcut_fill_template (CC-127)
+s.tool('capcut_list_slots', 'List what a project offers as a template (CC-127), for capcut_fill_template. Read-only; includes unsaved session edits. mediaSlots: every video, image and audio clip of the timeline in timeline order (start, then track), each with a stable number (slot), segmentId, track, kind (video, image, audio), atSec, durSec, sourceDurSec (length of the file now used), srcStartSec, speed and file (the current file name only). textSlots: every text clip with slot, segmentId, track, atSec, durSec and its current text. Slot numbers count separately for media and text and stay the same while the clips do. Compound clips, stickers, effects and other things are not slots.',
+  { draft: z.string(), ...tlArg },
+  wrap(async a => { const { d, unsaved } = view(a.draft, a.timeline); return { draft: a.draft, ...d.templateSlots(), ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }) }; }));
+
+s.tool('capcut_fill_template', 'Use a project as a template (CC-127): make a COPY named newName and swap its clips and text for yours, keeping timing, position, scale, speed, effects, animations, fades, keyframes and text style. The original project is never changed. media is a list of { slot or segmentId (exactly one), file (absolute path) } and texts a list of { slot or segmentId, text } (numbers and ids from capcut_list_slots; slots you leave out stay as they are and are listed under unfilled). Media follows capcut_replace_media: the file must be the same kind as the slot (video for video, image for image, audio-only for audio; a mismatch is refused), a missing or unreadable file is refused, a file SHORTER than the part the clip plays is refused with the numbers (50 ms leeway; nothing is looped or stretched), a LONGER file is cut to the slot (the clip keeps its length; the part used starts at the clip\'s current in-point, and the answer says trimmed: true). Text follows capcut_edit_text (style kept). Every problem is checked before anything is copied and all are listed; if there is one, nothing is made. The copy is made with capcut_clone_draft\'s rules (CapCut must be closed; the original must have no unsaved edits in this session) and only the named timeline (default the main one) is filled; the copy\'s other timelines are copies of the original\'s. The fill is one session edit on the copy (one undo step): call capcut_save with draft = newName to keep it. dryRun: true checks everything and reports what would change, and copies nothing. Needs ffprobe. UNVERIFIED in CapCut: that the copy plays with the new media; check it.',
+  { draft: z.string(), ...tlArg, newName: z.string().describe('name of the copy'),
+    media: z.array(z.object({ slot: z.number().int().optional(), segmentId: z.string().optional(), file: z.string() })).max(500).optional(),
+    texts: z.array(z.object({ slot: z.number().int().optional(), segmentId: z.string().optional(), text: z.string() })).max(500).optional(),
+    dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const name = a.newName, dst = path.join(DRAFTS_DIR, name);
+    if (!name || name !== path.basename(name) || name !== name.trim() || name.startsWith('.')) throw new Error(`invalid draft name: ${JSON.stringify(name)}`);
+    const { unsaved } = view(a.draft, a.timeline);
+    if (fs.existsSync(dst)) throw new Error(`draft already exists: ${name}; give another newName`);
+    if (unsaved) throw new Error('the project has unsaved edits in this session, which a copy would not contain; call capcut_save or capcut_discard first');
+    if (!a.dryRun && capcutRunning()) throw new Error('CapCut is running. Quit it first: this tool makes a new project folder.');
+    const media = a.media || [], texts = a.texts || [];
+    // rehearse on a private in-memory copy of the saved original (never saved, never kept): every problem shows before anything is made
+    const trial = new CapCutDraft(a.draft, a.timeline);
+    const plan = trial.edit('fill_template', () => trial.fillTemplate(media, texts));
+    const warnings = await carriedVoiceWarnings(trial.content, plan.filled.filter(f => f.type !== 'text').map(f => f.segmentId));
+    if (a.dryRun) return { draft: a.draft, wouldCreate: name, dryRun: true, ...withWarnings(plan, warnings), note: 'nothing was copied or changed' };
+    cloneDraft(a.draft, name);
+    try {
+      const copy = get(name, a.timeline);
+      const r = copy.edit('fill_template', () => copy.fillTemplate(media, texts));
+      const problems = copy.validate();
+      return { draft: name, copyOf: a.draft, ...withWarnings(r, warnings), validation: problems, next: `the fill is a session edit on "${name}": call capcut_save with draft "${name}" to write it (capcut_undo steps back)` };
+    } catch (e) {
+      open.delete(keyOf(name, a.timeline));
+      try { fs.rmSync(dst, { recursive: true, force: true }); } catch {}
+      throw e;
+    }
+  }));
+
 // capcut_track_object / capcut_follow_track (CC-126)
 const trackSample = z.object({ timeSec: z.number(), x: z.number(), y: z.number(), confidence: z.number().optional() });
 s.tool('capcut_track_object', `Follow a chosen area of a video clip and answer where it is on the canvas over time (CC-126), all local: ffmpeg shrinks the pictures to small grey frames and plain code follows the box by its look (template matching with a search window around the last position; no model, no download). Changes NOTHING. Give draft, segmentId (a clip on a video track; still images are refused), box and atSec. box: { x, y, width, height } as fractions 0 to 1 of the picture in the file, from the top left (before crop, flip and turn), drawn around the object as it looks at atSec, with some detail or edge inside (a flat colour is refused). atSec: seconds on the timeline, inside the clip. Tracking runs forward to the clip's end and backward to its start, sampled sampleFps pictures per second (${TRACK.fpsRange[0]} to ${TRACK.fpsRange[1]}, default ${TRACK.sampleFps}; at most ${TRACK.maxSamples} pictures, so a long clip is sampled less often). Each sample has a confidence from 0 to 1 (the correlation with the box's look). When the confidence stays below minConfidence (${TRACK.confidenceRange[0]} to ${TRACK.confidenceRange[1]}, default ${TRACK.minConfidence}) for ${TRACK.lostRun} samples in a row, tracking STOPS and is reported as lostAtSec (forward) or lostBeforeSec (backward); a single bad sample is ridden out by holding the last position. The answer's trackData (kind capcut-mcp-track) gives x and y as fractions of the CANVAS from the top left, already corrected for the clip's position, scale (keyframes are followed), crop, flips and quarter turns; pass it unchanged to capcut_follow_track. Refused: not a video clip, reversed or speed-curve clips, stretched (separate X/Y scale) or freely rotated clips, rotation keyframes, missing media, a box outside the picture, atSec outside the clip. Works on a copy of nothing: the media file is only read, no temp files are written (frames are piped from ffmpeg, which stops after ${TRACK.timeoutMs / 60000} minutes). Limits: it follows by appearance only (no recognition); a turn, a big change of size, blur, a cut or a look-alike nearby can lose it or pull it away; something faster than about ${Math.round(TRACK.searchFrac * 100)}% of the picture width per sample is lost. dryRun: true checks the input and shows the plan (picture count, sizes) without reading the media. Includes unsaved session edits.`,

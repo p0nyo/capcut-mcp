@@ -93,6 +93,7 @@ function newCoverBackup(f) {
 }
 function checkName(n) { if (!n || n !== path.basename(n) || n.startsWith('.')) throw new Error(`invalid draft name: ${n}`); return n; }
 
+function checkNewName(n) { checkName(n); if (n !== n.trim()) throw new Error(`invalid draft name: ${JSON.stringify(n)} (leading or trailing spaces)`); return n; }
 
 // ---- timelines ----
 // A newer project keeps Timelines/project.json (id, name per timeline, plus main_timeline_id) and one folder per
@@ -2168,6 +2169,76 @@ export class CapCutDraft {
     let copies = 0; const cleared = [];
     for (const x of plan) { const r = this._setText(x.seg, x.c, x.next); if (r.copied) copies++; if (r.wordTimingsCleared) cleared.push(x.seg.id); }
     return { ...info, changed: true, ...(copies && { ownCopiesMade: copies }), ...(cleared.length && { wordTimingsCleared: cleared }) };
+  }
+
+  // ---------- templates (CC-127) ----------
+  // The slots of a project used as a template: every plain video, image and audio clip, and every text clip, of this timeline.
+  // Numbers run in timeline order (start, then track, then id), separately for media and for text, so they stay the same for as long as the clips do.
+  templateSlots() {
+    const media = [], texts = [], c = this.content;
+    for (const [ti, tr] of (c.tracks || []).entries()) for (const seg of isPlain(tr) && Array.isArray(tr.segments) ? tr.segments : []) {
+      if (!isPlain(seg) || !isPlain(seg.target_timerange)) continue;
+      const [key, m] = findMat(c, seg.material_id);
+      const at = seg.target_timerange.start || 0, dur = seg.target_timerange.duration || 0;
+      if ((tr.type === 'video' && key === 'videos') || (tr.type === 'audio' && key === 'audios')) {
+        const kind = tr.type === 'audio' ? 'audio' : m.type === 'photo' ? 'image' : 'video';
+        const spd = typeof seg.speed === 'number' && seg.speed > 0 ? seg.speed : 1;
+        media.push({ segmentId: seg.id, track: ti, kind, atSec: sec3(at), durSec: sec3(dur), ...(kind !== 'image' && { sourceDurSec: sec3(m.duration), srcStartSec: sec3(seg.source_timerange?.start || 0), srcUseSec: sec3(typeof seg.source_timerange?.duration === 'number' ? seg.source_timerange.duration : Math.round(dur * spd)), speed: spd }),
+          file: path.basename(String(m.path || '').replace(/\\/g, '/')) || null, _at: at });
+      } else if (tr.type === 'text' && key === 'texts') {
+        let text = null; try { text = textOf(c, seg).c.text; } catch {}
+        if (text !== null) texts.push({ segmentId: seg.id, track: ti, atSec: sec3(at), durSec: sec3(dur), text: cut(text, 200), _at: at });
+      }
+    }
+    const order = (a, b) => a._at - b._at || a.track - b.track || (a.segmentId < b.segmentId ? -1 : a.segmentId > b.segmentId ? 1 : 0);
+    const number = l => l.sort(order).map((x, i) => { const { _at, ...rest } = x; return { slot: i + 1, ...rest }; });
+    return { mediaSlots: number(media), textSlots: number(texts) };
+  }
+  // Fill slots: media = [{ slot | segmentId, file }], texts = [{ slot | segmentId, text }]. Every item is checked and every problem listed;
+  // nothing changes when there is one. A file longer than the clip's source range is simply cut to it (the clip keeps its length); a shorter one is refused.
+  // Call inside edit().
+  fillTemplate(media = [], texts = []) {
+    if (!Array.isArray(media) || !Array.isArray(texts)) throw new Error('media and texts must be lists');
+    const { mediaSlots, textSlots } = this.templateSlots(), problems = [], seen = new Set();
+    const resolve = (item, slots, what, i) => {
+      if (!isPlain(item)) { problems.push(`${what} item ${i + 1}: not an object`); return null; }
+      const hasSlot = item.slot !== undefined && item.slot !== null, hasId = item.segmentId !== undefined && item.segmentId !== null;
+      if (hasSlot === hasId) { problems.push(`${what} item ${i + 1}: give exactly one of slot and segmentId`); return null; }
+      const s = hasSlot ? slots.find(x => x.slot === item.slot) : slots.find(x => x.segmentId === item.segmentId);
+      if (!s) { problems.push(`${what} item ${i + 1}: no ${what} slot ${hasSlot ? item.slot : `for clip ${item.segmentId}`} (see list_slots)`); return null; }
+      if (seen.has(`${what}:${s.segmentId}`)) { problems.push(`${what} slot ${s.slot} is given twice`); return null; }
+      seen.add(`${what}:${s.segmentId}`);
+      return s;
+    };
+    const plan = [];
+    media.forEach((it, i) => { const s = resolve(it, mediaSlots, 'media', i); if (s) plan.push({ s, it, what: 'media' }); });
+    texts.forEach((it, i) => { const s = resolve(it, textSlots, 'text', i); if (s) plan.push({ s, it, what: 'text' }); });
+    const filled = [], warnings = [];
+    for (const { s, it, what } of plan) {
+      try {
+        if (what === 'text') {
+          if (typeof it.text !== 'string') throw new Error('text must be a string');
+          const r = this.editText(s.segmentId, it.text);
+          filled.push({ type: 'text', slot: s.slot, segmentId: s.segmentId, changed: r.changed, before: s.text, text: cut(it.text, 200) });
+        } else {
+          const info = inspectMedia(it.file);   // a missing, unreadable or unsafe file is refused here with its own message
+          if (info.kind !== s.kind) throw new Error(`media slot ${s.slot} is ${s.kind === 'image' ? 'an image' : 'a ' + s.kind} clip but the file is ${info.kind === 'image' ? 'an image' : 'a ' + info.kind}; use a file of the same kind`);
+          const r = this.replaceMedia(s.segmentId, it.file);
+          const e = { type: s.kind, slot: s.slot, segmentId: s.segmentId, file: path.basename(it.file), slotDurSec: s.durSec };
+          if (s.kind !== 'image') {
+            const need = Math.round((s.srcStartSec + s.srcUseSec) * US);   // the same quantity replaceMedia checks: the clip's source range (source_timerange), not slot length x speed
+            if (info.durationUs > need + 50000) { e.trimmed = true; e.fileDurSec = sec3(info.durationUs); e.note = `the file is longer than the slot; only ${s.srcUseSec} s of it from ${s.srcStartSec} s is used, the clip keeps its length`; }
+          }
+          filled.push(e);
+          for (const w of r.warnings || []) warnings.push(`media slot ${s.slot}: ${w}`);
+        }
+      } catch (e) { problems.push(`${what} slot ${s.slot} (clip ${s.segmentId}): ${e.message}`); }
+    }
+    if (problems.length) throw new Error(`nothing was changed; ${problems.length} problem${problems.length === 1 ? '' : 's'}:\n- ${problems.join('\n- ')}`);
+    if (!plan.length) throw new Error('nothing to fill: give at least one media or text item');
+    const done = new Set(plan.map(p => p.s.segmentId));
+    return { filled, warnings, unfilled: { media: mediaSlots.filter(x => !done.has(x.segmentId)).map(x => ({ slot: x.slot, segmentId: x.segmentId, kind: x.kind, file: x.file })),
+      texts: textSlots.filter(x => !done.has(x.segmentId)).map(x => ({ slot: x.slot, segmentId: x.segmentId, text: x.text })) } };
   }
 
   // ---------- edit existing segments ----------
@@ -5183,7 +5254,7 @@ export function restoreBackup(name, backup, timeline, { force = false } = {}) {
 
 // clone a whole draft folder to a new name (valid scaffolding), optionally emptied
 export function cloneDraft(base, newName, { empty = false } = {}) {
-  const src = path.join(DRAFTS_DIR, checkName(base)), dst = path.join(DRAFTS_DIR, checkName(newName));
+  const src = path.join(DRAFTS_DIR, checkName(base)), dst = path.join(DRAFTS_DIR, checkNewName(newName));
   if (!contentFile(src)) throw new Error(`base draft not found: ${base}`);
   if (fs.existsSync(dst)) throw new Error(`draft already exists: ${newName}`);
   if (capcutRunning()) throw new Error('CapCut is running. Quit it before cloning.');

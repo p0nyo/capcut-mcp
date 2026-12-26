@@ -603,11 +603,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: An overlay follows a moving test object closely, and lost tracking is reported.
   - Result: `capcut_track_object` follows a chosen box through a video clip using ffmpeg frames and plain Node template matching (no dependency, no model), and reports lost tracking (`lostAtSec`, nothing guessed after it). `capcut_follow_track` turns the path into position keyframes on a text, image or sticker clip (at most 100 keys per property, about 2 px tolerance), with `onLost` hold or stop. Ask-before-dependency question answered with the recommended option: none added. Accuracy on synthetic video: within a few pixels, including speed 2, crop, scale and flip. Review found a one-frame sampling lag (fixed with `round=up` and an alignment test). UNVERIFIED: that CapCut keeps the keyframes and the position unit lands exactly on the object, text and sticker keyframes; checks in CHECKS.md (mcp-check-tracking).
 
-- [ ] **CC-127 · Use a project as a template** · Size M · Evidence A · Needs CC-022, CC-080
+- [~] **CC-127 · Use a project as a template** · Size M · Evidence A · Needs CC-022, CC-080
   - Tool: `list_slots(draft)`, `fill_template(draft, newName, media, texts)`
   - Scope: Copy a project, then swap its clips and text while keeping timing and effects.
   - Out of scope: CapCut's online templates.
   - Done when: A filled copy plays with new media, and the original is unchanged.
+  - Result: `capcut_list_slots` lists the media and text slots of a project in timeline order; `capcut_fill_template` copies the project and swaps chosen media and text by slot number or segment id, keeping timing, speed, effects, keyframes, fades and text style. A longer file is cut to the slot, a shorter file, wrong kind, missing or relative path is refused; all problems are listed together and nothing is created if any exist (rehearsed on an in-memory copy first). The original is never written (byte hashes before and after, including after saving the copy). Dry run, one undo step, refused while CapCut runs. Review found whitespace-only project names accepted and an inconsistent short-file check; both fixed. UNVERIFIED: that CapCut opens and plays the copy and picks up the new files; checks in CHECKS.md (mcp-check-template).
 
 - [ ] **CC-128 · Footage overview** · Size M · Evidence – · Needs CC-089
   - Tool: `inspect_media(files or folder)`
