@@ -6,6 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import fs from 'fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'path';
 import { CapCutDraft, KEYFRAME_PROPERTIES, MAX_KEYFRAMES, ASSET_TYPES as USED_TYPES, usedAssets, usedAnimations, cloneDraft, listBackups, restoreBackup, listDrafts, listTimelines, resolveTimeline, DRAFTS_DIR, CANVAS_PRESETS, capcutRunning } from './core.js';
 import { findWithCandidates, planRelink, applyPlan, SEARCH_CAPS } from './media.js';
@@ -36,7 +37,10 @@ import { TRANSCRIPT, layoutSignature, parseWordIds, planCuts, passagesOf, rememb
 const US = 1e6;
 const open = new Map();                       // project + timeline -> live CapCutDraft (unsaved edits)
 const keyOf = (name, timeline) => `${name}\0${resolveTimeline(name, timeline).key}`;   // name and ID of one timeline share a session
-const get = (name, timeline) => { const k = keyOf(name, timeline); if (!open.has(k)) open.set(k, new CapCutDraft(name, timeline)); return open.get(k); };
+// compoundId (CC-026): a tool call that names a compound clip runs with that id in `inside`; get() and view() then hand the tool the session as seen from inside the compound clip
+const inside = new AsyncLocalStorage();
+const scoped = d => { const id = inside.getStore(); return id ? d.scope(id) : d; };
+const get = (name, timeline) => { const k = keyOf(name, timeline); if (!open.has(k)) open.set(k, new CapCutDraft(name, timeline)); return scoped(open.get(k)); };
 // every tool that changes session content goes through this, so undo can step back over it (a failed edit is rolled back, no step)
 const edit = (a, label, fn) => { const d = get(a.draft, a.timeline); return d.edit(label, () => fn(d)); };
 const tlArg = { timeline: z.string().optional().describe('timeline name or ID; default is the main timeline (see capcut_list_timelines). Duplicate names need the ID') };
@@ -60,6 +64,23 @@ const optsFrom = a => ({ atUs: sec(a.atSec), durUs: sec(a.durSec), srcStartUs: s
   rotation: a.rotation, opacity: a.opacity, volume: a.volume, speed: a.speed });
 
 const s = new McpServer({ name: 'capcut', version: '0.1.0' });
+
+// compoundId (CC-026): offered on every tool that takes a timeline, so it is never silently ignored; only the tools listed here act inside a
+// compound clip (they work on one timeline's content alone), the others refuse. Done here once, not tool by tool.
+const COMPOUND_TOOLS = new Set(['read_timeline', 'read_segment', 'move_segment', 'trim_segment', 'split_segment', 'delete_segment', 'ripple_delete', 'insert_gap', 'close_gaps',
+  'set_props', 'set_fade', 'set_volume', 'edit_text', 'replace_text', 'style_text', 'set_blend', 'set_mask', 'set_chroma_key', 'set_speed_curve', 'set_animation', 'clear_animation',
+  'update_effect', 'remove_effect', 'set_filter', 'remove_filter', 'adjust', 'set_keyframes', 'clear_keyframes', 'add_track', 'set_track', 'move_track', 'delete_track', 'group_segments', 'ungroup_segments'].map(n => 'capcut_' + n));
+const compoundArg = { compoundId: z.string().optional().describe('work inside a compound clip: its id, or the id of the clip that uses it (see capcut_read_compound); times are then the compound clip\'s own, starting at 0. Only some tools accept it (see the README); the others refuse') };
+const registerTool = s.tool.bind(s);
+s.tool = (name, desc, schema, handler) => {
+  if (!schema || !schema.timeline || name.endsWith('_compound')) return registerTool(name, desc, schema, handler);
+  return registerTool(name, desc, { ...schema, ...compoundArg }, (a, ...rest) => {
+    if (a.compoundId === undefined) return handler(a, ...rest);
+    if (!COMPOUND_TOOLS.has(name)) return err(new Error(`${name} cannot work inside a compound clip (compoundId). Tools that can: ${[...COMPOUND_TOOLS].join(', ')}`));
+    if (typeof a.compoundId !== 'string' || !a.compoundId.trim()) return err(new Error('compoundId must be a non-empty string'));
+    return inside.run(a.compoundId, () => handler(a, ...rest));
+  });
+};
 
 s.tool('capcut_list_drafts', `List CapCut drafts in ${DRAFTS_DIR} with duration and lock status.`, {}, wrap(async () => ({ draftsDir: DRAFTS_DIR, drafts: listDrafts() })));
 
@@ -100,13 +121,31 @@ s.tool('capcut_add_library_audio', 'Put a song or sound of CapCut\'s own library
 // the read comes from it and says so; otherwise it comes from disk, so it also sees changes made outside.
 const view = (draft, timeline) => {
   const live = open.get(keyOf(draft, timeline));
-  return live && live.hasUnsavedEdits() ? { d: live, unsaved: true } : { d: new CapCutDraft(draft, timeline), unsaved: false };
+  return live && live.hasUnsavedEdits() ? { d: scoped(live), unsaved: true } : { d: scoped(new CapCutDraft(draft, timeline)), unsaved: false };
 };
 const UNSAVED_NOTE = 'This shows unsaved edits from the current session; call capcut_save to keep them or capcut_discard to drop them.';
 
 s.tool('capcut_read_timeline', 'Read a draft: canvas, fps, tracks and every segment (id, media, times, layer). Read-only. Includes unsaved session edits (unsavedEdits: true). detail "summary" (default) adds only what is set: text, speed, volume, keyframe count, notable extras. detail "full" lists everything for every clip; use capcut_read_segment for one clip.',
   { draft: z.string(), ...tlArg, detail: z.enum(['summary', 'full']).optional() },
   wrap(async ({ draft, timeline, detail }) => { const { d, unsaved } = view(draft, timeline); const r = d.timeline({ detail }); return unsaved ? { ...r, unsavedEdits: true, unsavedNote: UNSAVED_NOTE } : r; }));
+
+s.tool('capcut_read_compound', 'Read compound clips (CC-026). Without compoundId: lists the compound clips of the timeline (compoundId, name, length, number of inner tracks and clips, and the clips that use each). With compoundId (a compound id from that list, or the id of a clip that uses it): the inner timeline, read like capcut_read_timeline (ids, times starting at 0, tracks), plus the compound\'s entry. Pass the same compoundId to the editing tools listed in the README to edit inside it; an inner edit that changes the inner length does not change the compound clip\'s own length. Read-only; includes unsaved session edits. A compound clip inside another compound clip is not supported.',
+  { draft: z.string(), ...tlArg, compoundId: z.string().optional().describe('which compound clip; omit to list them') },
+  wrap(async ({ draft, timeline, compoundId }) => { const { d, unsaved } = view(draft, timeline); const r = d.readCompound(compoundId); return unsaved ? { ...r, unsavedEdits: true, unsavedNote: UNSAVED_NOTE } : r; }));
+
+s.tool('capcut_create_compound', 'Group clips into one compound clip (CC-026). segmentIds: clips of one timeline, on any tracks (video, audio, text, sticker). They move into an inner timeline with their times shifted so the earliest starts at 0; the compound clip is put on a video track at the earliest start with the length of the whole span (the first chosen clip\'s track if it is a video track and free, else the first free video track, else a new one). Media and extras (effects, animations, fades...) move with the clips; the tracks the clips left stay, empty, so capcut_break_compound can put them back. name defaults to "Compound clipN". Refused with nothing changed: a missing or repeated id, a compound clip or grouped clip in the selection (compound inside compound is out of scope; ungroup first), clips with keyframe_refs, track types other than video/audio/text/sticker, and a clip whose media or extra is also used by a clip outside the selection (it would have to be shared; copy it first). dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. UNVERIFIED in CapCut: that a compound clip made here opens and plays; its shape is copied from compound clips CapCut wrote (read only), but none made here has been opened in CapCut. The preview picture and CapCut\'s sub-draft folder files are not written.',
+  { draft: z.string(), ...tlArg, segmentIds: z.array(z.string()).min(1), name: z.string().optional(), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    if (a.dryRun) { const probe = new CapCutDraft(a.draft, a.timeline); const live = view(a.draft, a.timeline).d; probe.content = JSON.parse(JSON.stringify(live.content)); return { draft: a.draft, dryRun: true, would: probe.createCompound(a.segmentIds, { name: a.name }), note: 'nothing was changed' }; }
+    return { draft: a.draft, ...edit(a, 'create_compound', d => d.createCompound(a.segmentIds, { name: a.name })) };
+  }));
+
+s.tool('capcut_break_compound', 'Break a compound clip apart again (CC-026): its clips go back to the timeline with their times shifted back (inner time 0 = the compound clip\'s start), on their original tracks where those are free (same track id, then the compound clip\'s own track), otherwise on new tracks. Their media and extras come back with them and the compound clip is removed. capcut_create_compound followed by this gives the same clip times, tracks and material references. EXACT ONLY: it is refused, with nothing changed, when the compound clip itself carries anything that would be lost: a trim (source range not the whole inside), a speed other than 1, a changed scale, position, rotation, opacity, flip, volume, hidden or reversed, keyframes, effects/animations/filters/masks on it, or a compound record used by two clips. Undo those on the clip first, or delete it. Also refused: a compound clip holding another compound clip or grouped clips. A warning is given when the inner canvas or fps differs from the timeline\'s. dryRun: true shows what would come back and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. UNVERIFIED in CapCut: breaking a compound clip that CapCut itself made (the shape is read from real files, but nothing was opened in CapCut).',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the compound clip (see capcut_read_compound, usedBy)'), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    if (a.dryRun) { const probe = new CapCutDraft(a.draft, a.timeline); const live = view(a.draft, a.timeline).d; probe.content = JSON.parse(JSON.stringify(live.content)); return { draft: a.draft, dryRun: true, would: probe.breakCompound(a.segmentId), note: 'nothing was changed' }; }
+    return { draft: a.draft, ...edit(a, 'break_compound', d => d.breakCompound(a.segmentId)) };
+  }));
 
 s.tool('capcut_read_segment', 'Read everything about one clip: times, track, media, speed, volume, transform, keyframes, text and style, and every extra (effects, animations, fades, masks ...; unknown kinds are listed by key and type). Read-only. Includes unsaved session edits (unsavedEdits: true).',
   { draft: z.string(), ...tlArg, segmentId: z.string() },

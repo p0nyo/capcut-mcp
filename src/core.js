@@ -30,6 +30,7 @@ import { SHAPES, SHAPE_NAMES, shapeKind, checkSize, resizeShape, styleShape, bui
 import { cloneReason, atDefaults, withSettings, showParams, buildVoiceMaterial } from './voicefx.js';
 import { REFRAME, SAMPLE_LIMITS, stepFor, framesOf, subjectOf, followAxis, thinTo, focusAt, checkFocus } from './reframe.js';
 import { TRACK, TRACK_KIND, frameSizeFor, trackFrames, trackBox, checkTrackData } from './track.js';
+import * as compound from './compound.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -1406,6 +1407,43 @@ export class CapCutDraft {
   }
   _mats(key) { this.content.materials[key] = this.content.materials[key] || []; return this.content.materials[key]; }
   _nextRender() { let m = -1; for (const tr of this.content.tracks) for (const s of (tr.segments || [])) if ((s.render_index || 0) > m) m = s.render_index; return m + 1; }
+
+  // ---------- compound clips (CC-026) ----------
+  // A compound clip holds a whole inner timeline (materials.drafts[].draft). scope() returns the session as seen from inside one:
+  // every edit method works on the inner draft, while undo, save and the unsaved-edits check stay those of this session,
+  // so an inner edit is one undo step and is saved with the timeline.
+  scope(ref) {
+    if (this._scoped) throw new Error('compound clips inside compound clips are not supported');
+    const root = this, id = compound.resolveRecord(root.content, ref).id, local = { _tpl: null };
+    const rec = () => { const r = compound.compoundRecords(root.content).find(x => x.id === id); if (!r) throw new Error(`compound clip ${id} is gone (undo or an edit removed it)`); return r; };
+    const nested = () => { throw new Error('compound clips inside compound clips are not supported: use read_compound, create_compound and break_compound on the timeline itself'); };
+    return new Proxy(root, {
+      get(t, k) {
+        if (k === 'content') return rec().draft;
+        if (k === '_scoped') return id;
+        if (k in local) return local[k];
+        if (k === 'edit' || k === 'undo' || k === 'save' || k === 'hasUnsavedEdits') return t[k].bind(t);
+        if (k === 'readCompound' || k === 'createCompound' || k === 'breakCompound') return nested;
+        return t[k];
+      },
+      set(t, k, v) { if (k === 'content') rec().draft = v; else if (k in local) local[k] = v; else t[k] = v; return true; },
+    });
+  }
+  _compoundHelpers() { return { materialDefs, scanRefs, walkStrings, idMaker, locate, refList, findMat }; }
+  readCompound(ref) {
+    if (this._scoped) throw new Error('compound clips inside compound clips are not supported');
+    if (ref === undefined || ref === null || ref === '') return { name: this.name, compounds: compound.describeCompounds(this.content) };
+    const r = compound.resolveRecord(this.content, ref), info = compound.describeCompounds(this.content).find(x => x.compoundId === r.id);
+    return { name: this.name, compound: info, inner: this.scope(r.id).timeline() };
+  }
+  createCompound(segmentIds, { name } = {}) {
+    if (this._scoped) throw new Error('compound clips inside compound clips are not supported');
+    return compound.createCompound(this.content, segmentIds, this._compoundHelpers(), { name });
+  }
+  breakCompound(segmentId) {
+    if (this._scoped) throw new Error('compound clips inside compound clips are not supported');
+    return compound.breakCompound(this.content, segmentId, this._compoundHelpers());
+  }
 
   // ---------- read ----------
   // true when the session holds changes that are not on disk yet
