@@ -13,6 +13,7 @@ import { inSourceRange, frameAtOrAfter } from './scenes.js';
 import { cutTimes } from './beats.js';
 import { DENOISE, plan as planDenoise, make as makeDenoised, readRecord, writeRecord, levelOf } from './denoise.js';
 import { CUTOUT, plan as planCutout, make as makeCutout, readRecord as readCutoutRecord, writeRecord as writeCutoutRecord, segmenter as cutoutSegmenter, segmenterStatus } from './cutout.js';
+import { ENHANCE, plan as planEnhance, make as makeEnhanced, readRecord as readEnhanceRecord, writeRecord as writeEnhanceRecord, measureFlicker } from './enhance.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { SPEECH, listVoices, chooseVoice, cleanSpeech, languageWarning, synthesize, discard as discardSpeech } from './speech.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
@@ -2618,6 +2619,64 @@ export class CapCutDraft {
       writeCutoutRecord(out, { source, kind, materials: { ...cur?.materials, [nm.id]: was } });
     }
     return { segmentId: segId, changed: true, ...result, file: nm.path, source, materialId: nm.id, sharedWith: others.map(x => x.id), ...(warnings.length && { warnings }) };
+  }
+  // ---------- upscale and flicker removal (CC-129, see enhance.js) ----------
+  // A video or image clip is pointed at an ffmpeg-made copy of its file (bigger with lanczos, and/or with the brightness flicker
+  // evened out) through replaceMedia, so a file shared with other clips stays as it is for them and trim, speed, effects, keyframes
+  // and the sound stay. The copy has the clip's shape, and a clip's scale in CapCut is relative to the picture fitted into the
+  // canvas, so it shows at the same size. UPSCALING ADDS NO REAL DETAIL. The copy is written here, not at save. Call inside
+  // edit(), or with dryRun (nothing is written then).
+  enhanceMedia(segId, { upscale, deflicker = false, deflickerFrames, sharpen = false, restore = false, dryRun = false } = {}) {
+    if (typeof segId !== 'string' || !segId) throw new Error('segmentId must be a clip id');
+    if (restore && (upscale !== undefined || deflicker || sharpen || deflickerFrames !== undefined)) throw new Error('give restore alone, or the enhancements, not both');
+    if (upscale !== undefined && !(typeof upscale === 'number' && upscale >= ENHANCE.minFactor && upscale <= ENHANCE.maxFactor)) throw new Error(`upscale must be a factor from ${ENHANCE.minFactor} to ${ENHANCE.maxFactor} (2 or 3 are usual)`);
+    if (deflickerFrames !== undefined && !(Number.isInteger(deflickerFrames) && deflickerFrames >= 2 && deflickerFrames <= 129)) throw new Error('deflickerFrames must be a whole number from 2 to 129');
+    if (deflickerFrames !== undefined && !deflicker) throw new Error('deflickerFrames goes with deflicker');
+    if (sharpen && upscale === undefined) throw new Error('sharpen goes with upscale');
+    if (!restore && !deflicker && upscale === undefined) throw new Error('ask for at least one of upscale and deflicker');
+    const c = this.content, { tr, s } = this._find(segId), what = `segment ${segId}`, warnings = [];
+    if (tr.type !== 'video') throw new Error(`${what} is on a ${tr.type} track; only video and image clips can be enhanced`);
+    const [key, old] = findMat(c, s.material_id);
+    if (key === 'drafts' || clipExtras(c, s).some(x => x.key === 'drafts')) throw new Error(`${what} is a compound clip; enhance the clips inside it`);
+    if (!old || key !== 'videos') throw new Error(`${what} is not a plain video or image clip`);
+    if (s.reverse === true) throw new Error(`${what} is reversed: CapCut plays its own reversed file, which this tool cannot enhance`);
+    if (typeof old.path !== 'string' || !old.path) throw new Error(`${what} has no media file path`);
+    const kind = old.type === 'photo' ? 'image' : 'video';
+    if (kind === 'image' && deflicker) throw new Error(`${what} is an image: there are no frames to compare, so deflicker is refused; use upscale`);
+    const abs = resolveStored(old.path, this.dir).abs, record = readEnhanceRecord(abs, this.dir);
+    if (!record && abs && path.basename(path.dirname(abs)) === ENHANCE.dir) throw new Error(`${what} already plays an enhanced file whose record (${path.basename(abs)}.json) is missing, unreadable or does not match it, so it is not enhanced again; restore the original with capcut_replace_media or capcut_undo`);
+    if (restore) {
+      if (!record) return { segmentId: segId, changed: false, message: `${what} already plays its original file` };
+      const back = resolveStored(record.source, this.dir).abs;
+      if (!back || !fs.existsSync(back)) throw new Error(`the original file of ${what} is missing: ${record.source}; nothing was changed`);
+      if (dryRun) return { segmentId: segId, dryRun: true, changed: true, restored: true, file: back, source: record.source };
+      return { restored: true, source: record.source, ...this.replaceMedia(segId, back) };
+    }
+    if (record) throw new Error(`${what} already plays an enhanced copy of ${record.source}; enhancing it again would stack the loss. Use restore: true first, then enhance the original with the settings you want`);
+    if (!abs || !fs.existsSync(abs)) throw new Error(`the media file of ${what} is missing: ${old.path}; nothing was changed`);
+    const p = planEnhance(abs, this.dir, { kind, upscale, deflicker, deflickerFrames, sharpen, stored: old.path });
+    if (p.info.variableRate) warnings.push('the file has a variable frame rate; every frame is kept at its time, so the copy has it too');
+    if (p.info.rotation) warnings.push(`the file carries a rotation of ${p.info.rotation} degrees; it is applied to the pixels of the copy (no rotation flag), so it looks the same`);
+    if (kind === 'video' && p.info.hasAudio) {
+      if (['aac', 'mp3', 'ac3', 'eac3', 'alac'].includes(p.info.audioCodec) || /^pcm_/.test(p.info.audioCodec || '')) warnings.push('the sound is copied unchanged');
+      else warnings.push(`the sound (${p.info.audioCodec}) is re-encoded as AAC; a small start delay is possible`);
+    }
+    if (upscale !== undefined) warnings.push('upscaling only makes the picture bigger (lanczos resampling); it adds no real detail and is not CapCut\'s AI enhancement' + (sharpen ? '; sharpen adds a mild unsharp mask, which also raises noise' : ''));
+    const sizeNote = p.size.width === p.info.width && p.size.height === p.info.height ? undefined : `${p.info.width}x${p.info.height} -> ${p.size.width}x${p.size.height}`;
+    const result = { kind, ...(sizeNote && { size: sizeNote }), width: p.size.width, height: p.size.height, upscale: upscale ?? null, deflicker: !!deflicker, ...(deflicker && { deflickerFrames: p.options.deflickerFrames }),
+      estimatedBytes: p.estimatedBytes, estimatedSeconds: p.estimatedSeconds, freeBytes: p.freeBytes };
+    if (dryRun) {
+      if (deflicker) result.flickerBefore = measureFlicker(abs).flicker;
+      return { segmentId: segId, dryRun: true, changed: true, ...result, file: p.out.replace(/\\/g, '/'), source: old.path, ...(warnings.length && { warnings }) };
+    }
+    const made = makeEnhanced(p), target = p.out;
+    let swapped;
+    try { swapped = this.replaceMedia(segId, target); writeEnhanceRecord(target, { source: old.path, kind, upscale: upscale ?? null, deflicker: !!deflicker, version: ENHANCE.version }); }
+    catch (e) { fs.rmSync(target, { force: true }); fs.rmSync(`${target}.json`, { force: true }); throw e; }
+    if (made.flicker && !made.flicker.reduced) warnings.push('the measured flicker did not get lower; this clip may not flicker in the way ffmpeg\'s filter corrects (try a larger deflickerFrames)');
+    warnings.push('UNVERIFIED in CapCut: that it plays the H.264 .mov / .png copy from the project\'s Resources folder and shows it at the same size as before');
+    const { warnings: sw, ...rest } = swapped;
+    return { ...rest, ...result, bytes: made.bytes, ...(made.flicker && { flicker: made.flicker }), file: target.replace(/\\/g, '/'), source: old.path, warnings: [...warnings, ...(sw || [])] };
   }
   // ---------- volume and loudness (CC-101) ----------
   // A clip's loudness is `volume`, a LINEAR amplitude factor (1 = unchanged). Real projects (16 timelines, read-only) hold values
