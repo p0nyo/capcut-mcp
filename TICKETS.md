@@ -125,11 +125,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: A copied text effect and blend mode both show in CapCut, and the source project is unchanged.
   - Result: Built as `capcut_list_used_assets` and `capcut_copy_asset` (text effect, blend mode, effect, text style, shape, sound; stickers refused as not supported yet). `validate` now accepts CapCut's own pair of identical text-effect materials. Waiting for Treyson's check in CapCut (CHECKS.md).
 
-- [ ] **CC-012 · Asset availability check** · Size M · Evidence B · Needs CC-010
+- [~] **CC-012 · Asset availability check** · Size M · Evidence B · Needs CC-010
   - Tool: `check_asset(assetId)`; also runs in `validate`
   - Scope: Report downloaded, not downloaded, Pro or unknown. Warn about missing assets in a project.
   - Out of scope: Downloading, or getting around Pro limits.
   - Done when: One downloaded, one missing and one Pro asset are each reported correctly.
+  - Result: `capcut_check_asset` (status downloaded / not_downloaded / pro / unknown / ambiguous, by catalogue id or resourceId, with cache-folder and material-path fallbacks) and `capcut_validate` now warns about library assets that are missing, Pro, ambiguous or unchecked (warnings only, `ok` unchanged, output identical when nothing to warn about; catalogue copied to temp and read once; 300-asset cap). New `src/availability.js`. 1 review round (no blockers; mutation survivors and the ambiguous reporting fixed). 2182 tests / 2180 pass. UNVERIFIED: Pro badge and download state agreement with CapCut's panel, id match for filters/transitions/stickers/masks (no real examples), see CHECKS.md.
 
 - [!] **CC-013 · Does CapCut fetch missing assets?** · Size S · Evidence C · Needs CC-010
   - Tool: none (experiment)

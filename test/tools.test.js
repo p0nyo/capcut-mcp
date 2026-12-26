@@ -6,7 +6,7 @@ import { setup, media, findSegment, findMaterial, segmentsOf } from './helpers/h
 import { US, blankContent, sampleContent } from './helpers/fixtures.js';
 
 const draft = 'Sample';
-const TOOLS = ['add_audio', 'add_effect', 'add_image', 'add_library_audio', 'add_shape', 'add_sticker', 'add_text', 'add_track', 'add_video', 'adjust', 'auto_caption', 'break_compound', 'clear_animation',
+const TOOLS = ['add_audio', 'add_effect', 'add_image', 'add_library_audio', 'add_shape', 'add_sticker', 'add_text', 'add_track', 'add_video', 'adjust', 'auto_caption', 'break_compound', 'check_asset', 'clear_animation',
   'clear_keyframes', 'clone_draft', 'close_gaps', 'copy_asset', 'copy_segments', 'create_compound', 'create_timeline', 'cut_to_beats', 'delete_segment', 'delete_text_style', 'delete_track',
   'detach_audio', 'detect_beats', 'detect_scenes', 'discard', 'duck_music', 'duplicate_timeline', 'edit_shape', 'edit_text', 'enhance_media', 'export_captions', 'fill_template', 'find_missing_media',
   'find_pauses', 'follow_track', 'freeze_frame', 'group_segments', 'import_captions', 'insert_gap', 'inspect_media', 'install_whisper_model', 'keep_transcript', 'level_loudness', 'list_backups',
