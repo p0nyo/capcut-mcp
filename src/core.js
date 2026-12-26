@@ -14,6 +14,7 @@ import { cutTimes } from './beats.js';
 import { DENOISE, plan as planDenoise, make as makeDenoised, readRecord, writeRecord, levelOf } from './denoise.js';
 import { CUTOUT, plan as planCutout, make as makeCutout, readRecord as readCutoutRecord, writeRecord as writeCutoutRecord, segmenter as cutoutSegmenter, segmenterStatus } from './cutout.js';
 import { ENHANCE, plan as planEnhance, make as makeEnhanced, readRecord as readEnhanceRecord, writeRecord as writeEnhanceRecord, measureFlicker } from './enhance.js';
+import { FREEZE, plan as planFreeze, make as makeFreeze, writeRecord as writeFreezeRecord } from './freeze.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { SPEECH, listVoices, chooseVoice, cleanSpeech, languageWarning, synthesize, discard as discardSpeech } from './speech.js';
 import { normalizeStyle, applyStyle, normalizeRangeStyle, dominantStyle, graphemeEdges } from './textstyle.js';
@@ -2715,6 +2716,94 @@ export class CapCutDraft {
     warnings.push('UNVERIFIED in CapCut: that it plays the H.264 .mov / .png copy from the project\'s Resources folder and shows it at the same size as before');
     const { warnings: sw, ...rest } = swapped;
     return { ...rest, ...result, bytes: made.bytes, ...(made.flicker && { flicker: made.flicker }), file: target.replace(/\\/g, '/'), source: old.path, warnings: [...warnings, ...(sw || [])] };
+  }
+  // ---------- freeze frame (CC-028, see freeze.js) ----------
+  // The picture a clip shows at atUs becomes a still (PNG, written into Resources/mcp_freeze) of durUs between the two halves of the
+  // clip. Steps: refuse what cannot be done exactly; cut the clip at atUs (splitSegment: keyframes, extras and fades as for a split);
+  // open a gap of durUs there (insertGap: later clips of the clip's track, or of every track with rippleAllTracks); add the still
+  // (an image clip, addImage) at atUs and give it the clip's framing: its visual fields (position, scale, rotation, flip, opacity,
+  // adjust switches ...) and crop, with every keyframed value taken AT THE CUT, and copies of its visual extras (mask, effects, filters,
+  // adjust, blend, chroma key, background). Not carried: sound and speed extras (the still is silent and at speed 1), animations (an
+  // intro or outro animation would play again in the middle of the clip) and keyframes (the still is a fixed picture). The sound of the clip
+  // stops at the cut and goes on in the second half. Other tracks stay where they are unless rippleAllTracks is true. Call inside edit().
+  freezeFrame(segId, { atUs, durUs, rippleAllTracks = false, dryRun = false } = {}) {
+    if (typeof segId !== 'string' || !segId) throw new Error('segmentId must be a clip id');
+    if (!Number.isSafeInteger(atUs) || atUs < 0) throw new Error('atSec must be 0 or more');
+    if (!Number.isSafeInteger(durUs) || !(durUs >= FREEZE.minSec * US) || durUs > FREEZE.maxSec * US) throw new Error(`durSec must be from ${FREEZE.minSec} to ${FREEZE.maxSec} seconds`);
+    const c = this.content, { tr, s } = this._find(segId), what = `segment ${segId}`, warnings = [];
+    if (tr.type !== 'video') throw new Error(`${what} is on a ${tr.type} track; only video clips can be frozen`);
+    const [key, old] = findMat(c, s.material_id);
+    if (key === 'drafts' || clipExtras(c, s).some(x => x.key === 'drafts') || (typeof s.raw_segment_id === 'string' && s.raw_segment_id)) throw new Error(`${what} is a compound clip; freeze a clip inside it`);
+    if (!old || key !== 'videos') throw new Error(`${what} is not a plain video clip`);
+    if (old.type === 'photo') throw new Error(`${what} is an image; there is nothing to freeze (an image already shows one picture; copy or lengthen it instead)`);
+    if (s.reverse === true) throw new Error(`${what} is reversed: CapCut plays its own reversed file, so the picture at a time cannot be found; nothing was changed`);
+    if (this._speedCurveOf(s)) throw new Error(`${what} has a speed curve, so the source time at the cut is not its length times a speed; remove the curve first (capcut_set_speed_curve remove), freeze, and set it again afterwards`);
+    if (clipExtras(c, s).some(x => x.key === 'transitions')) throw new Error(`${what} has a transition; a freeze inside it would leave the transition at the wrong place. Take the transition off first; nothing was changed`);
+    const t0 = s.target_timerange?.start, d = s.target_timerange?.duration, spd = typeof s.speed === 'number' && s.speed > 0 ? s.speed : 1, src = s.source_timerange;
+    if (!Number.isSafeInteger(t0) || !Number.isSafeInteger(d) || !isPlain(src) || !Number.isFinite(src.start)) throw new Error(`${what} has no valid time range`);
+    if (atUs <= t0 || atUs >= t0 + d) throw new Error(`atSec must be inside the clip (${t0 / US} s to ${(t0 + d) / US} s, not at its first or last moment): a freeze at the very start or end would only add a still next to the clip`);
+    if (typeof old.path !== 'string' || !old.path) throw new Error(`${what} has no media file path`);
+    const abs = resolveStored(old.path, this.dir).abs;
+    if (!abs || !fs.existsSync(abs)) throw new Error(`the media file of ${what} is missing: ${old.path}; nothing was changed`);
+    const sourceSec = (src.start + (atUs - t0) * spd) / US;
+    const ti = c.tracks.indexOf(tr);
+    const other = [];
+    for (const [oi, ot] of c.tracks.entries()) if (oi !== ti) for (const x of ot.segments || []) { const a = x.target_timerange?.start, b = a + x.target_timerange?.duration; if (b > atUs) other.push({ segmentId: x.id, trackIndex: oi, type: ot.type, crossing: a < atUs }); }
+    if (!rippleAllTracks && other.length) warnings.push(`${other.length} clip(s) on other tracks play at or after ${atUs / US} s and stay where they are, so they will be ${durUs / US} s early against the later clips of this track${other.some(o => o.crossing) ? ' (some play across the cut and are not interrupted)' : ''}; use rippleAllTracks: true to move them too (clips that play across the cut are then cut there) (${other.slice(0, 10).map(o => `${o.segmentId} on track ${o.trackIndex}`).join(', ')})`);
+    const p = planFreeze(abs, this.dir, { sourceSec, stored: old.path, speed: spd });
+    if (p.info.rotation) warnings.push(`the file carries a rotation of ${p.info.rotation} degrees; it is applied to the pixels of the still, so it looks the same`);
+    if (Math.max(Math.abs(p.info.startTime), Math.abs(p.info.videoStart || 0)) > 0.001) warnings.push(`the file's picture starts at ${(p.info.videoStart || p.info.startTime).toFixed(3)} s (its video stream, not 0); source times are counted from there, as CapCut is assumed to do (UNVERIFIED)`);
+    const result = { segmentId: segId, atSec: atUs / US, durSec: durUs / US, sourceSec: +sourceSec.toFixed(6), frameSec: +p.frame.clipTime.toFixed(6), width: p.info.width, height: p.info.height, estimatedBytes: p.estimatedBytes, rippleAllTracks: !!rippleAllTracks };
+    if (dryRun) {   // the cut and the gap run on a copy, so every refusal of the real run shows here too
+      const gap = this._dry(true, () => { this.splitSegment(segId, atUs); return this.insertGap(atUs, durUs, rippleAllTracks ? { splitCrossing: true } : { trackIndex: ti }); });
+      return { ...result, dryRun: true, changed: true, shiftedClips: gap.movedCount, file: p.out.replace(/\\/g, '/'), ...(warnings.length && { warnings }) };
+    }
+    {
+      const made = makeFreeze(p), target = p.out;
+      try {
+        const { left, right } = this.splitSegment(segId, atUs);
+        const gap = this.insertGap(atUs, durUs, rippleAllTracks ? { splitCrossing: true } : { trackIndex: ti });
+        const still = this._addMedia('image', target, { atUs, durUs, trackIndex: ti });
+        const seg = this._find(still.segmentId).s, B = this._find(right).s, A = this._find(left).s;
+        this._freezeFraming(seg, B, tr, warnings);
+        const [, mat] = findMat(c, seg.material_id), [, bmat] = findMat(c, B.material_id);
+        if (mat && bmat) for (const k of ['crop', 'crop_ratio', 'crop_scale']) if (k in bmat) mat[k] = clone(bmat[k]);
+        tr.segments.sort((x, y) => x.target_timerange.start - y.target_timerange.start);
+        this._recalcDuration();
+        writeFreezeRecord(target, { source: old.path, sourceSec: result.sourceSec, frameSec: result.frameSec, version: FREEZE.version });
+        if (mat && (mat.width !== p.info.width || mat.height !== p.info.height)) throw new Error(`the still is ${mat.width}x${mat.height}, not ${p.info.width}x${p.info.height}; nothing was changed`);
+        warnings.push('the still has no sound: the sound of the clip stops at the cut and goes on in the second half');
+        warnings.push('UNVERIFIED in CapCut: that it shows the PNG from the project\'s Resources folder and that its picture and framing match the video at the cut (colour conversion can differ slightly)');
+        return { ...result, leftSegmentId: left, stillSegmentId: still.segmentId, rightSegmentId: right, trackIndex: ti, shiftedClips: gap.movedCount, ...(gap.split && { splitOnOtherTracks: gap.split }), file: target.replace(/\\/g, '/'), bytes: made.bytes, durationSec: c.duration / US, warnings };
+      } catch (e) { fs.rmSync(target, { force: true }); fs.rmSync(`${target}.json`, { force: true }); try { fs.rmdirSync(p.dir); } catch {} throw e; }
+    }
+  }
+  // copy the picture settings of `from` (the clip after the cut) onto the still `to`, as they are at the cut
+  _freezeFraming(to, from, tr, warnings) {
+    const SKIP = new Set(['id', 'material_id', 'extra_material_refs', 'target_timerange', 'source_timerange', 'speed', 'volume', 'last_nonzero_volume', 'render_index', 'track_render_index',
+      'common_keyframes', 'keyframe_refs', 'group_id', 'reverse', 'is_tone_modify', 'caption_info', 'raw_segment_id', 'template_id', 'template_scene', 'track_attribute', 'lyric_keyframes']);
+    for (const k of Object.keys(from)) if (!SKIP.has(k) && k in to) to[k] = clone(from[k]);
+    to.common_keyframes = []; to.speed = 1; to.reverse = false;
+    // keyframed values at the cut (the second half's curves start there, see splitSegment)
+    if (to.clip && isPlain(to.clip)) {
+      const at = type => { const g = objs(from.common_keyframes).find(x => x.property_type === type); const pts = g && objs(g.keyframe_list).filter(goodPt).sort((a, b) => a.time_offset - b.time_offset); const v = pts?.length ? kfValueAt(pts, 0) : null; return v ? v.values[0] : null; };
+      const px = at('KFTypePositionX'), py = at('KFTypePositionY'), sx = at('KFTypeScaleX'), sy = at('KFTypeScaleY'), rot = at('KFTypeRotation'), al = at('KFTypeAlpha');
+      if (px !== null) to.clip.transform = { ...to.clip.transform, x: px };
+      if (py !== null) to.clip.transform = { ...to.clip.transform, y: py };
+      if (sx !== null) to.clip.scale = { x: sx, y: sy ?? sx };
+      else if (sy !== null) to.clip.scale = { ...to.clip.scale, y: sy };
+      if (rot !== null) to.clip.rotation = rot;
+      if (al !== null) to.clip.alpha = al;
+    }
+    // extras: the clip's visual ones are copied; the still keeps its template's own for every other kind (speed, canvas ...)
+    const NOT = new Set(['speeds', 'sound_channel_mappings', 'audio_fades', 'beats', 'loudnesses', 'vocal_separations', 'audio_effects', 'material_animations', 'transitions', 'drafts', 'placeholder_infos', 'time_marks']);
+    const mine = clipExtras(this.content, from).filter(x => !NOT.has(x.key));
+    if (clipExtras(this.content, from).some(x => x.key === 'material_animations' && objs(x.material.animations).length)) warnings.push('the clip\'s intro / outro animation is not copied to the still (it would play again in the middle of the clip)');
+    const keys = new Set(mine.map(x => x.key));
+    const dropped = clipExtras(this.content, to).filter(x => keys.has(x.key)).map(x => x.id), keep = refList(to).filter(id => !dropped.includes(id));
+    const copies = copyExtras(this.content, mine.map(x => x.id));
+    to.extra_material_refs = [...keep, ...copies];
+    for (const id of dropped) deleteMaterialIfUnreferenced(this.content, id);
   }
   // ---------- volume and loudness (CC-101) ----------
   // A clip's loudness is `volume`, a LINEAR amplitude factor (1 = unchanged). Real projects (16 timelines, read-only) hold values

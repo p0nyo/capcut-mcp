@@ -202,11 +202,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: It sounds the same and stays in sync. A silent video gives an error.
   - Result: Built and reviewed (1 review, fixes tested). `detach_audio(draft, segmentId)` copies timing, source range, speed (curve too), volume, volume keyframes and fade onto an audio track (first unmuted free one, else a new one); the video gets volume 0 (how CapCut mutes). Refused: no audio stream, images/text/audio/compound, reversed, clip on a muted video track. Audio material is built like add_audio (extract_music, video path), Evidence B since no real example exists. Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-028 · Freeze frame** · Size S · Evidence A · Needs CC-022
+- [~] **CC-028 · Freeze frame** · Size S · Evidence A · Needs CC-022
   - Tool: `freeze_frame(draft, segmentId, atSec, durSec)`
   - Scope: Extract the frame with ffmpeg, split the clip, insert the still with the same framing, and shift later clips on that track.
   - Out of scope: CapCut's native freeze.
   - Done when: The still matches the frame at the cut, with no jump in framing.
+  - Result: `capcut_freeze_frame(draft, timeline?, segmentId, atSec, durSec, rippleAllTracks?, dryRun?)` takes the exact frame the clip shows at the cut (ffprobe finds the last frame at or before the source time, ffmpeg decodes it; source start, speed, rotation and variable frame rate handled; checked against a frame-counter video), writes it as a PNG in `Resources/mcp_freeze` with a record, splits the clip, inserts the still of the given length with the clip's framing (transform, scale, rotation, flip, crop, mask, effects; keyframed values baked at the cut) and shifts later clips on that track (other tracks only with `rippleAllTracks`, otherwise a warning). The still has no sound; sound continues in the second half. Refuses cut at clip start or end, images, audio-only, reversed, speed-curve, compound and transition clips, non-square pixels, HDR, missing file, CapCut running (real runs), low disk. The PNG stays after undo (documented). Review: 1 round, approved; fixed the start-offset warning (now checks the video stream), added keyframe tests, bad disk-space setting falls back to default, grouped-clip behaviour documented. UNVERIFIED in CapCut: that it plays the PNG, identical framing, colour match, the source-time convention for files whose video starts late; checks in CHECKS.md (mcp-check-freeze).
 
 - [ ] **CC-029 · Reverse clip** · Size S · Evidence A · Needs CC-022
   - Tool: `reverse_segment(draft, segmentId, audio)`
