@@ -209,11 +209,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: The still matches the frame at the cut, with no jump in framing.
   - Result: `capcut_freeze_frame(draft, timeline?, segmentId, atSec, durSec, rippleAllTracks?, dryRun?)` takes the exact frame the clip shows at the cut (ffprobe finds the last frame at or before the source time, ffmpeg decodes it; source start, speed, rotation and variable frame rate handled; checked against a frame-counter video), writes it as a PNG in `Resources/mcp_freeze` with a record, splits the clip, inserts the still of the given length with the clip's framing (transform, scale, rotation, flip, crop, mask, effects; keyframed values baked at the cut) and shifts later clips on that track (other tracks only with `rippleAllTracks`, otherwise a warning). The still has no sound; sound continues in the second half. Refuses cut at clip start or end, images, audio-only, reversed, speed-curve, compound and transition clips, non-square pixels, HDR, missing file, CapCut running (real runs), low disk. The PNG stays after undo (documented). Review: 1 round, approved; fixed the start-offset warning (now checks the video stream), added keyframe tests, bad disk-space setting falls back to default, grouped-clip behaviour documented. UNVERIFIED in CapCut: that it plays the PNG, identical framing, colour match, the source-time convention for files whose video starts late; checks in CHECKS.md (mcp-check-freeze).
 
-- [ ] **CC-029 · Reverse clip** · Size S · Evidence A · Needs CC-022
+- [!] **CC-029 · Reverse clip** · Size S · Evidence A · Needs CC-022
   - Tool: `reverse_segment(draft, segmentId, audio)`
   - Scope: Render the used part backwards with ffmpeg and swap it in, with sound reversed or muted.
   - Out of scope: CapCut's native reverse. Warn about disk use on long clips.
   - Done when: First and last frames are swapped, and length is unchanged.
+  - Result: PARKED on local branch `parked/CC-029` after 3 review rounds. Built and mostly working (`capcut_reverse_segment`, exact frame reversal verified on 470+ constant-rate cases across mp4/mov/mkv/webm/avi/ts, audio sample-exact), but round 3 found two blockers: (1) `framesIn()` in src/reverse.js lists frame times with `ffprobe -read_intervals`, which silently omits frames when the next frame is more than about 1 s away or audio interleaving cuts the read short, so sparse or gappy VFR sources (screen recordings) produce a copy with wrong repeated pictures that `check()` cannot notice (fix: list frames without read_intervals or grow the end until a frame at or past the range end is seen, and compare the copy against source frame ids); (2) no test guards the decode-count line in `check()`. Both are small to fix; a fresh implementer can pick up `parked/CC-029`, fix them, and send it to one more review.
 
 - [~] **CC-030 · Project settings** · Size S · Evidence A · Needs CC-002
   - Tool: `set_canvas(draft, ratio, width, height, fps)`
@@ -222,11 +223,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: CapCut shows the new settings, and clip times are unchanged.
   - Result: Built and reviewed (1 review; only test, README and preset-list gaps, since fixed). `set_canvas` writes `canvas_config` ratio/width/height and top-level `fps` per timeline only (nothing in draft_meta_info); clip times and positions untouched (byte-equal tested). Ratios: original, 16:9, 9:16, 4:3, 3:4, 1:1, 2:1, 2.35:1, 1.85:1 (CapCut's own list); custom sizes even 64..8192 within 1% of the ratio; fps 24/25/30/50/60. Only 9:16, original (1080x1920), 30 and 60 fps exist in real data; the rest is unconfirmed, with warnings. Text sizes are absolute, so a size change changes how big text looks. Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-031 · Manage timelines** · Size M · Evidence A · Needs CC-003
+- [~] **CC-031 · Manage timelines** · Size M · Evidence A · Needs CC-003
   - Tool: `create_timeline`, `duplicate_timeline`, `rename_timeline`, `reorder_timelines`
   - Scope: Update the project list, layout file and timeline folders together.
   - Out of scope: Deleting timelines; changing which one is main.
   - Done when: All changes show as tabs in CapCut, and the original timelines are unchanged.
+  - Result: `capcut_create_timeline`, `capcut_duplicate_timeline`, `capcut_rename_timeline`, `capcut_reorder_timelines` (new `src/timelines.js`). Names live in the project list and the layout file; new tabs go last, never main; duplicate remaps every track, clip, material and attachment id (and compound inner-draft paths, copying the subdraft folder) while ids CapCut shares with its library stay shared; reorder must list every timeline and keep main in place; `capcut_undo` reverts the latest timeline change. Original timelines are never written (byte-compared in tests). 2 reviews (blockers: stale attachment ids, compound paths; stray temp folder on failure, all fixed). 2165 tests / 2163 pass. UNVERIFIED in CapCut: tabs show up, missing extras accepted, compound subdraft handling; see `mcp-check-timelines`.
 
 - [ ] **CC-032 · Multi-camera clips** · Size L · Evidence C · Needs CC-007, CC-026
   - Tool: `read_multicam`, `switch_angle(draft, segmentId, atSec, angle)`

@@ -31,3 +31,11 @@ cp.execFileSync = (cmd, args = [], opts) => {
 // a full disk, for the space checks
 if (process.env.TEST_FREE_BYTES !== undefined) fs.statfsSync = () => ({ bavail: Number(process.env.TEST_FREE_BYTES), bsize: 1 });
 syncBuiltinESMExports();
+
+// TEST_FIXED_UUIDS="a,b,c": the first UUIDs the server makes are these (then real ones), so a test can force a collision
+if (process.env.TEST_FIXED_UUIDS) {
+  const crypto = await import('node:crypto');
+  const queue = process.env.TEST_FIXED_UUIDS.split(',');
+  const real = crypto.randomUUID;
+  crypto.default.randomUUID = () => queue.shift() ?? real();
+}

@@ -5470,4 +5470,6 @@ function hexToRgb(hex) { const h = hex.replace('#', ''); return [parseInt(h.slic
 function deepMerge(t, s) { for (const k of Object.keys(s)) { if (s[k] && typeof s[k] === 'object' && !Array.isArray(s[k]) && t[k] && typeof t[k] === 'object') deepMerge(t[k], s[k]); else t[k] = s[k]; } return t; }
 
 export { TEXT_STYLE_KEYS };
+// for src/timelines.js (CC-031)
+export { contentFile, readIndex, writeAtomic, uid, checkName as checkDraftName };
 export const _us = US;
