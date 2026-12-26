@@ -26,7 +26,7 @@ const TAGS = { color_space: '-colorspace', color_primaries: '-color_primaries', 
 const num = x => (Number.isFinite(parseFloat(x)) ? parseFloat(x) : 0);
 const frac = s => { const m = /^(\d+)\/(\d+)$/.exec(String(s)); return m && Number(m[2]) ? [Number(m[1]), Number(m[2])] : null; };
 
-function run(args, what, timeout = ENHANCE.timeout) {
+export function run(args, what, timeout = ENHANCE.timeout) {
   const r = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', ...args], { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 28 });
   if (r.error?.code === 'ENOENT') throw new Error(`ffmpeg is not installed, so ${what} is not possible; nothing was changed`);
   if (r.error?.code === 'ETIMEDOUT') throw new Error(`ffmpeg took longer than ${Math.round(timeout / 60000)} minutes (${what}) and was stopped; nothing was changed`);
@@ -34,7 +34,7 @@ function run(args, what, timeout = ENHANCE.timeout) {
   return r.stdout;
 }
 
-export function probe(file, kind) {
+export function probe(file, kind, copyName = 'the enhanced copy') {
   assertPlainFormat(file);
   const j = JSON.parse(execFileSync('ffprobe', ['-v', 'error', ...SAFE_INPUT, '-show_streams', '-show_format', '-of', 'json', `file:${file}`], { timeout: 30000, maxBuffer: 1 << 24 }).toString());
   const streams = j.streams || [], v = streams.find(s => s.codec_type === 'video' && s.disposition?.attached_pic !== 1), a = streams.find(s => s.codec_type === 'audio');
@@ -45,13 +45,13 @@ export function probe(file, kind) {
   const rot = (((Math.round((v.side_data_list || []).find(x => 'rotation' in x)?.rotation ?? Number(v.tags?.rotate ?? 0)) % 360) + 360) % 360);
   if (rot === 90 || rot === 270) [width, height] = [height, width];   // ffmpeg turns the pixels, so the copy has the size that is shown
   const pix = v.pix_fmt || '';
-  if (/(yuva|rgba|bgra|argb|abgr|gbrap)/.test(pix) && kind === 'video') throw new Error(`${name} has transparency (${pix}); the enhanced copy would lose it, so it is refused`);
+  if (/(yuva|rgba|bgra|argb|abgr|gbrap)/.test(pix) && kind === 'video') throw new Error(`${name} has transparency (${pix}); ${copyName} would lose it, so it is refused`);
   const alphaTag = Object.entries(v.tags || {}).find(([k]) => k.toLowerCase() === 'alpha_mode');
-  if (kind === 'video' && alphaTag && String(alphaTag[1]) === '1') throw new Error(`${name} has transparency (alpha_mode tag, as in WebM with alpha); the enhanced copy would lose it, so it is refused`);
+  if (kind === 'video' && alphaTag && String(alphaTag[1]) === '1') throw new Error(`${name} has transparency (alpha_mode tag, as in WebM with alpha); ${copyName} would lose it, so it is refused`);
   if (/smpte2084|arib-std-b67/.test(v.color_transfer || '')) throw new Error(`${name} is HDR (${v.color_transfer}); the 8-bit copy would look wrong, so it is refused`);
   const movFamily = /(^|,)mov(,|$)/.test(j.format?.format_name || ''), zero = movFamily ? 0 : num(j.format?.start_time);
   const info = { width, height, rotation: rot, pixFmt: pix, codec: v.codec_name, hasAudio: !!a, audioCodec: a?.codec_name ?? null, audioRate: a ? Number(a.sample_rate) : 0, audioChannels: a ? Number(a.channels) : 0,
-    videoStart: num(v.start_time) - zero, audioStart: a ? num(a.start_time) - zero : 0, zero, size: num(j.format?.size),
+    startTime: num(j.format?.start_time), videoStart: num(v.start_time) - zero, audioStart: a ? num(a.start_time) - zero : 0, zero, size: num(j.format?.size),
     tags: Object.fromEntries(Object.entries(TAGS).filter(([k]) => /^[a-z0-9-]+$/.test(v[k] || '') && v[k] !== 'unknown').map(([k, flag]) => [flag, v[k]])) };
   if (kind === 'image') return { ...info, frames: 1, fps: null, durationSec: 0, packets: 1, variableRate: false };
   const avg = frac(v.avg_frame_rate) || frac(v.r_frame_rate), r = frac(v.r_frame_rate);

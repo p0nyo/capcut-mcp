@@ -14,6 +14,7 @@ import { cutTimes } from './beats.js';
 import { DENOISE, plan as planDenoise, make as makeDenoised, readRecord, writeRecord, levelOf } from './denoise.js';
 import { CUTOUT, plan as planCutout, make as makeCutout, readRecord as readCutoutRecord, writeRecord as writeCutoutRecord, segmenter as cutoutSegmenter, segmenterStatus } from './cutout.js';
 import { ENHANCE, plan as planEnhance, make as makeEnhanced, readRecord as readEnhanceRecord, writeRecord as writeEnhanceRecord, measureFlicker } from './enhance.js';
+import { REVERSE, plan as planReverse, make as makeReverse, readRecord as readReverseRecord, writeRecord as writeReverseRecord } from './reverse.js';
 import { FREEZE, plan as planFreeze, make as makeFreeze, writeRecord as writeFreezeRecord } from './freeze.js';
 import { SAFE_INPUT, assertPlainFormat } from './ffsafe.js';
 import { SPEECH, listVoices, chooseVoice, cleanSpeech, languageWarning, synthesize, discard as discardSpeech } from './speech.js';
@@ -2716,6 +2717,65 @@ export class CapCutDraft {
     warnings.push('UNVERIFIED in CapCut: that it plays the H.264 .mov / .png copy from the project\'s Resources folder and shows it at the same size as before');
     const { warnings: sw, ...rest } = swapped;
     return { ...rest, ...result, bytes: made.bytes, ...(made.flicker && { flicker: made.flicker }), file: target.replace(/\\/g, '/'), source: old.path, warnings: [...warnings, ...(sw || [])] };
+  }
+  // ---------- reverse clip (CC-029, see reverse.js) ----------
+  // The part of the file a clip uses (source range S .. S+D) is rendered backwards into a copy, and the clip is pointed at the copy from 0
+  // with the same D and speed (replaceMedia), so its place, length, speed, effects and keyframes (all in timeline time) stay and only
+  // the content runs the other way. audio: 'reverse' (default) reverses the sound too, 'mute' drops it. restore: true points the clip
+  // back at the original, mapping whatever part of the copy it uses (a trim made since) onto the original. NOT CapCut's own reverse.
+  // Call inside edit(), or with dryRun (nothing is written then).
+  reverseSegment(segId, { audio = 'reverse', restore = false, dryRun = false } = {}) {
+    if (typeof segId !== 'string' || !segId) throw new Error('segmentId must be a clip id');
+    if (audio !== 'reverse' && audio !== 'mute') throw new Error("audio must be 'reverse' or 'mute'");
+    const c = this.content, { tr, s } = this._find(segId), what = `segment ${segId}`, warnings = [];
+    if (tr.type !== 'video' && tr.type !== 'audio') throw new Error(`${what} is on a ${tr.type} track; only video and audio clips can be reversed`);
+    const [key, old] = findMat(c, s.material_id);
+    if (key === 'drafts' || clipExtras(c, s).some(x => x.key === 'drafts') || (typeof s.raw_segment_id === 'string' && s.raw_segment_id)) throw new Error(`${what} is a compound clip; reverse the clips inside it`);
+    if (!old || key !== (tr.type === 'audio' ? 'audios' : 'videos')) throw new Error(`${what} is not a plain ${tr.type === 'audio' ? 'audio' : 'video'} clip`);
+    if (old.type === 'photo') throw new Error(`${what} is an image; there is nothing to reverse`);
+    if (s.reverse === true) throw new Error(`${what} is already reversed with CapCut's own reverse, which this tool cannot undo or combine; nothing was changed`);
+    if (typeof old.path !== 'string' || !old.path) throw new Error(`${what} has no media file path`);
+    const kind = tr.type === 'audio' ? 'audio' : 'video';
+    if (kind === 'audio' && audio === 'mute') throw new Error(`${what} is a sound clip; muting it would leave nothing to play. Use audio: 'reverse'`);
+    const abs = resolveStored(old.path, this.dir).abs, record = readReverseRecord(abs, this.dir);
+    if (!record && abs && path.basename(path.dirname(abs)) === REVERSE.dir) throw new Error(`${what} already plays a reversed file whose record (${path.basename(abs)}.json) is missing, unreadable or does not match it; restore the original with capcut_replace_media or capcut_undo`);
+    const spd = typeof s.speed === 'number' && s.speed > 0 ? s.speed : 1, st = s.source_timerange;
+    if (!isPlain(st) || !Number.isSafeInteger(st.start) || !Number.isSafeInteger(st.duration) || st.start < 0 || st.duration <= 0) throw new Error(`${what} has no valid source range`);
+    if (restore) {
+      if (!record) return { segmentId: segId, changed: false, message: `${what} does not play a copy made by capcut_reverse_segment` };
+      const back = resolveStored(record.source, this.dir).abs;
+      if (!back || !fs.existsSync(back)) throw new Error(`the original file of ${what} is missing: ${record.source}; nothing was changed`);
+      // the clip uses [a, a + d] of the reversed copy, which is [S + D - a - d, S + D - a] of the original
+      const srcStartUs = record.srcStartUs + record.srcDurUs - st.start - st.duration;
+      if (srcStartUs < record.srcStartUs - 50000 || st.start + st.duration > record.srcDurUs + 50000) throw new Error(`the clip uses a part of the reversed copy that is not in the original range; restore with capcut_undo or capcut_replace_media`);
+      const at = Math.max(0, srcStartUs);
+      if (dryRun) return { segmentId: segId, dryRun: true, changed: true, restored: true, file: back, source: record.source, srcStartSec: +(at / US).toFixed(6) };
+      return { restored: true, source: record.source, ...this.replaceMedia(segId, back, { srcStartUs: at }) };
+    }
+    if (record) throw new Error(`${what} is already reversed (it plays ${path.basename(abs)}); reversing it again would stack the loss. Use restore: true to go back to the original`);
+    if (this._speedCurveOf(s)) throw new Error(`${what} has a speed curve, which would have to be reversed with the picture; remove it first (capcut_set_speed_curve remove), reverse, and set it again afterwards`);
+    if (!abs || !fs.existsSync(abs)) throw new Error(`the media file of ${what} is missing: ${old.path}; nothing was changed`);
+    const startSec = st.start / US, durSec = st.duration / US;
+    // a clip whose material says it has no sound stays silent (replaceMedia would otherwise set it from the file)
+    const sound = audio === 'reverse' && old.has_audio !== false;
+    const p = planReverse(abs, this.dir, { kind, startSec, durSec, audio: sound ? 'reverse' : 'mute', stored: old.path });
+    if (kind === 'video') {
+      if (audio === 'reverse' && !p.info.hasAudio) warnings.push('the file has no sound, so the copy has none');
+      else if (audio === 'reverse' && old.has_audio === false) warnings.push('the clip was marked as having no sound, so the copy has none');
+      if (p.info.variableRate) warnings.push('the file has a variable frame rate; the frames keep their own spacing in the copy');
+      if (p.info.rotation) warnings.push(`the file carries a rotation of ${p.info.rotation} degrees; it is applied to the pixels of the copy (no rotation flag), so it looks the same`);
+    }
+    if (p.estimatedBytes > 200e6) warnings.push(`disk use: the reversed copy takes up to about ${Math.ceil(p.estimatedBytes / 1e6)} MB in the project's Resources/${REVERSE.dir} folder and stays there after undo; reversing holds about ${Math.ceil(p.memoryBytes / 1e6)} MB in memory while it runs`);
+    const result = { kind, srcStartSec: +startSec.toFixed(6), srcLengthSec: +durSec.toFixed(6), speed: spd, audio: kind === 'audio' ? 'reverse' : p.audio, frames: p.frames?.times.length ?? null, width: p.info.width ?? null, height: p.info.height ?? null,
+      estimatedBytes: p.estimatedBytes, estimatedSeconds: p.estimatedSeconds, memoryBytes: p.memoryBytes, freeBytes: p.freeBytes };
+    if (dryRun) return { segmentId: segId, dryRun: true, changed: true, ...result, file: p.out.replace(/\\/g, '/'), source: old.path, ...(warnings.length && { warnings }) };
+    const made = makeReverse(p), target = p.out, was = { start: st.start, duration: st.duration };   // (the swap changes the clip's range)
+    let swapped;
+    try { swapped = this.replaceMedia(segId, target, { srcStartUs: 0 }); writeReverseRecord(target, { source: old.path, srcStartUs: was.start, srcDurUs: was.duration, kind, audio: result.audio, version: REVERSE.version }); }
+    catch (e) { fs.rmSync(target, { force: true }); fs.rmSync(`${target}.json`, { force: true }); try { fs.rmdirSync(p.dir); } catch {} throw e; }
+    warnings.push('UNVERIFIED in CapCut: that it plays the H.264 .mov / .wav copy from the project\'s Resources folder and shows the same length and position');
+    const { warnings: sw, ...rest } = swapped;
+    return { ...rest, ...result, bytes: made.bytes, file: target.replace(/\\/g, '/'), source: old.path, warnings: [...warnings, ...(sw || [])] };
   }
   // ---------- freeze frame (CC-028, see freeze.js) ----------
   // The picture a clip shows at atUs becomes a still (PNG, written into Resources/mcp_freeze) of durUs between the two halves of the
