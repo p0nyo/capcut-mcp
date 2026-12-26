@@ -28,6 +28,7 @@ import { STICKER_RENDER_BASE, buildStickerMaterial, buildStickerSegment } from '
 import { SHAPES, SHAPE_NAMES, shapeKind, checkSize, resizeShape, styleShape, buildShapeMaterial, describeShape } from './shapes.js';
 import { cloneReason, atDefaults, withSettings, showParams, buildVoiceMaterial } from './voicefx.js';
 import { REFRAME, SAMPLE_LIMITS, stepFor, framesOf, subjectOf, followAxis, thinTo, focusAt, checkFocus } from './reframe.js';
+import { TRACK, TRACK_KIND, frameSizeFor, trackFrames, trackBox, checkTrackData } from './track.js';
 import { COVER_NAME, COVER_FITS, pickClip, frameSource, checkCoverImage, makeJpeg } from './cover.js';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
@@ -3681,9 +3682,9 @@ export class CapCutDraft {
   // ---------- keyframes ----------
   // Replace every keyframe of one property of a clip with straight-line points. `points` is [{ timeUs, value }], times from
   // the start of the clip (0 to its length), strictly increasing. The clip's own setting (capcut_set_props) is left as it is.
-  setKeyframes(segId, property, points) {
+  setKeyframes(segId, property, points, { allowText = false } = {}) {
     const { tr, s } = this._find(segId), def = kfName(property);
-    this._keyframeTarget(segId, tr, s, property, def);
+    this._keyframeTarget(segId, tr, s, property, def, allowText);
     if (!Array.isArray(points) || !points.length) throw new Error('give at least one point: [{ timeSec, value }]');
     if (points.length > MAX_KEYFRAMES) throw new Error(`at most ${MAX_KEYFRAMES} points per property (got ${points.length})`);
     const dur = s.target_timerange.duration; let last = -1;
@@ -3703,7 +3704,7 @@ export class CapCutDraft {
     const at = list.findIndex(g => isPlain(g) && types.includes(g.property_type));
     s.common_keyframes = list.filter(g => !(isPlain(g) && types.includes(g.property_type)));
     s.common_keyframes.splice(at < 0 ? s.common_keyframes.length : at, 0, group);
-    return { segmentId: segId, property, keyframeType: def.type, points: clean.length, replacedPoints: old.reduce((n, g) => n + (Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0), evidence: def.ev === 'A' && !this._stickerKind(s) ? 'seen in real CapCut projects' : 'unverified in CapCut: written from the documented structure, no real example' };
+    return { segmentId: segId, property, keyframeType: def.type, points: clean.length, replacedPoints: old.reduce((n, g) => n + (Array.isArray(g.keyframe_list) ? g.keyframe_list.length : 0), 0), evidence: def.ev === 'A' && !this._stickerKind(s) && tr.type !== 'text' ? 'seen in real CapCut projects' : 'unverified in CapCut: written from the documented structure, no real example' };
   }
   // Remove the keyframes of one property, or of every property when none is given. The clip's own setting stays.
   clearKeyframes(segId, property) {
@@ -3720,7 +3721,7 @@ export class CapCutDraft {
   }
   // the list ('stickers' or 'shapes') that holds the clip's material, for clips that belong on a sticker track
   _stickerKind(s) { return ['stickers', 'shapes'].find(k => (this.content.materials?.[k] || []).some(m => m?.id === s.material_id)); }
-  _keyframeTarget(segId, tr, s, property, def) {
+  _keyframeTarget(segId, tr, s, property, def, allowText = false) {
     if (def.on === 'sound') {
       const mat = (this.content.materials?.videos || []).find(m => m.id === s.material_id);
       const ok = tr.type === 'audio' ? (this.content.materials?.audios || []).some(m => m.id === s.material_id) : tr.type === 'video' && mat && mat.type !== 'photo' && mat.has_audio !== false;
@@ -3728,7 +3729,7 @@ export class CapCutDraft {
       return;
     }
     const sticker = tr.type === 'sticker' && this._stickerKind(s);
-    if ((tr.type !== 'video' && !sticker) || !isPlain(s.clip)) throw new Error(`${property} keyframes are supported on clips of a video track only (and on stickers and shapes); segment ${segId} is on a ${tr.type} track (no real example for other kinds)`);
+    if ((tr.type !== 'video' && !sticker && !(allowText && tr.type === 'text')) || !isPlain(s.clip)) throw new Error(`${property} keyframes are supported on clips of a video track only (and on stickers and shapes); segment ${segId} is on a ${tr.type} track (no real example for other kinds)`);
     if (property === 'scale') {
       const sc = s.clip.scale;
       if (!isPlain(sc) || Math.abs(sc.x - sc.y) > 1e-9 || (isPlain(s.uniform_scale) && s.uniform_scale.on === false)) throw new Error(`segment ${segId} has separate X and Y scale; keyframes for that have no real example, so only uniform scale is supported`);
@@ -4854,6 +4855,158 @@ export class CapCutDraft {
       for (const [name, pts] of Object.entries(k._kf)) this.setKeyframes(k.segmentId, name, pts.map(p => ({ timeUs: p.us, value: p.v })));
     }
     return { ratio: plan.ratio, width: plan.width, height: plan.height, clips: plan.clips.length };
+  }
+
+  // ---------- object tracking (CC-126) ----------
+  // Follow a box on a video clip and answer where it is on the CANVAS over time (trackData, see track.js). Reads the project and the
+  // media file; changes nothing. box: { x, y, width, height } as 0..1 fractions of the picture in the file from the top left (before
+  // crop, flip and turn); atSec: a time on the timeline inside the clip, where the box is drawn. Tracks forward to the clip's end and
+  // backward to its start; each direction stops when the object is lost.
+  // Canvas position: the picture point (u, v) -> display fractions (crop, flip, quarter turns as in reframePlan) -> canvas fraction
+  //   cx = 0.5 + (posX * W / 2 + (a - 0.5) * dw) / W,  cy = 0.5 + (-posY * H / 2 + (b - 0.5) * dh) / H
+  // with posX, posY the clip's position (keyframes followed) in half-canvas units, y up, and dw, dh the displayed size (contain size x scale).
+  trackObject(segId, { box, atSec, sampleFps, minConfidence, dryRun = false } = {}) {
+    const c = this.content, cc = c.canvas_config, { tr, s } = this._find(segId), ref = `clip ${segId}`;
+    if (!isPlain(cc) || !(cc.width > 0) || !(cc.height > 0)) throw new Error('this timeline has no usable canvas_config; nothing was tracked');
+    if (tr.type !== 'video') throw new Error(`${ref} is on a ${tr.type} track; only video clips can be tracked`);
+    const fps = sampleFps ?? TRACK.sampleFps, minConf = minConfidence ?? TRACK.minConfidence;
+    if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < TRACK.fpsRange[0] || fps > TRACK.fpsRange[1]) throw new Error(`sampleFps must be a number from ${TRACK.fpsRange[0]} to ${TRACK.fpsRange[1]}`);
+    if (typeof minConf !== 'number' || !Number.isFinite(minConf) || minConf < TRACK.confidenceRange[0] || minConf > TRACK.confidenceRange[1]) throw new Error(`minConfidence must be a number from ${TRACK.confidenceRange[0]} to ${TRACK.confidenceRange[1]}`);
+    const [kind, mat] = findMat(c, s.material_id);
+    if (kind === 'drafts') throw new Error(`${ref} is a compound clip; track the clips inside it`);
+    if (kind !== 'videos' || !isPlain(mat)) throw new Error(`${ref}: its media is not in this timeline's media list`);
+    if (mat.type === 'photo') throw new Error(`${ref} is a still image, so nothing in it moves; pick a video clip`);
+    if (s.reverse === true) throw new Error(`${ref} plays backwards; tracking a reversed clip is not supported`);
+    if (this._speedCurveOf(s)) throw new Error(`${ref} has a speed curve (its source time cannot be mapped to the timeline exactly)`);
+    if (!(mat.width > 0) || !(mat.height > 0)) throw new Error(`${ref}: its media has no width and height`);
+    const r = typeof mat.path === 'string' && mat.path ? resolveStored(mat.path, this.dir) : null;
+    if (!r?.abs || !fs.existsSync(r.abs)) throw new Error(`${ref}: its media file is missing or from another computer (relink it first)`);
+    const t = s.target_timerange, sr = s.source_timerange;
+    if (!t || !(t.duration > 0) || !Number.isFinite(t.start)) throw new Error(`${ref} has no usable timeline range`);
+    const startSec = t.start / US, endSec = (t.start + t.duration) / US;
+    if (!isPlain(box) || ['x', 'y', 'width', 'height'].some(k => typeof box[k] !== 'number' || !Number.isFinite(box[k]))) throw new Error('box must be { x, y, width, height }, numbers: fractions 0 to 1 of the picture, from the top left');
+    if (!(box.width > 0 && box.height > 0)) throw new Error('box width and height must be above 0');
+    if (box.x < 0 || box.y < 0 || box.x + box.width > 1 + 1e-9 || box.y + box.height > 1 + 1e-9) throw new Error('the box must lie inside the picture (x, y, x + width and y + height within 0 to 1)');
+    if (typeof atSec !== 'number' || !Number.isFinite(atSec)) throw new Error('atSec must be a number (seconds on the timeline)');
+    if (atSec < startSec - 1e-9 || atSec >= endSec - 1e-9) throw new Error(`atSec ${atSec} is outside the clip (${+startSec.toFixed(3)} to ${+endSec.toFixed(3)} s on the timeline)`);
+    const speed = (() => { const sp = (s.extra_material_refs || []).map(id => (c.materials?.speeds || []).find(m => m && m.id === id)).find(Boolean); return typeof s.speed === 'number' && s.speed > 0 ? s.speed : (sp && sp.speed > 0 ? sp.speed : 1); })();
+    const srcStart = sr && Number.isFinite(sr.start) ? sr.start : 0, durSec = t.duration / US;
+    const cl = isPlain(s.clip) ? s.clip : { scale: { x: 1, y: 1 }, rotation: 0, flip: {}, transform: { x: 0, y: 0 } };
+    const sc = isPlain(cl.scale) ? cl.scale : { x: 1, y: 1 };
+    if (Math.abs(sc.x - sc.y) > 1e-9 || (isPlain(s.uniform_scale) && s.uniform_scale.on === false)) throw new Error(`${ref} has separate X and Y scale (a stretched clip); not supported`);
+    const rot = typeof cl.rotation === 'number' ? cl.rotation : 0, q = ((rot % 360) + 360) % 360, turn = Math.round(q / 90) % 4;
+    if (Math.abs(q - Math.round(q / 90) * 90) > 0.01) throw new Error(`${ref} is turned ${rot} degrees; only 0, 90, 180 and 270 are handled`);
+    if (objs(s.common_keyframes).some(g => g.property_type === 'KFTypeRotation' && objs(g.keyframe_list).length)) throw new Error(`${ref} has rotation keyframes; not supported`);
+    const e = isPlain(mat.crop) && ['upper_left_x', 'upper_left_y', 'upper_right_x', 'lower_left_y'].every(k => Number.isFinite(mat.crop[k]))
+      ? { l: mat.crop.upper_left_x, t: mat.crop.upper_left_y, r: 1 - mat.crop.upper_right_x, b: 1 - mat.crop.lower_left_y } : { l: 0, t: 0, r: 0, b: 0 };
+    if (!(e.l >= 0 && e.t >= 0 && e.r >= 0 && e.b >= 0 && e.l + e.r < 1 && e.t + e.b < 1)) throw new Error(`${ref}: its crop is not usable`);
+    const flipH = cl.flip?.horizontal === true, flipV = cl.flip?.vertical === true;
+    const W = cc.width, H = cc.height, vw = mat.width * (1 - e.l - e.r), vh = mat.height * (1 - e.t - e.b);
+    const k0 = Math.min(W / vw, H / vh), bw = k0 * vw, bh = k0 * vh, sw = turn % 2 ? bh : bw, sh = turn % 2 ? bw : bh;
+    const step = Math.max(1 / fps, durSec / (TRACK.maxSamples - 1)), rel0 = atSec - startSec;
+    const i0 = Math.floor(rel0 / step + 1e-9), frac = rel0 - i0 * step, count = Math.floor((durSec - frac) / step - 1e-9) + 1;
+    const { W: fw, H: fh } = frameSizeFor(box.width, box.height, mat.width / mat.height);
+    const plan = { segmentId: segId, atSec, clipStartSec: +startSec.toFixed(3), clipEndSec: +endSec.toFixed(3), stepSec: +step.toFixed(4), pictures: Math.min(count, TRACK.maxSamples + 2), pictureSize: `${fw}x${fh}`, boxPixels: `${Math.round(box.width * fw)}x${Math.round(box.height * fh)}`, minConfidence: minConf, canvas: { width: W, height: H } };
+    if (dryRun) return { dryRun: true, ...plan, note: 'nothing was read or tracked' };
+    const frames = trackFrames(r.abs, { startUs: srcStart + Math.round(frac * US * speed), durUs: Math.max(1, Math.round(t.duration * speed) - Math.round(frac * US * speed)), speed, step, W: fw, H: fh });
+    if (i0 >= frames.length) throw new Error('the picture of the chosen time could not be read');
+    const px = { x: box.x * fw, y: box.y * fh, w: box.width * fw, h: box.height * fh };
+    const evalKf = (type, relUs, fallback) => {
+      const g = objs(s.common_keyframes).find(k => k.property_type === type), pts = g ? objs(g.keyframe_list).filter(goodPt).sort((a, b) => a.time_offset - b.time_offset) : [];
+      const v = pts.length ? kfValueAt(pts, relUs) : null;
+      return v && Number.isFinite(v.values[0]) ? v.values[0] : fallback;
+    };
+    const toCanvas = (u, v, relUs) => {
+      let a = clamp01((u - e.l) / (1 - e.l - e.r)), b = clamp01((v - e.t) / (1 - e.t - e.b));   // a point outside the crop is pinned to its edge
+      if (flipH) a = 1 - a;
+      if (flipV) b = 1 - b;
+      for (let i = 0; i < turn; i++) [a, b] = [1 - b, a];
+      const scale = evalKf('KFTypeScaleX', relUs, sc.x), posX = evalKf('KFTypePositionX', relUs, cl.transform?.x ?? 0), posY = evalKf('KFTypePositionY', relUs, cl.transform?.y ?? 0);
+      return { x: 0.5 + (posX * W / 2 + (a - 0.5) * sw * scale) / W, y: 0.5 + (-posY * H / 2 + (b - 0.5) * sh * scale) / H };
+    };
+    const fwd = trackBox(frames, fw, fh, i0, px, { dir: 1, minConfidence: minConf }), back = i0 > 0 ? trackBox(frames, fw, fh, i0, px, { dir: -1, minConfidence: minConf }) : { samples: [], lostAt: null };
+    const timeOf = i => startSec + frac + i * step;
+    const all = [...back.samples.filter(p => p.i !== i0).reverse(), ...fwd.samples].map(p => {
+      const tl = timeOf(p.i), cv = toCanvas(p.cx / fw, p.cy / fh, Math.round((tl - startSec) * US));
+      return { timeSec: +tl.toFixed(4), x: +cv.x.toFixed(5), y: +cv.y.toFixed(5), confidence: +p.conf.toFixed(3) };
+    }).filter(p => p.timeSec < endSec - 1e-9);
+    const lostAtSec = fwd.lostAt != null ? +timeOf(fwd.lostAt).toFixed(3) : null, lostBeforeSec = back.lostAt != null ? +timeOf(back.lostAt).toFixed(3) : null;
+    const held = all.filter(p => p.confidence < minConf).length;
+    const warnings = ['the object is followed by its look (template matching on small grey pictures), not recognised; a turn, a big change of size, blur, a cut or a look-alike nearby can lose it or pull it away'];
+    if (lostAtSec != null) warnings.push(`tracking was LOST at ${lostAtSec} s (${fwd.reason}); samples after that are not given`);
+    if (lostBeforeSec != null) warnings.push(`tracking was LOST going backward at ${lostBeforeSec} s; earlier samples are not given`);
+    if (held) warnings.push(`${held} sample(s) had a low confidence and hold the previous position`);
+    if (step > 1 / fps + 1e-9) warnings.push(`the clip is long, so the pictures are ${+step.toFixed(3)} s apart instead of ${+(1 / fps).toFixed(3)} s`);
+    if (this.tl.main === false) warnings.push('this is not the main timeline');
+    warnings.push('UNVERIFIED in CapCut: the position unit (half a canvas, y up) and the direction of a turn are taken from reframe; check that an overlay follows the object');
+    return { ...plan, trackData: { kind: TRACK_KIND, version: 1, sourceSegmentId: segId, canvas: { width: W, height: H }, atSec, stepSec: +step.toFixed(4), minConfidence: minConf, lostAtSec, lostBeforeSec, samples: all },
+      trackedFromSec: all[0]?.timeSec ?? atSec, trackedToSec: all.at(-1)?.timeSec ?? atSec, lostAtSec, lostBeforeSec, samples: all.length, warnings };
+  }
+  // Make a text, image, sticker or shape clip follow a track from capcut_track_object's trackData with position keyframes (replacing its old position
+  // keyframes). offset: { x, y } canvas fractions added to the tracked point (from the object's centre to where the overlay's centre goes).
+  // onLost 'hold' (default): after the last tracked sample the overlay stays where the object was last seen, to its end;
+  // 'stop': the overlay is shortened to end when tracking was lost (only a loss going forward). One undo step when called through edit().
+  followTrack(targetId, trackData, { offset, onLost = 'hold', maxKeyframes = TRACK.maxKeyframes, dryRun = false } = {}) {
+    checkTrackData(trackData);
+    const c = this.content, cc = c.canvas_config, { tr, s } = this._find(targetId), ref = `clip ${targetId}`;
+    if (!isPlain(cc) || !(cc.width > 0) || !(cc.height > 0)) throw new Error('this timeline has no usable canvas_config; nothing was changed');
+    if (trackData.canvas.width !== cc.width || trackData.canvas.height !== cc.height) throw new Error(`the track was measured on a ${trackData.canvas.width}x${trackData.canvas.height} canvas but this timeline is ${cc.width}x${cc.height}; track again on the current canvas`);
+    if (trackData.sourceSegmentId === targetId) throw new Error('an overlay cannot follow itself: pick another clip as the target');
+    if (!['hold', 'stop'].includes(onLost)) throw new Error('onLost must be "hold" or "stop"');
+    if (!Number.isInteger(maxKeyframes) || maxKeyframes < 2 || maxKeyframes > TRACK.maxKeyframes) throw new Error(`maxKeyframes must be a whole number from 2 to ${TRACK.maxKeyframes}`);
+    const off = offset === undefined ? { x: 0, y: 0 } : offset;
+    if (!isPlain(off) || [off.x ?? 0, off.y ?? 0].some(v => typeof v !== 'number' || !Number.isFinite(v) || Math.abs(v) > 2)) throw new Error('offset must be { x, y } numbers from -2 to 2 (fractions of the canvas)');
+    const dx = off.x ?? 0, dy = off.y ?? 0;
+    if (!['video', 'sticker', 'text'].includes(tr.type)) throw new Error(`${ref} is on a ${tr.type} track; only text, image, video, sticker and shape clips can follow a track`);
+    if (tr.type === 'sticker' && !this._stickerKind(s)) throw new Error(`${ref} is not a sticker or shape`);
+    if (!isPlain(s.clip)) throw new Error(`${ref} has no transform to animate`);
+    const ts = s.target_timerange.start, td = s.target_timerange.duration, samples = trackData.samples;
+    let endUs = td, trimmed = null;
+    const lost = trackData.lostAtSec;
+    if (onLost === 'stop' && lost != null) {
+      const cut = Math.round(lost * US) - ts;
+      if (cut <= 0) throw new Error(`tracking was lost at ${lost} s, before ${ref} starts; there is nothing for it to follow`);
+      if (cut < td) { endUs = cut; trimmed = +(cut / US).toFixed(3); }
+    }
+    const inside = samples.filter(p => { const u = Math.round(p.timeSec * US) - ts; return u >= 0 && u <= endUs; });
+    const firstT = Math.round(samples[0].timeSec * US), lastT = Math.round(samples.at(-1).timeSec * US);
+    if (lastT < ts || firstT > ts + endUs) throw new Error(`the tracked stretch (${samples[0].timeSec} to ${samples.at(-1).timeSec} s) does not overlap ${ref} (${+(ts / US).toFixed(3)} to ${+((ts + td) / US).toFixed(3)} s)`);
+    // path on the clip's own time; before the first and after the last sample the clip holds the end position
+    const valueAt = us => {   // us on the timeline; straight line between samples, held outside
+      const abs = us / US; if (abs <= samples[0].timeSec) return samples[0]; if (abs >= samples.at(-1).timeSec) return samples.at(-1);
+      const j = samples.findIndex(p => p.timeSec >= abs), a = samples[j - 1], b = samples[j], k = (abs - a.timeSec) / (b.timeSec - a.timeSec);
+      return { x: a.x + k * (b.x - a.x), y: a.y + k * (b.y - a.y) };
+    };
+    const times = new Set([0, endUs, ...inside.map(p => Math.round(p.timeSec * US) - ts)]);
+    const ordered = [...times].filter(u => u >= 0 && u <= endUs).sort((p, q) => p - q);
+    const series = { positionX: [], positionY: [] };
+    for (const u of ordered) { const p = valueAt(ts + u); series.positionX.push({ t: u, v: +((p.x + dx - 0.5) * 2).toFixed(5) }); series.positionY.push({ t: u, v: +(-(p.y + dy - 0.5) * 2).toFixed(5) }); }
+    for (const [name, pts] of Object.entries(series)) if (pts.some(p => Math.abs(p.v) > 10)) throw new Error(`the followed position goes beyond ${name} +-10 (half canvases); the offset or the track is out of range`);
+    const tolOf = { positionX: TRACK.tolPx / (cc.width / 2), positionY: TRACK.tolPx / (cc.height / 2) }, kf = {}, fixed = {}; let moves = false;   // about tolPx canvas pixels on each axis
+    for (const [name, pts] of Object.entries(series)) {
+      const tolT = tolOf[name];
+      const lo = Math.min(...pts.map(p => p.v)), hi = Math.max(...pts.map(p => p.v));
+      if (hi - lo <= tolT) { fixed[name] = +((lo + hi) / 2).toFixed(5); continue; }
+      moves = true; kf[name] = thinTo(pts, tolT, maxKeyframes).map(p => ({ us: p.t, v: p.v }));
+      fixed[name] = kf[name][0].v;
+    }
+    const counts = { positionX: kf.positionX?.length || 0, positionY: kf.positionY?.length || 0 };
+    const sourceNote = `${samples.length} tracked sample(s) from ${samples[0].timeSec} s to ${samples.at(-1).timeSec} s`;
+    const warnings = [sourceNote];
+    if (ts < firstT) warnings.push(`the overlay starts before the track begins (${samples[0].timeSec} s): it waits at the first position`);
+    if (ts + endUs > lastT) warnings.push(lost != null && onLost === 'hold' ? `tracking was lost at ${lost} s: the overlay stays where the object was last seen until its end` : `the track ends at ${samples.at(-1).timeSec} s: the overlay stays at the last position until its end`);
+    if (trackData.lostBeforeSec != null) warnings.push(`tracking was also lost going backward at ${trackData.lostBeforeSec} s: before that the overlay waits at the first position`);
+    if (tr.type === 'text') warnings.push('UNVERIFIED in CapCut: keyframes on a text clip have no real example');
+    if (!moves) warnings.push('the tracked point hardly moves, so the overlay got a fixed position and no keyframes');
+    const out = { targetSegmentId: targetId, trackIndex: this.content.tracks.indexOf(tr), keyframes: counts, position: { x: fixed.positionX, y: fixed.positionY }, onLost, ...(lost != null && { lostAtSec: lost }), ...(trimmed != null && { shortenedToSec: trimmed }), warnings };
+    if (dryRun) return { dryRun: true, ...out, path: { positionX: (kf.positionX || []).map(p => [+(p.us / US).toFixed(3), p.v]), positionY: (kf.positionY || []).map(p => [+(p.us / US).toFixed(3), p.v]) }, note: 'nothing was changed' };
+    if (trimmed != null) this.trimSegment(targetId, { durUs: endUs });
+    s.clip.transform = { ...(isPlain(s.clip.transform) ? s.clip.transform : {}), x: fixed.positionX, y: fixed.positionY };
+    for (const name of ['positionX', 'positionY']) {
+      if (kf[name]) this.setKeyframes(targetId, name, kf[name].map(p => ({ timeUs: p.us, value: p.v })), { allowText: true });
+      else this.clearKeyframes(targetId, name);
+    }
+    return out;
   }
 
   // ---------- project cover ----------
