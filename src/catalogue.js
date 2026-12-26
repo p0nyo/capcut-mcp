@@ -417,3 +417,29 @@ export async function findAudio(query, kind) {
   if (ids.size > 1) return { ambiguous: [...ids.values()].slice(0, 8).map(it => ({ id: it.id, name: it.name, kind: it.audio?.kind, artist: it.artist })) };
   return { none: true };
 }
+
+// ---- is one asset usable here? (CC-012) ----
+// Looks an id up (either id the catalogue holds: id or resourceId) and says what this computer knows: downloaded (its folder is in CapCut's cache,
+// or for a song its file is listed in the music cache), Pro (the catalogue's is_vip / paid_type), or nothing. Read-only; nothing is downloaded.
+// status: "pro" when the catalogue marks it Pro (downloaded says whether it is on this computer), else "downloaded", "not_downloaded", or "unknown" (neither in the catalogue nor in the cache).
+// An asset whose folder is in the cache but that the catalogue does not list is "downloaded" with isPro null (the cache cannot say).
+const probeCache = id => (localAsset(id).downloaded || localSticker(id).downloaded || localSong(id).downloaded);
+function matchStatus(it, dir) {
+  const dl = it.type === 'song' ? localSong(it.id).downloaded : it.type === 'sticker' ? localSticker(it.resourceId || it.id).downloaded || downloaded(it, dir) : downloaded(it, dir);
+  return { id: it.id, resourceId: it.resourceId, name: it.name, type: it.type, category: it.category, isPro: it.isPro, downloaded: dl, status: it.isPro === true ? 'pro' : dl ? 'downloaded' : 'not_downloaded', dbSource: it.dbSource };
+}
+export async function checkAsset(assetId, { type } = {}) {
+  if (typeof assetId !== 'string' || !assetId.trim() || assetId.length > 200) throw new Error('assetId must be a non-empty text (an asset id, as capcut_search_assets shows it)');
+  if (type != null && !TYPES.includes(type)) throw new Error(`unknown type "${type}"; use one of: ${TYPES.join(', ')}`);
+  const q = norm(assetId.trim()), idx = await getIndex(), dir = assetCacheDir();
+  const matches = idx.items.filter(it => (!type || it.type === type) && (norm(it.id) === q || (it.resourceId && norm(it.resourceId) === q))).slice(0, 10).map(it => matchStatus(it, dir));
+  const catalogue = { note: 'Only what CapCut has cached on this computer; an asset missing here may still exist online.', lastChange: idx.newest };
+  if (matches.length) {
+    const same = matches.every(m => m.status === matches[0].status);
+    return { assetId, found: true, status: same ? matches[0].status : 'ambiguous', downloaded: matches.every(m => m.downloaded === matches[0].downloaded) ? matches[0].downloaded : null,
+      isPro: matches.every(m => m.isPro === matches[0].isPro) ? matches[0].isPro : null, matches, catalogue };
+  }
+  const inCache = !type && probeCache(assetId.trim());
+  return { assetId, found: false, status: inCache ? 'downloaded' : 'unknown', downloaded: inCache ? true : null, isPro: null, matches: [],
+    note: inCache ? 'Not in the cached catalogue, but its folder is in CapCut\'s cache; whether it is Pro is not known.' : 'Not in the cached catalogue and not in CapCut\'s cache: browse its category in CapCut and check again.', catalogue };
+}

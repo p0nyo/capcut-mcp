@@ -24,7 +24,8 @@ import { projectAssets, projectFill, folderFill, textEffectMaterial } from './te
 import { cloneReason, paramDefs } from './voicefx.js';
 import { findSource, ADJUSTS } from './adjust.js';
 import { HSL_BANDS } from './hsl.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker, searchAudio, findAudio } from './catalogue.js';
+import { projectAssetReport } from './availability.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker, searchAudio, findAudio, checkAsset } from './catalogue.js';
 import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 import { scenesInFile, SCENES } from './scenes.js';
@@ -89,6 +90,10 @@ s.tool('capcut_search_assets', `Search names and IDs of the effects, transitions
   { query: z.string().optional().describe('text to look for in names, or an ID; may be empty when type is given'), type: z.enum(ASSET_TYPES).optional().describe('only this kind of asset'),
     limit: z.number().int().min(1).max(100).optional().describe('how many results, default 20, at most 100') },
   wrap(async ({ query, type, limit }) => searchAssets({ query, type, limit })));
+
+s.tool('capcut_check_asset', 'Is one library asset usable on this computer (CC-012)? assetId: an id as capcut_search_assets shows it (id or resourceId; a song id works too); type narrows it. status: "downloaded" (its folder is in CapCut\'s cache, or a song\'s file is in its music cache), "not_downloaded" (in the catalogue, not on this computer), "pro" (the catalogue marks it as needing CapCut Pro; downloaded says whether it is here) or "unknown" (neither in the cached catalogue nor in CapCut\'s cache: it may still exist online). "ambiguous" when the id belongs to several kinds of asset with different states (see matches). Read-only and offline: nothing is downloaded, and nothing gets around Pro. Only asset fields are returned. capcut_validate runs the same check on a project.',
+  { assetId: z.string().describe('the asset id'), type: z.enum(ASSET_TYPES).optional().describe('only this kind of asset') },
+  wrap(async ({ assetId, type }) => checkAsset(assetId, { type })));
 
 s.tool('capcut_search_audio', 'Search the songs and sounds CapCut has cached on this computer (CC-107). Read-only, offline: only what CapCut has listed, not its whole online library. query matches a name, an ID or an artist (case-insensitive; exact ID, exact name, name start, word start, part of a name, artist, in that order). kind: song, sound or any (default). downloadedOnly: only those whose file is already on this computer (found through CapCut\'s music cache list; nothing is downloaded). Each result has id, name, kind, artist, durationSec (whole seconds), genres, downloaded (true or false) and licence: isPro (CapCut Pro), paidType, isCommerce and commercialScope as the catalogue holds them, with a note. The catalogue has no field for song versus sound effect: kind is our reading of its tag, genres and length (UNVERIFIED). The licence fields are shown, not interpreted, and say nothing about whether the music is safe to post.',
   { query: z.string().optional().describe('name, ID or artist; may be empty when kind or downloadedOnly is given'), kind: z.enum(['song', 'sound', 'any']).optional().describe('default any'),
@@ -1385,8 +1390,11 @@ s.tool('capcut_clear_keyframes', 'Remove the keyframes of one property of a clip
 s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into draft_content (undocumented ops). Use with care.',
   { draft: z.string(), ...tlArg, patch: z.record(z.string(), z.any()) }, wrap(async (a) => edit(a, 'raw_patch', d => d.rawPatch(a.patch))));
 
-s.tool('capcut_validate', 'Check the (in-session) draft for overlaps, duplicate ids/render_index, missing media.',
-  { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => get(draft, timeline).validate()));
+s.tool('capcut_validate', 'Check the (in-session) draft for overlaps, duplicate ids/render_index, missing media. Also warns about library assets (effects, filters, transitions, animations, stickers, text effects, voice effects, songs, sounds) that are not downloaded in CapCut, are Pro, or cannot be checked (CC-012; read-only, from the local catalogue; `assets` counts them, only when there is something to warn about). These warnings never make `ok` false.',
+  { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => {
+    const d = get(draft, timeline), v = d.validate(), { warnings, ...assets } = await projectAssetReport(d.content);
+    return { ...v, warnings: [...v.warnings, ...warnings], ...(warnings.length && { assets }) };
+  }));
 
 s.tool('capcut_undo', 'Undo the latest unsaved edit of this draft and timeline, one step per call (up to 50 steps, and less on a very large project). With no unsaved edit and no `timeline`, it steps back the latest timeline management change of the draft (capcut_create_timeline, _duplicate_, _rename_, _reorder_timelines; this server session only; refused while CapCut is open). Does nothing, and says so, when there is nothing to undo. Cannot undo a save; use capcut_restore_backup for that.',
   { draft: z.string(), ...tlArg },
