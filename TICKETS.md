@@ -610,11 +610,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: A filled copy plays with new media, and the original is unchanged.
   - Result: `capcut_list_slots` lists the media and text slots of a project in timeline order; `capcut_fill_template` copies the project and swaps chosen media and text by slot number or segment id, keeping timing, speed, effects, keyframes, fades and text style. A longer file is cut to the slot, a shorter file, wrong kind, missing or relative path is refused; all problems are listed together and nothing is created if any exist (rehearsed on an in-memory copy first). The original is never written (byte hashes before and after, including after saving the copy). Dry run, one undo step, refused while CapCut runs. Review found whitespace-only project names accepted and an inconsistent short-file check; both fixed. UNVERIFIED: that CapCut opens and plays the copy and picks up the new files; checks in CHECKS.md (mcp-check-template).
 
-- [ ] **CC-128 · Footage overview** · Size M · Evidence – · Needs CC-089
+- [~] **CC-128 · Footage overview** · Size M · Evidence – · Needs CC-089
   - Tool: `inspect_media(files or folder)`
   - Scope: Contact sheet, length, size, rotation, sound level and optional transcript for each file, so clips can be chosen well.
   - Out of scope: Choosing clips automatically; identifying people.
   - Done when: Works on a mixed folder, and skips unreadable files with a reason.
+  - Result: `capcut_inspect_media` takes up to 100 files or a folder (non-recursive by default, optional depth, hidden files skipped, paging by offset) and gives each readable file its kind, length, displayed size, rotation, frame rate (variable-rate flag), bytes, sound level (mean and peak dB, or no audio) and a contact sheet of up to 12 frames; optional transcript through the existing whisper-cli only when the model is already installed (nothing is downloaded). Unreadable files are listed as skipped with a reason. Read-only on the media; sheets go to a fresh temp folder or a safe output folder; results use file names only. Checked against ffmpeg's own measurements on a mixed synthetic folder. Review minors fixed (tests for disk guard, budget, transcript cap, `file:` prefix; names only in output). Nothing to check in CapCut since the tool never edits a project; UNVERIFIED: real footage, HEIC and a real whisper model.
 
 - [ ] **CC-129 · Upscale and flicker removal** · Size M · Evidence – · Needs CC-022
   - Tool: `enhance_media(draft, segmentId, upscale, deflicker)`

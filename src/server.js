@@ -27,6 +27,7 @@ import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFi
 import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 import { scenesInFile, SCENES } from './scenes.js';
+import { inspectMedia, FOOTAGE } from './footage.js';
 import { REFRAME, SAMPLE_LIMITS } from './reframe.js';
 import { TRACK } from './track.js';
 import { silencesInFile, isFiller, PAUSES } from './pauses.js';
@@ -1320,6 +1321,16 @@ s.tool('capcut_save', 'Write session edits to disk (backs up .mcpbak, validates)
 
 s.tool('capcut_discard', 'Drop unsaved session edits and reload the draft from disk.',
   { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => { open.delete(timeline && timeline.trim() ? keyOf(draft, timeline) : `${draft}\0main`); return { discarded: draft, ...(timeline && { timeline }) }; }));
+
+// capcut_inspect_media (CC-128)
+s.tool('capcut_inspect_media', `Footage overview: look over media files before choosing clips. Give files (absolute paths, at most ${FOOTAGE.maxFiles}) or folder (absolute path; not searched below its own level unless recursive: true, up to maxDepth levels; hidden files and symbolic links leading out of the folder are skipped; at most ${FOOTAGE.maxFiles} files per call, page on with offset). For every readable video, image or audio file it answers: kind, length, size in pixels as displayed (with rotationDeg, clockwise, from the display matrix or old rotate tag; the contact sheet is shown upright), frame rate (variableFrameRate when it varies), size in bytes, and sound as meanDb and peakDb (ffmpeg volumedetect over the whole audio; silent: true when nothing is audible) or "no audio". For video and images it writes a contact sheet, a grid of up to ${FOOTAGE.maxFrames} frames spread evenly through the clip (frames, default ${FOOTAGE.defaultFrames}; thumbWidth ${FOOTAGE.minThumb} to ${FOOTAGE.maxThumb}, default ${FOOTAGE.defaultThumb}; format jpg or png) into outputFolder, or a new folder in the system temp folder if you leave it out; the answer gives that folder and each sheet's file name, plus frameTimesSec (left to right, top to bottom). Open the sheets with an image viewer or Read. transcript: true adds the speech as text (first ${FOOTAGE.transcriptChars} characters, up to ${FOOTAGE.transcriptFiles} files per call) using the local whisper-cli exactly as capcut_transcribe does; if whisper-cli or the model is not installed, transcriptStatus says so and nothing is downloaded (capcut_install_whisper_model asks first). Files that cannot be read (text or other files, empty, damaged, not found) are listed under skipped with the reason, and never stop the rest. Results name files by name only. Changes nothing: the media is only read, and sheets are never written beside the media or into a CapCut project folder (such an outputFolder is refused). Needs ffmpeg; refuses when the output disk has under ${FOOTAGE.minFreeBytes / 1048576} MB free. Does not choose clips or recognise people.`,
+  { files: z.array(z.string()).optional().describe('absolute paths of files (instead of folder)'), folder: z.string().optional().describe('absolute path of a folder (instead of files)'),
+    recursive: z.boolean().optional(), maxDepth: z.number().int().min(1).max(FOOTAGE.maxDepth).optional().describe(`folder levels when recursive, default ${FOOTAGE.defaultDepth}`),
+    offset: z.number().int().min(0).optional().describe('folder: skip this many files (to page past the limit)'),
+    frames: z.number().int().min(1).max(FOOTAGE.maxFrames).optional(), thumbWidth: z.number().int().min(FOOTAGE.minThumb).max(FOOTAGE.maxThumb).optional(), format: z.enum(['jpg', 'png']).optional(),
+    transcript: z.boolean().optional(), language: speechArgs.language, model: speechArgs.model,
+    outputFolder: z.string().optional().describe('absolute path where contact sheets are written (created if missing; never a media or CapCut project folder)') },
+  wrap(async a => inspectMedia({ ...a, forbidden: [DRAFTS_DIR] })));
 
 process.stdin.on('end', () => { cleanupNow(); process.exit(0); });   // the client went away: do not leave temp copies behind
 const transport = new StdioServerTransport();
