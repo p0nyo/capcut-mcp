@@ -368,11 +368,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Each value matches the slider shown in CapCut.
   - Result: Built and reviewed (1 review, test gaps fixed). `capcut_adjust(draft, segmentId, settings | reset)`: brightness, contrast, saturation, temperature, tint, highlights, shadows, exposure, sharpen, clarity, fade, vignette, grain; one `materials.effects` entry per slider, partial update, reset all or named, cleaned up on delete. Layout matches real entries for sharpen, clarity, grain, fade, vignette. UNVERIFIED in CapCut: scale stored = slider/100 (every real value is 0), type names of the other eight sliders, 0..100 limit for sharpen/clarity/grain. Awaiting Treyson's check.
 
-- [ ] **CC-066 · Adjustment layers** · Size M · Evidence B · Needs CC-065
+- [~] **CC-066 · Adjustment layers** · Size M · Evidence B · Needs CC-065
   - Tool: `add_adjustment_layer(draft, atSec, durSec, settings)`
   - Scope: Apply the same adjustments to everything below for a time range.
   - Out of scope: Masks on the layer.
   - Done when: Only clips below and inside the range change.
+  - Result: `capcut_add_adjustment_layer(draft, timeline?, atSec, durSec, settings, trackIndex?, dryRun?)`: one clip on its own `adjust` track above the video, same slider names and ranges as `capcut_adjust` (also works on the layer's segmentId), answer lists `clipsAffected`; split, delete, undo, dry run, validate warnings and `move_segment` rules (a layer stays on an adjust track, inside the clips, no overlap) handled. 1 review round (approved; test survivors, copy wording and move rules fixed). 2198 tests / 2196 pass. UNVERIFIED (all of it): no real adjustment layer exists in the projects, so the track type `adjust`, material type and layer number 11000+ are guesses; see `mcp-check-adjustment-layer` (make one by hand and send it if CapCut ignores this one).
 
 - [~] **CC-067 · HSL** · Size S · Evidence A · Needs CC-065
   - Tool: `hsl` settings on `adjust`
