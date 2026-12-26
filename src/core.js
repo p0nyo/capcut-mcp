@@ -3105,6 +3105,18 @@ export class CapCutDraft {
     try { return clipFacts(this.content, this.dir, tr, ti, s); }
     catch (e) { throw new Error(e.message.replace('is a still image; it has no speech', 'is a still image; it has no scenes').replace('the speech cannot be placed exactly', 'its cuts cannot be placed exactly').replace('its speech cannot be transcribed', 'its cuts cannot be placed')); }
   }
+  // The picture a video or image clip shows, for colour matching (CC-070): the file and the part of it the clip uses (an image: the whole picture).
+  colorClip(segId) {
+    const { tr, s } = this._find(segId);
+    if (tr.type !== 'video') throw new Error(`clip ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; colours are matched between video and image clips only`);
+    const mats = this.content.materials || {}, mat = (mats.videos || []).find(m => m && m.id === s.material_id);
+    if (!mat) throw new Error(`clip ${segId} is ${(mats.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; match the clips inside it' : 'not a plain video or image clip'}`);
+    const r = typeof mat.path === 'string' && mat.path ? resolveStored(mat.path, this.dir) : null;
+    if (!r || !r.abs) throw new Error(`clip ${segId}: the media path cannot be used on this computer (${mat.path || 'empty'}); relink the media first`);
+    const sr = s.source_timerange, image = mat.type === 'photo';
+    if (!image && !(sr && Number.isFinite(sr.start) && Number.isFinite(sr.duration) && sr.start >= 0 && sr.duration > 0)) throw new Error(`clip ${segId} has no usable source range`);
+    return { segmentId: segId, file: r.abs, image, srcStartUs: image ? 0 : sr.start, srcDurUs: image ? 0 : sr.duration };
+  }
   // Split clip segId at cuts given as SOURCE times (µs in the media file), mapped to the timeline (trim, position and constant speed
   // followed) and moved to the next frame of the timeline (never earlier than the cut). Same splitting as capcut_split_segment (halves own their extras, keyframes
   // are cut). A cut closer than minUs to a piece's edge, or off the clip's part of the file, is skipped.
