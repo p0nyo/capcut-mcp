@@ -28,6 +28,7 @@ import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 import { scenesInFile, SCENES } from './scenes.js';
 import { REFRAME, SAMPLE_LIMITS } from './reframe.js';
+import { TRACK } from './track.js';
 import { silencesInFile, isFiller, PAUSES } from './pauses.js';
 import { TRANSCRIPT, layoutSignature, parseWordIds, planCuts, passagesOf, remember, recall } from './transcript.js';
 
@@ -705,6 +706,28 @@ s.tool('capcut_reframe', `Make a COPY of a project at another aspect ratio and r
       try { fs.rmSync(dst, { recursive: true, force: true }); } catch {}   // the copy made a moment ago, so a failed reframe leaves nothing behind
       throw e;
     }
+  }));
+
+// capcut_track_object / capcut_follow_track (CC-126)
+const trackSample = z.object({ timeSec: z.number(), x: z.number(), y: z.number(), confidence: z.number().optional() });
+s.tool('capcut_track_object', `Follow a chosen area of a video clip and answer where it is on the canvas over time (CC-126), all local: ffmpeg shrinks the pictures to small grey frames and plain code follows the box by its look (template matching with a search window around the last position; no model, no download). Changes NOTHING. Give draft, segmentId (a clip on a video track; still images are refused), box and atSec. box: { x, y, width, height } as fractions 0 to 1 of the picture in the file, from the top left (before crop, flip and turn), drawn around the object as it looks at atSec, with some detail or edge inside (a flat colour is refused). atSec: seconds on the timeline, inside the clip. Tracking runs forward to the clip's end and backward to its start, sampled sampleFps pictures per second (${TRACK.fpsRange[0]} to ${TRACK.fpsRange[1]}, default ${TRACK.sampleFps}; at most ${TRACK.maxSamples} pictures, so a long clip is sampled less often). Each sample has a confidence from 0 to 1 (the correlation with the box's look). When the confidence stays below minConfidence (${TRACK.confidenceRange[0]} to ${TRACK.confidenceRange[1]}, default ${TRACK.minConfidence}) for ${TRACK.lostRun} samples in a row, tracking STOPS and is reported as lostAtSec (forward) or lostBeforeSec (backward); a single bad sample is ridden out by holding the last position. The answer's trackData (kind capcut-mcp-track) gives x and y as fractions of the CANVAS from the top left, already corrected for the clip's position, scale (keyframes are followed), crop, flips and quarter turns; pass it unchanged to capcut_follow_track. Refused: not a video clip, reversed or speed-curve clips, stretched (separate X/Y scale) or freely rotated clips, rotation keyframes, missing media, a box outside the picture, atSec outside the clip. Works on a copy of nothing: the media file is only read, no temp files are written (frames are piped from ffmpeg, which stops after ${TRACK.timeoutMs / 60000} minutes). Limits: it follows by appearance only (no recognition); a turn, a big change of size, blur, a cut or a look-alike nearby can lose it or pull it away; something faster than about ${Math.round(TRACK.searchFrac * 100)}% of the picture width per sample is lost. dryRun: true checks the input and shows the plan (picture count, sizes) without reading the media. Includes unsaved session edits.`,
+  { draft: z.string(), ...tlArg, segmentId: z.string(), box: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }), atSec: z.number(),
+    sampleFps: z.number().optional(), minConfidence: z.number().optional(), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const { d, unsaved } = view(a.draft, a.timeline);
+    const r = d.trackObject(a.segmentId, { box: a.box, atSec: a.atSec, sampleFps: a.sampleFps, minConfidence: a.minConfidence, dryRun: a.dryRun });
+    return { draft: a.draft, ...r, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }) };
+  }));
+
+s.tool('capcut_follow_track', `Make a text, image, video, sticker or shape clip follow what capcut_track_object tracked (CC-126), with position keyframes (capcut_set_keyframes' mechanism). Give draft, targetSegmentId (the overlay; on the timeline, not the tracked clip itself) and trackData (as returned). The overlay's centre goes to the tracked point plus offset ({ x, y } fractions of the canvas, e.g. y -0.1 puts it a tenth of the canvas height above). Its old positionX and positionY keyframes are replaced and its own position becomes the first key; its scale and other keyframes are untouched. The path is thinned to at most maxKeyframes (default ${TRACK.maxKeyframes}, at most ${TRACK.maxKeyframes}) per property within about 2 px on a 1080 canvas; a path that hardly moves becomes a fixed position with no keyframes. Before the first tracked sample and after the last one the overlay holds the nearest position. LOST TRACKING: if trackData has lostAtSec, onLost "hold" (default) keeps the overlay where the object was last seen until its end, and "stop" shortens the overlay so that it ends at lostAtSec (the only change besides the keys; one undo step); the answer repeats lostAtSec and says what was done. The track must have been measured on the current canvas size (refused otherwise) and must overlap the overlay in time. Text clips: keyframes on text have no real example (UNVERIFIED in CapCut). Refused while CapCut is running (unless dryRun). dryRun: true shows the keyframes that would be written and changes nothing. Session edit, one undo step; capcut_save keeps it.`,
+  { draft: z.string(), ...tlArg, targetSegmentId: z.string(), trackData: z.object({ kind: z.string(), version: z.number(), sourceSegmentId: z.string().optional(), canvas: z.object({ width: z.number(), height: z.number() }), atSec: z.number().optional(), stepSec: z.number().optional(), minConfidence: z.number().optional(),
+      lostAtSec: z.number().nullable().optional(), lostBeforeSec: z.number().nullable().optional(), samples: z.array(trackSample).min(1).max(2000) }),
+    offset: z.object({ x: z.number().optional(), y: z.number().optional() }).optional(), onLost: z.enum(['hold', 'stop']).optional(), maxKeyframes: z.number().int().optional(), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const opts = { offset: a.offset, onLost: a.onLost, maxKeyframes: a.maxKeyframes };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.followTrack(a.targetSegmentId, a.trackData, { ...opts, dryRun: true }) };
+    if (capcutRunning()) throw new Error('CapCut is running. Quit it first: this tool changes the project, which CapCut would overwrite.');
+    return { draft: a.draft, ...edit(a, 'follow_track', d => d.followTrack(a.targetSegmentId, a.trackData, opts)) };
   }));
 
 // capcut_find_pauses / capcut_remove_ranges (CC-121)

@@ -596,11 +596,12 @@ These stand in for CapCut AI features that can't be started from a project file.
   - Done when: Speech is audible, and any line longer than its caption is reported.
   - Result: `speak` makes voiceover with the voices already on the Mac (`say`, nothing installed), converts it to WAV in the project's own resources folder and places it on an audio track, either as one block of text at a chosen time or one clip per caption line at that caption's start. Lines longer than their caption (or that run into the next clip) are reported with the overrun in seconds; an optional `fitRate` (1 to 1.5) speeds them up but nothing is ever trimmed. Dry run lists voices and per-line estimates. Measured with the real voice: speech audible (peak about -3 dB), reported length matches the file within 1 ms, silent output refused. 1 review round, minors fixed. UNVERIFIED: that CapCut plays the WAV files from the project's folder; checks in CHECKS.md (mcp-check-speech).
 
-- [ ] **CC-126 · Object tracking** · Size L · Evidence – · Needs CC-047
+- [~] **CC-126 · Object tracking** · Size L · Evidence – · Needs CC-047
   - Tool: `track_object(draft, segmentId, box, atSec)`, `follow_track(draft, targetSegmentId, trackData)`
   - Scope: Track a chosen area locally and make text, an image or a sticker follow it with keyframes. Ask before adding a dependency.
   - Out of scope: CapCut's own tracking; 3D camera tracking.
   - Done when: An overlay follows a moving test object closely, and lost tracking is reported.
+  - Result: `capcut_track_object` follows a chosen box through a video clip using ffmpeg frames and plain Node template matching (no dependency, no model), and reports lost tracking (`lostAtSec`, nothing guessed after it). `capcut_follow_track` turns the path into position keyframes on a text, image or sticker clip (at most 100 keys per property, about 2 px tolerance), with `onLost` hold or stop. Ask-before-dependency question answered with the recommended option: none added. Accuracy on synthetic video: within a few pixels, including speed 2, crop, scale and flip. Review found a one-frame sampling lag (fixed with `round=up` and an alignment test). UNVERIFIED: that CapCut keeps the keyframes and the position unit lands exactly on the object, text and sticker keyframes; checks in CHECKS.md (mcp-check-tracking).
 
 - [ ] **CC-127 · Use a project as a template** · Size M · Evidence A · Needs CC-022, CC-080
   - Tool: `list_slots(draft)`, `fill_template(draft, newName, media, texts)`
