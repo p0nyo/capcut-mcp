@@ -10,7 +10,7 @@ const TOOLS = ['add_adjustment_layer', 'add_audio', 'add_effect', 'add_image', '
   'clear_keyframes', 'clone_draft', 'close_gaps', 'copy_asset', 'copy_segments', 'create_compound', 'create_timeline', 'cut_to_beats', 'delete_segment', 'delete_text_style', 'delete_track',
   'detach_audio', 'detect_beats', 'detect_scenes', 'discard', 'duck_music', 'duplicate_timeline', 'edit_shape', 'edit_text', 'enhance_media', 'export_captions', 'fill_template', 'find_missing_media',
   'find_pauses', 'follow_track', 'freeze_frame', 'group_segments', 'import_captions', 'insert_gap', 'inspect_media', 'install_whisper_model', 'keep_transcript', 'level_loudness', 'list_backups',
-  'list_drafts', 'list_slots', 'list_text_styles', 'list_timelines', 'list_used_assets', 'move_segment', 'move_track', 'raw_patch', 'read_compound', 'read_segment', 'read_timeline', 'read_transcript',
+  'list_drafts', 'list_slots', 'list_text_styles', 'list_timelines', 'list_used_assets', 'move_segment', 'move_track', 'preview', 'preview_frame', 'raw_patch', 'read_compound', 'read_segment', 'read_timeline', 'read_transcript',
   'reduce_noise', 'reframe', 'relink_media', 'remove_background', 'remove_effect', 'remove_filter', 'remove_ranges', 'remove_voice_effect', 'rename_timeline', 'reorder_timelines', 'replace_media',
   'replace_text', 'restore_backup', 'ripple_delete', 'save', 'save_text_style', 'search_assets', 'search_audio', 'set_animation', 'set_background', 'set_blend', 'set_canvas', 'set_chroma_key',
   'set_cover', 'set_fade', 'set_filter', 'set_keyframes', 'set_mask', 'set_props', 'set_speed_curve', 'set_text_bubble', 'set_text_effect', 'set_track', 'set_voice_effect', 'set_volume', 'speak',
