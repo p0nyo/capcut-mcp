@@ -104,11 +104,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Each of those tickets has a named sample, and the script shows a known change clearly.
   - Result: `SAMPLES.md` has 11 before/after samples (one change each, grouped by CapCut panel) covering every Evidence C ticket: 025, 032, 044, 046, 048, 051, 068, 069, 086, 087, 104 (CC-013 stays in CHECKS.md). `scripts/compare-projects.js` is a read-only structural diff of two projects (names or folder paths; both project styles): added/removed items print in full, array items are paired by id so one removed segment of 200 is 1 difference, volatile fields are counted, output is capped (`--max`, `--full`). 2 reviews (round 1: hidden added content, index noise, bundled samples; round 2: weak tests). 2249 tests / 2247 pass. UNVERIFIED: CapCut menu names in the steps are from memory and may differ.
 
-- [ ] **CC-008 · Rough preview** · Size L · Evidence – · Needs CC-005
+- [~] **CC-008 · Rough preview** · Size L · Evidence – · Needs CC-005
   - Tool: `preview(draft, fromSec, toSec)`, `preview_frame(draft, atSec)`
   - Scope: Low-res ffmpeg video or still showing cuts, layers, transforms, speed, plain text and audio. List anything it could not show.
   - Out of scope: CapCut effects, transitions, animations or exact fonts; final export.
   - Done when: Preview length matches the timeline within one frame, and unsupported features are reported.
+  - Result: `capcut_preview` (low-res MP4, 15 fps, up to 640 px, AAC mix, max 60 s) and `capcut_preview_frame` (PNG) in `src/preview.js`. Draws video/image layers in track order with trim, constant speed, position, scale, rotation, flip, crop, opacity; plain text via drawtext (box fallback); audio with volume, speed and fades; gaps black/silent; missing media grey. Every feature it can't show is listed in `notShown` with counts and ids. Never writes the draft, works while CapCut is open, output only under `~/.capcut-mcp/previews/` or a safe `outPath`, never overwrites. Length is always whole 1/15 s frames, within one frame of the range; size cap fails loudly. 2 reviews (round 1: audio fade with speed, `%` in text, font path, seams, PNG written as JPEG; round 2: silent truncation at size cap, fixed without a third review). 2289 tests / 2287 pass. UNVERIFIED: how close it looks to CapCut (position/scale units, rotation direction, text size, fade shape): `mcp-check-preview`.
 
 ## 1. Asset library
 
