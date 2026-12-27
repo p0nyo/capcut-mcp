@@ -402,6 +402,9 @@ Reading caps and known limits: at most 20 text styles, 10 animations per extra, 
 
 What is proven and what is not (from 30-odd real projects, read only): the crop field names and the 0 to 1 rectangle form, `clip.flip` and its names, and that scale 1 shows an uncropped clip contained in the canvas are all from real data. Unverified in CapCut: that `flip` true mirrors the picture (no real clip had one set), that scale 1 contains the *cropped* area (fit and fill assume so), that a turned clip is sized from its unturned contain size, and `crop_ratio: "free"` for arbitrary edges. Check the first in CapCut before relying on it. Session edit, one undo step; there is no `dryRun`.
 
+## Sample kit and compare script
+`SAMPLES.md` lists small before/after projects to make in CapCut (one change each) for the features that need a real sample. `node scripts/compare-projects.js <before> <after>` (draft names, or folder paths) prints a readable, capped diff of the two timelines: `+` added, `-` removed, `~` changed, with ids shortened and volatile fields (times, paths, fresh ids) counted rather than listed. Added or removed objects are listed in full (nested values, capped per item; `--full` lifts the caps). Lists with ids are paired by id, so one removed or moved clip is one line, and removals and additions are printed before changes. Options: `--max N`, `--full`, `--timeline NAME_OR_ID`, `--all-ids`. It only reads, never writes, and never touches CapCut. Tested in `test/compare.test.js`.
+
 ## Companion skill
 A Claude **skill** ships in [`skills/capcut-reels/`](skills/capcut-reels/SKILL.md). It teaches Claude the full production pipeline these tools were built for — record → captions (WhisperFlow) → motion graphics (HyperFrames) → probe/render (ffprobe/ffmpeg) → assemble & caption the CapCut draft via this MCP. Copy the `capcut-reels` folder into your Claude skills directory to install it.
 

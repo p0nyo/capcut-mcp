@@ -97,11 +97,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Edit, save, restore returns the exact earlier timeline in every synced copy.
   - Result: 2026-12-16. Built, tested (227 tests) and reviewed; waiting for Treyson's check in CapCut (see `CHECKS.md`). `undo` (50 steps / 64M characters, bounded), `list_backups` (newest first, bare names only) and `restore_backup` (backs up the current state first, writes every synced copy byte for byte, same running-app guard as save with no way around it). A failed edit is now rolled back and adds no undo step. Known gaps, left for later: no test covers the rollback or backup-name uniqueness; `list_backups` has no cap (1500 backups of 5 MB took 21 s); a restore that fails halfway leaves the project needing an open/close in CapCut, as `save` does.
 
-- [ ] **CC-007 · Sample kit** · Size S · Evidence – · Needs CC-002
+- [~] **CC-007 · Sample kit** · Size S · Evidence – · Needs CC-002
   - Tool: none (`SAMPLES.md` and a local compare script)
   - Scope: One short list of before/after samples for Treyson to make in CapCut, covering every other ticket marked C. The script shows what changed between two projects.
   - Out of scope: Building those features; committing sample projects.
   - Done when: Each of those tickets has a named sample, and the script shows a known change clearly.
+  - Result: `SAMPLES.md` has 11 before/after samples (one change each, grouped by CapCut panel) covering every Evidence C ticket: 025, 032, 044, 046, 048, 051, 068, 069, 086, 087, 104 (CC-013 stays in CHECKS.md). `scripts/compare-projects.js` is a read-only structural diff of two projects (names or folder paths; both project styles): added/removed items print in full, array items are paired by id so one removed segment of 200 is 1 difference, volatile fields are counted, output is capped (`--max`, `--full`). 2 reviews (round 1: hidden added content, index noise, bundled samples; round 2: weak tests). 2249 tests / 2247 pass. UNVERIFIED: CapCut menu names in the steps are from memory and may differ.
 
 - [ ] **CC-008 · Rough preview** · Size L · Evidence – · Needs CC-005
   - Tool: `preview(draft, fromSec, toSec)`, `preview_frame(draft, atSec)`
