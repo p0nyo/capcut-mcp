@@ -16,10 +16,51 @@ const shortName = n => (String(n).startsWith(PREFIX) ? String(n).slice(PREFIX.le
 // shader parameter block of ordinary effects and is NOT a marker. Face or body effects without a marker are not detectable (UNVERIFIED).
 const MARKER = /beauty_face|beauty_body/i;
 // AI, body and face effects are CC-063. The check is by category and name words and by the markers in the asset's extra.json: a heuristic (UNVERIFIED).
-export function restrictedReason({ categoryName, name, markers } = {}) {
-  if (typeof categoryName === 'string' && /\b(body|face|ai)\b|portrait|beauty|avatar/i.test(categoryName)) return `its category "${categoryName}" is for AI, body or face effects`;
+export function restrictedReason({ categoryName, name, markers } = {}, { person = false } = {}) {
+  // person: the caller asked for a face / body effect (CC-063), so a face or body category is the wanted kind; AI, portrait, beauty and avatar stay refused
+  if (typeof categoryName === 'string' && (person ? /\bai\b|portrait|beauty|avatar/i : /\b(body|face|ai)\b|portrait|beauty|avatar/i).test(categoryName)) return `its category "${categoryName}" is for AI, body or face effects`;
   if (typeof name === 'string' && /\bAI\b/.test(name)) return 'its name says AI';
   if (Array.isArray(markers) && markers.some(k => MARKER.test(k))) return `its files mark it as a face, body or AI effect (${markers.filter(k => MARKER.test(k)).slice(0, 3).join(', ')})`;
+  return null;
+}
+
+// ---- face and body effects (CC-063) ----
+// What marks an effect as one that follows a person. Evidence B (no real project holds one; read-only study of the catalogue and of 62 cached effect folders):
+//  - the catalogue lists `requirements` for video effects: face / faceDetect* (a face), skeleton / skeletonDetect (a body) and matting (the person cut out
+//    from the background, what outlines and glows use), next to blit / texture_blit / script (plain rendering). The same words are node types of the asset's
+//    own algorithmConfig.json (face, skeleton, matting, nh_face_*). Retouch effects have their own catalogue type (24) and carry manual_beauty_face; they never
+//    appear as video effects. Catalogue categories are only "Trending" or none, so a category cannot tell.
+//  - face_fitting / facefitting_3d / skin_seg / skinunified mean a fitted face mesh or skin mask: used to reshape or smooth, so treated as retouch.
+// needsOf: the person kinds a list of those words asks for, as a sorted subset of ['body', 'face', 'person', 'warp'] (warp = mesh or skin processing).
+export function needsOf(words) {
+  const out = new Set();
+  for (const w of Array.isArray(words) ? words : []) {
+    const t = String(w).toLowerCase();
+    if (/face_?fitting|skin_?seg|skinunified|beauty/.test(t)) out.add('warp');
+    else if (/^(nh_)?face($|_?detect|_align|_select)/.test(t)) out.add('face');
+    else if (/^skeleton/.test(t)) out.add('body');
+    else if (t === 'matting') out.add('person');
+  }
+  return [...out].sort();
+}
+// Conservative deny-list of effects that change how someone looks (retouching, reshaping, slimming, enlarging, ageing, skin, makeup). Matched on the name and
+// the category as whole words; refusing too much is accepted, refusing too little is not.
+const RETOUCH = /\b(retouch\w*|reshap\w*|beaut\w*|makeup|make[- ]?up|slim(mer|ming|med)?|slender|skinny|thin(ner)?|thicker|fat(ter|ten\w*)?|chubby|plump|enlarg\w*|bigger|smaller|(big|large) (eyes?|mouth|nose|head|lips?|ears?)|small (eyes?|mouth|nose|head)|muscle\w*|abs|waist|chest|bust|legs?|lift(ing)?|contour\w*|liquif\w*|smooth\w*|skin\w*|whiten\w*|wrinkle\w*|ag(e|ing)|older|younger|plastic|jaw\w*|chin|nose|cheek\w*|eyebrows?|lips?|teeth|tooth|stretch\w*|squash\w*|warp\w*|distort\w*|body[- ]?shape|face[- ]?shape|v[- ]?shape|v[- ]face|baby[- ]face|bulg\w*|shrink\w*|blemish\w*|acne|airbrush\w*|glam(our|orous)?)\b/i;
+export const retouchWord = text => (typeof text === 'string' ? (text.match(RETOUCH) || [])[0] || null : null);
+// null when the effect may be applied as a face / body effect, else the reason. target: 'face' | 'body'.
+// asset: { name, categoryName, needs (from the catalogue and the asset's folder), markers (extra.json) }
+export function personTargetReason(target, { name, categoryName, needs, markers } = {}) {
+  if (target !== 'face' && target !== 'body') return null;
+  const hit = retouchWord(name) || retouchWord(categoryName);
+  if (hit) return `its name or category says "${hit}": effects that change how someone looks (retouching, reshaping, slimming, enlarging, ageing, skin, makeup) are not supported`;
+  if (Array.isArray(markers) && markers.some(k => MARKER.test(k))) return 'its files mark it as a retouch effect (beauty)';
+  const n = Array.isArray(needs) ? needs : [];
+  if (n.includes('warp')) return 'it uses face-mesh or skin processing, which retouches or reshapes';
+  const ai = restrictedReason({ categoryName, name }, { person: true });
+  if (ai) return ai;
+  if (!n.length) return 'nothing in the catalogue or in its own files says it follows a person, so it cannot be told from an ordinary effect';
+  if (target === 'face' && !n.includes('face')) return `it does not ask CapCut for a face (it follows a ${n.includes('body') ? 'body' : 'person'}); use target "body"`;
+  if (target === 'body' && !n.includes('body') && !n.includes('person')) return 'it follows a face, not a body or a person outline; use target "face"';
   return null;
 }
 

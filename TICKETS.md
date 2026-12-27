@@ -348,11 +348,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Both placements work, and changing a setting is visible in CapCut.
   - Result: Built and reviewed (2 reviews, fixes tested). `capcut_add_effect` / `update_effect` / `remove_effect`: effect on its own track (atSec/durSec) or on one clip. Assets resolve project-first, then catalogue; a new effect must be downloaded, ids/paths never invented. Settings use the asset's own `extra.json` names and ranges (out of range refused); a plain add uses the asset default. Same-track overlap refused; effect must end within the clips (validate warns otherwise); new effect track goes before the audio tracks; delete/ripple_delete drop effect materials only the deleted clip used. Face/body/AI effects refused only when marked in their files (unmarked ones cannot be detected). UNVERIFIED in CapCut: effect-clip `render_index`, track position among video/text tracks, clip-attached layout (one real sample), catalogue `category_id`. Awaiting Treyson's check.
 
-- [ ] **CC-063 · Body and face effects** · Size M · Evidence B · Needs CC-062
+- [~] **CC-063 · Body and face effects** · Size M · Evidence B · Needs CC-062
   - Tool: `target` option on `add_effect`
   - Scope: Decorative effects that follow a person, such as outlines and glows.
   - Out of scope: Retouching, reshaping or changing how someone's face or body looks.
   - Done when: One effect follows a person in CapCut.
+  - Result: `capcut_add_effect` has a `target` option (`clip` default, `face`, `body`). Face/body accept only catalogue effects whose requirements (or cached algorithm config) ask for a face or a body outline, go on a video or image clip by `segmentId`, and refuse retouch/reshape effects by a documented whole-word deny-list. Written as an ordinary clip effect; the answer says a person must be in frame and CapCut does the following at playback. `capcut_search_assets` shows a derived `needs` list. 1 review (no blockers; deny-list false positive, config file read cap and containment, and mutation-test gaps fixed). 2222 tests / 2220 pass. UNVERIFIED: no real project holds a face or body effect, so whether CapCut follows a person with this layout is unchecked (`mcp-check-face-effect`).
 
 - [~] **CC-064 · Filters** · Size M · Evidence B · Needs CC-004, CC-010
   - Tool: `set_filter(draft, asset, strength, segmentId or time range)`
@@ -394,11 +395,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Downloading or making LUTs.
   - Done when: A strong test LUT shows in CapCut and survives reopening.
 
-- [ ] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
+- [!] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
   - Tool: `match_color(draft, segmentId, referenceSegmentId)`
   - Scope: Measure both clips locally, then suggest or apply basic adjustments.
   - Out of scope: CapCut's own colour match; perfect matching.
   - Done when: The measured difference drops on test clips, and the result is ordinary editable adjustments.
+  - Result: PARKED on local branch `parked/CC-070` after 3 review rounds. `capcut_match_color` is built and tested (2225 tests; solver improved the measured difference in 87 of 94 reviewer pairs, never out of range; apply writes an ordinary `capcut_adjust`; sampling picks the frame showing at each of 6 slot starts inside the used range and refuses rather than substituting frames; independent matrices of ~600 cases had no silent errors except one). Round 3 blocker: `listFrames` in src/colormatch.js silently drops packets whose ffprobe pts_time is N/A (AVI files with mpeg4 B-frames: 7 of 12 frames listed), so such a file can be measured on a wrong frame; fix: refuse when any packet has no pts (or use a verified dts-derived pts) and add an AVI B-frame test. Also add tests for the surviving mutants (range-end check, count check, retry, duplicate-timestamp check, seek margin, sort, slot rule `<=`), and consider that ordinary B-frame mp4 with a discard-flagged last packet and single-frame ts files are refused. A fresh implementer can pick up `parked/CC-070`, fix these and send it to one more review.
 
 ## 5. Text, captions and stickers
 

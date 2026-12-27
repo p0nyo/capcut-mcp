@@ -19,7 +19,7 @@ import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
 import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, wordCues, LINE_GAP_US, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
 import { installModel, MODELS } from './modelinstall.js';
-import { restrictedReason, paramsOfMaterial } from './effects.js';
+import { restrictedReason, paramsOfMaterial, personTargetReason } from './effects.js';
 import { projectAssets, projectFill, folderFill, textEffectMaterial } from './textfx.js';
 import { cloneReason, paramDefs } from './voicefx.js';
 import { findSource, ADJUSTS } from './adjust.js';
@@ -1112,7 +1112,7 @@ s.tool('capcut_clear_animation', 'Remove the in, out, combo or loop animation of
 // ---- video effects (CC-062) ----
 // Find the effect the caller named: first among the effects this project already uses (reused as written), then in the local catalogue.
 // Never invents an id or a path: an effect that cannot be resolved with its folder is refused. AI, body and face effects are CC-063 and refused.
-async function resolveEffect(content, query) {
+async function resolveEffect(content, query, target = 'clip') {
   const q = String(query ?? '').trim().normalize('NFKC').toLowerCase();
   if (!q) throw new Error('asset must be a name or an id');
   const same = x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q;
@@ -1141,9 +1141,15 @@ async function resolveEffect(content, query) {
     asset.path = local.path;
   }
   asset.params = local.params;
+  asset.needs = [...new Set([...(f?.needs || []), ...(local.needs || [])])].sort();
+  if (target === 'face' || target === 'body') {   // CC-063: only an effect that really follows a person, and never a retouching one
+    const bad = personTargetReason(target, { name: asset.name, categoryName: asset.categoryName, needs: asset.needs, markers: local.markers });
+    if (bad) throw new Error(`"${asset.name}" is refused as a ${target} effect: ${bad}`);
+    return asset;
+  }
   const why = restrictedReason({ categoryName: asset.categoryName, name: asset.name, markers: local.markers });
   if (why && asset.template) asset.restricted = why;   // already used in this project: allowed, with a warning
-  else if (why) throw new Error(`"${asset.name}" is refused: ${why}. AI, body and face effects are not supported by capcut_add_effect (planned as CC-063). The check is a guess from category and file names (UNVERIFIED)`);
+  else if (why) throw new Error(`"${asset.name}" is refused: ${why}. AI, body and face effects are not applied as ordinary effects (for one that follows a person use target "face" or "body", CC-063). The check is a guess from category and file names (UNVERIFIED)`);
   return asset;
 }
 // ---- stickers (CC-091) ----
@@ -1203,13 +1209,16 @@ s.tool('capcut_edit_shape', 'Change the size (canvas pixels), fill, border or sh
   }));
 
 const EFFECT_SETTINGS = z.record(z.string(), z.number()).describe('settings by name, like { "blur": 0.5 } (the name with or without its "effects_adjust_" start); each value must be inside the range the effect itself gives (shown in the answer)');
-s.tool('capcut_add_effect', 'Add a video effect (CC-062), in one of two places: on its own effect track for a time range (atSec and durSec; a free effect track is used or a new one made; effects on the same track may not overlap, effects on different tracks may), or on one video or image clip (segmentId; it covers the whole clip). Give one place only. asset: the effect\'s name or id; it is looked up among the effects this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type effect). The effect must be downloaded in CapCut (nothing is downloaded or invented); a name or id that matches several effects is refused. settings: values by name inside the range the effect gives (an out-of-range value or an unknown name is refused; the answer lists the names and ranges). AI, body and face effects are refused (CC-063). A time range must stay within the clips of the timeline. dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. Parts not seen in real CapCut projects are listed in the answer\'s warnings as UNVERIFIED.',
+s.tool('capcut_add_effect', 'Add a video effect (CC-062), in one of two places: on its own effect track for a time range (atSec and durSec; a free effect track is used or a new one made; effects on the same track may not overlap, effects on different tracks may), or on one video or image clip (segmentId; it covers the whole clip). Give one place only. asset: the effect\'s name or id; it is looked up among the effects this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type effect). The effect must be downloaded in CapCut (nothing is downloaded or invented); a name or id that matches several effects is refused. settings: values by name inside the range the effect gives (an out-of-range value or an unknown name is refused; the answer lists the names and ranges). AI effects are refused. target (CC-063): \'face\' or \'body\' puts an effect that follows a person on ONE clip (segmentId required); it must be a downloaded catalogue effect that asks CapCut for a face (face) or a body or person outline (body); retouching, reshaping, slimming, enlarging, ageing, skin and makeup effects are refused by name, category and files (a conservative word list), and so is an effect that cannot be told from an ordinary one. The person must be in frame: CapCut finds and follows them while it plays, this tool only sets the effect up. Default \'clip\' is an ordinary effect. A time range must stay within the clips of the timeline. dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. Parts not seen in real CapCut projects are listed in the answer\'s warnings as UNVERIFIED.',
   { draft: z.string(), ...tlArg, asset: z.string().describe('effect name or id'), atSec: z.number().min(0).optional().describe('start on the timeline, seconds (own track)'), durSec: z.number().positive().optional().describe('length, seconds (own track)'),
     segmentId: z.string().optional().describe('put the effect on this one video or image clip instead'), trackIndex: z.number().int().min(0).optional().describe('an existing effect track (own track only); default: the first free one, else a new one'),
-    settings: EFFECT_SETTINGS.optional(), dryRun: z.boolean().optional().describe('only report what would change') },
+    settings: EFFECT_SETTINGS.optional(), target: z.enum(['clip', 'face', 'body']).optional().describe('clip (default): an ordinary effect. face or body: an effect that follows a person (needs segmentId); only a catalogue effect that asks CapCut for a face / a body or person outline is accepted, retouching and reshaping effects are refused'),
+    dryRun: z.boolean().optional().describe('only report what would change') },
   wrap(async a => {
-    const asset = await resolveEffect(view(a.draft, a.timeline).d.content, a.asset);
-    const o = { asset, atUs: sec(a.atSec), durUs: sec(a.durSec), segmentId: a.segmentId, trackIndex: a.trackIndex, settings: a.settings };
+    const target = a.target ?? 'clip';
+    if (target !== 'clip' && a.segmentId == null) throw new Error(`target "${target}" goes on one clip: give segmentId (a face or body effect is set on the clip that shows the person, not on an effect track over everything)`);
+    const asset = await resolveEffect(view(a.draft, a.timeline).d.content, a.asset, target);
+    const o = { asset, atUs: sec(a.atSec), durUs: sec(a.durSec), segmentId: a.segmentId, trackIndex: a.trackIndex, settings: a.settings, target };
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.addEffect({ ...o, dryRun: true }) };
     return edit(a, 'add_effect', d => ({ draft: a.draft, ...d.addEffect(o) }));
   }));

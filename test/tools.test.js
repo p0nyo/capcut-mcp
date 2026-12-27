@@ -39,6 +39,14 @@ for (const style of ['mac', 'windows']) describe(`${style} project`, () => {
     assert.deepEqual((await client.listTools()).tools.map(x => x.name).sort(), TOOLS.map(n => `capcut_${n}`));
   });
 
+  test('add_effect offers target clip, face or body (CC-063), and no new tool was added for it', async t => {
+    const { client } = await setup(t, { style });
+    const tool = (await client.listTools()).tools.find(x => x.name === 'capcut_add_effect');
+    assert.deepEqual(tool.inputSchema.properties.target.enum, ['clip', 'face', 'body']);
+    assert.ok(!tool.inputSchema.required.includes('target'));
+    assert.match(tool.description, /person/); assert.match(tool.description, /retouch/);
+  });
+
   test('list_drafts shows projects with length and lock, and skips other folders', async t => {
     const w = await setup(t, { style, locked: true });
     w.add('Second', blankContent());
