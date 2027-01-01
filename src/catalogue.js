@@ -8,6 +8,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
+import { needsOf } from './effects.js';
 
 // ---- where the catalogue and the downloaded assets live (override with CAPCUT_CATALOGUE_DIR / CAPCUT_ASSET_CACHE_DIR) ----
 const WIN_CACHE = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Cache');
@@ -72,7 +73,8 @@ const FIELDS = `json_extract(v,'$.common_attr.id') AS id, json_extract(v,'$.comm
     OR COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.tone_model_type'),'') <> ''
     OR COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.sts_style_id'),'') <> ''
     OR COALESCE(json_extract(json_extract(v,'$.common_attr.extra'),'$.is_ugc'),0) NOT IN (0,'false','') END AS vc,
-  json_extract(v,'$.sticker.sticker_type') AS stk`;
+  json_extract(v,'$.sticker.sticker_type') AS stk,
+  json_extract(v,'$.common_attr.requirements') AS req`;
 const SQL = `
 WITH b AS MATERIALIZED (
   SELECT url, CASE WHEN json_valid(CAST(response_body AS TEXT)) THEN CAST(response_body AS TEXT) ELSE '{}' END AS body FROM http_cache
@@ -91,7 +93,7 @@ SELECT cat, ${FIELDS}, NULL AS artist, NULL AS tag, NULL AS dur, NULL AS comm, N
 WHERE json_extract(v,'$.common_attr.effect_type') IN (${Object.keys(TYPE_BY_EFFECT_TYPE).join(',')})
 UNION ALL
 SELECT NULL, CAST(json_extract(i.value,'$.id') AS TEXT), json_extract(i.value,'$.web_id'), -1, NULL, json_extract(i.value,'$.title'),
-  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, NULL, NULL, json_extract(i.value,'$.author'),
+  CASE json_extract(i.value,'$.paid_type') WHEN 'subscribe' THEN 1 WHEN 'free' THEN 0 END, NULL, NULL, NULL, json_extract(i.value,'$.author'),
   json_extract(i.value,'$.tag'), json_extract(i.value,'$.duration'), json_extract(i.value,'$.is_commerce'), json_extract(i.value,'$.commercial_scope'),
   json_extract(i.value,'$.paid_type'), json_extract(i.value,'$.genres')
 FROM songs i;`;
@@ -117,6 +119,7 @@ function toItem(r, label) {
   const it = { id: str(r.id) || str(r.eid), resourceId: str(r.eid) || str(r.id), name, type, category: str(r.cat)?.trim() || null, isPro: r.vip == null ? null : !!r.vip, dbSource: label };
   if (r.vc) it.imitatesVoice = true;   // CC-103: AI voice conversion, speech to song or a user-made voice; never applied
   if (type === 'sticker' && (r.stk === 1 || r.stk === 2)) it.animated = r.stk === 2;
+  if (type === 'effect' && r.req) { try { const w = typeof r.req === 'string' ? JSON.parse(r.req) : r.req; const needs = needsOf(Array.isArray(w) ? w.filter(x => typeof x === 'string').slice(0, 40) : []); if (needs.length) it.needs = needs; } catch { /* no requirements */ } }   // CC-063
   const kinds = type === 'animation' ? ANIMATION_KIND : type === 'text_animation' ? TEXT_ANIMATION_KIND : null;
   if (kinds?.[r.st]) it.kind = kinds[r.st];
   return it;
@@ -249,7 +252,7 @@ export async function searchAssets({ query = '', type, limit = 20 } = {}) {
   const results = hits.slice(0, lim).map(([, it]) => {
     const { lower, ...pub } = it;
     return { id: pub.id, resourceId: pub.resourceId, name: pub.name, type: pub.type, ...(pub.kind && { kind: pub.kind }), ...(pub.artist && { artist: pub.artist }),
-      category: pub.category, isPro: pub.isPro, ...(pub.animated !== undefined && { animated: pub.animated }), ...(pub.imitatesVoice && { imitatesVoice: true }), downloaded: downloaded(it, dir), dbSource: pub.dbSource };
+      category: pub.category, isPro: pub.isPro, ...(pub.animated !== undefined && { animated: pub.animated }), ...(pub.imitatesVoice && { imitatesVoice: true }), ...(pub.needs && { needs: pub.needs }), downloaded: downloaded(it, dir), dbSource: pub.dbSource };
   });
   return {
     query, ...(type && { type }), total: hits.length, returned: results.length, results,
@@ -267,6 +270,14 @@ function inContainer(p) {
 }
 // ---- what CapCut has downloaded of one asset (read-only) ----
 // The asset's folder is <cache>/<id>/<hash folder>/; an animation's own default length is setting.animation_duration (seconds) in extra.json.
+// CC-063: a small cache file, read only when it really lies inside the cache folder (a link pointing outside is not followed) and is not bigger than `max` bytes
+const MAX_ALGO_BYTES = 1024 * 1024;
+function readInside(root, file, max) {
+  const real = fs.realpathSync(file), top = fs.realpathSync(root);
+  if (real !== top && !real.startsWith(top + path.sep)) throw new Error('outside the cache');
+  if (fs.statSync(real).size > max) throw new Error('too large');
+  return fs.readFileSync(real, 'utf8');
+}
 export function localAsset(id, dir = assetCacheDir()) {
   if (typeof id !== 'string' || !id || /[\\/]|^\.+$/.test(id)) return { downloaded: false };
   let subs; try { subs = fs.readdirSync(path.join(dir, id), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => ({ n: e.name, t: fs.statSync(path.join(dir, id, e.name)).mtimeMs })).sort((a, b) => b.t - a.t || (a.n < b.n ? -1 : 1)); } catch { return { downloaded: false }; }
@@ -282,6 +293,7 @@ export function localAsset(id, dir = assetCacheDir()) {
     out.markers = Object.keys(x || {}).concat(Object.keys(x?.setting || {}).map(k => 'setting.' + k)).filter(k => /beauty_face|beauty_body/i.test(k));
     if (Array.isArray(x?.setting?.audio_effect_parameters_change)) out.voiceParams = x.setting.audio_effect_parameters_change;   // CC-103
   } catch { /* no extra.json: the settings are unknown */ }
+  try { const a = JSON.parse(readInside(dir, path.join(dir, id, subs[0].n, 'algorithmConfig.json'), MAX_ALGO_BYTES)); out.needs = needsOf((Array.isArray(a?.nodes) ? a.nodes : []).map(n => n && n.type).filter(t => typeof t === 'string')); } catch { /* no algorithm file */ }   // CC-063
   return out;
 }
 

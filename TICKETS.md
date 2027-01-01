@@ -97,17 +97,19 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Edit, save, restore returns the exact earlier timeline in every synced copy.
   - Result: 2026-12-16. Built, tested (227 tests) and reviewed; waiting for Treyson's check in CapCut (see `CHECKS.md`). `undo` (50 steps / 64M characters, bounded), `list_backups` (newest first, bare names only) and `restore_backup` (backs up the current state first, writes every synced copy byte for byte, same running-app guard as save with no way around it). A failed edit is now rolled back and adds no undo step. Known gaps, left for later: no test covers the rollback or backup-name uniqueness; `list_backups` has no cap (1500 backups of 5 MB took 21 s); a restore that fails halfway leaves the project needing an open/close in CapCut, as `save` does.
 
-- [ ] **CC-007 · Sample kit** · Size S · Evidence – · Needs CC-002
+- [~] **CC-007 · Sample kit** · Size S · Evidence – · Needs CC-002
   - Tool: none (`SAMPLES.md` and a local compare script)
   - Scope: One short list of before/after samples for Treyson to make in CapCut, covering every other ticket marked C. The script shows what changed between two projects.
   - Out of scope: Building those features; committing sample projects.
   - Done when: Each of those tickets has a named sample, and the script shows a known change clearly.
+  - Result: `SAMPLES.md` has 11 before/after samples (one change each, grouped by CapCut panel) covering every Evidence C ticket: 025, 032, 044, 046, 048, 051, 068, 069, 086, 087, 104 (CC-013 stays in CHECKS.md). `scripts/compare-projects.js` is a read-only structural diff of two projects (names or folder paths; both project styles): added/removed items print in full, array items are paired by id so one removed segment of 200 is 1 difference, volatile fields are counted, output is capped (`--max`, `--full`). 2 reviews (round 1: hidden added content, index noise, bundled samples; round 2: weak tests). 2249 tests / 2247 pass. UNVERIFIED: CapCut menu names in the steps are from memory and may differ.
 
-- [ ] **CC-008 · Rough preview** · Size L · Evidence – · Needs CC-005
+- [~] **CC-008 · Rough preview** · Size L · Evidence – · Needs CC-005
   - Tool: `preview(draft, fromSec, toSec)`, `preview_frame(draft, atSec)`
   - Scope: Low-res ffmpeg video or still showing cuts, layers, transforms, speed, plain text and audio. List anything it could not show.
   - Out of scope: CapCut effects, transitions, animations or exact fonts; final export.
   - Done when: Preview length matches the timeline within one frame, and unsupported features are reported.
+  - Result: `capcut_preview` (low-res MP4, 15 fps, up to 640 px, AAC mix, max 60 s) and `capcut_preview_frame` (PNG) in `src/preview.js`. Draws video/image layers in track order with trim, constant speed, position, scale, rotation, flip, crop, opacity; plain text via drawtext (box fallback); audio with volume, speed and fades; gaps black/silent; missing media grey. Every feature it can't show is listed in `notShown` with counts and ids. Never writes the draft, works while CapCut is open, output only under `~/.capcut-mcp/previews/` or a safe `outPath`, never overwrites. Length is always whole 1/15 s frames, within one frame of the range; size cap fails loudly. 2 reviews (round 1: audio fade with speed, `%` in text, font path, seams, PNG written as JPEG; round 2: silent truncation at size cap, fixed without a third review). 2289 tests / 2287 pass. UNVERIFIED: how close it looks to CapCut (position/scale units, rotation direction, text size, fade shape): `mcp-check-preview`.
 
 ## 1. Asset library
 
@@ -348,11 +350,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Both placements work, and changing a setting is visible in CapCut.
   - Result: Built and reviewed (2 reviews, fixes tested). `capcut_add_effect` / `update_effect` / `remove_effect`: effect on its own track (atSec/durSec) or on one clip. Assets resolve project-first, then catalogue; a new effect must be downloaded, ids/paths never invented. Settings use the asset's own `extra.json` names and ranges (out of range refused); a plain add uses the asset default. Same-track overlap refused; effect must end within the clips (validate warns otherwise); new effect track goes before the audio tracks; delete/ripple_delete drop effect materials only the deleted clip used. Face/body/AI effects refused only when marked in their files (unmarked ones cannot be detected). UNVERIFIED in CapCut: effect-clip `render_index`, track position among video/text tracks, clip-attached layout (one real sample), catalogue `category_id`. Awaiting Treyson's check.
 
-- [ ] **CC-063 · Body and face effects** · Size M · Evidence B · Needs CC-062
+- [~] **CC-063 · Body and face effects** · Size M · Evidence B · Needs CC-062
   - Tool: `target` option on `add_effect`
   - Scope: Decorative effects that follow a person, such as outlines and glows.
   - Out of scope: Retouching, reshaping or changing how someone's face or body looks.
   - Done when: One effect follows a person in CapCut.
+  - Result: `capcut_add_effect` has a `target` option (`clip` default, `face`, `body`). Face/body accept only catalogue effects whose requirements (or cached algorithm config) ask for a face or a body outline, go on a video or image clip by `segmentId`, and refuse retouch/reshape effects by a documented whole-word deny-list. Written as an ordinary clip effect; the answer says a person must be in frame and CapCut does the following at playback. `capcut_search_assets` shows a derived `needs` list. 1 review (no blockers; deny-list false positive, config file read cap and containment, and mutation-test gaps fixed). 2222 tests / 2220 pass. UNVERIFIED: no real project holds a face or body effect, so whether CapCut follows a person with this layout is unchecked (`mcp-check-face-effect`).
 
 - [~] **CC-064 · Filters** · Size M · Evidence B · Needs CC-004, CC-010
   - Tool: `set_filter(draft, asset, strength, segmentId or time range)`
@@ -394,11 +397,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Downloading or making LUTs.
   - Done when: A strong test LUT shows in CapCut and survives reopening.
 
-- [ ] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
+- [!] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
   - Tool: `match_color(draft, segmentId, referenceSegmentId)`
   - Scope: Measure both clips locally, then suggest or apply basic adjustments.
   - Out of scope: CapCut's own colour match; perfect matching.
   - Done when: The measured difference drops on test clips, and the result is ordinary editable adjustments.
+  - Result: PARKED on local branch `parked/CC-070` after 3 review rounds. `capcut_match_color` is built and tested (2225 tests; solver improved the measured difference in 87 of 94 reviewer pairs, never out of range; apply writes an ordinary `capcut_adjust`; sampling picks the frame showing at each of 6 slot starts inside the used range and refuses rather than substituting frames; independent matrices of ~600 cases had no silent errors except one). Round 3 blocker: `listFrames` in src/colormatch.js silently drops packets whose ffprobe pts_time is N/A (AVI files with mpeg4 B-frames: 7 of 12 frames listed), so such a file can be measured on a wrong frame; fix: refuse when any packet has no pts (or use a verified dts-derived pts) and add an AVI B-frame test. Also add tests for the surviving mutants (range-end check, count check, retry, duplicate-timestamp check, seek margin, sort, slot rule `<=`), and consider that ordinary B-frame mp4 with a discard-flagged last packet and single-frame ts files are refused. A fresh implementer can pick up `parked/CC-070`, fix these and send it to one more review.
 
 ## 5. Text, captions and stickers
 

@@ -11,8 +11,8 @@ const SECRET = { log_id: 'LOGID-SECRET', sign: 'SIGN-SECRET', uid: 'USER-SECRET-
 export const SECRETS = Object.values(SECRET);
 
 // one asset as the server sends it, padded with account/device/url data that must never come out again
-export const asset = (id, title, effectType, { vip = false, subType, md5 = 'md5' + id, extra } = {}) => ({
-  common_attr: { id, effect_id: id, effect_type: effectType, ...(subType && { sub_type: subType }), source: 1, title, md5, item_urls: [`https://cdn.invalid/${id}?token=${SECRET.token}`],
+export const asset = (id, title, effectType, { vip = false, subType, md5 = 'md5' + id, extra, requirements } = {}) => ({
+  common_attr: { id, ...(requirements && { requirements }), effect_id: id, effect_type: effectType, ...(subType && { sub_type: subType }), source: 1, title, md5, item_urls: [`https://cdn.invalid/${id}?token=${SECRET.token}`],
     extra: JSON.stringify({ is_vip: vip, uid: SECRET.uid, ...extra }), business_info: { json_str: JSON.stringify({ is_vip: vip, device_id: SECRET.device }) } },
   author: { name: 'Made Up', uid: SECRET.uid },
 });

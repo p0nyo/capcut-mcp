@@ -4245,7 +4245,7 @@ export class CapCutDraft {
     if (!f) throw new Error(`clip ${segId} does not use the effect ${effectId}${list.length ? ` (it has ${list.map(x => x.id).join(', ')})` : ''}`);
     return { tr, s, m: f.material, onTrack: false };
   }
-  addEffect({ asset, atUs, durUs, segmentId, trackIndex, settings, dryRun = false } = {}) {
+  addEffect({ asset, atUs, durUs, segmentId, trackIndex, settings, target = 'clip', dryRun = false } = {}) {
     return this._dry(dryRun, () => {
       const c = this.content, warnings = [];
       if (!isPlain(asset) || !asset.effectId || !asset.resourceId) throw new Error('the effect is not fully known (id, resource id and name are needed); it is not invented');
@@ -4254,7 +4254,10 @@ export class CapCutDraft {
       if (!onClip && (atUs == null || durUs == null)) throw new Error('give one place: segmentId (one clip) or both atSec and durSec (its own effect track)');
       const adjust = mergeSettings(asset.params || [], asset.template?.adjust_params, settings, { fresh: true });
       if (adjust.length === 0 && settings && Object.keys(settings).length) throw new Error('this effect has no settings');
-      if (asset.restricted) warnings.push(`UNVERIFIED: this effect looks like an AI, body or face effect (${asset.restricted}); it was allowed because this project already uses it`);
+      const person = target === 'face' || target === 'body';
+      if (!person && target !== 'clip') throw new Error('target must be clip, face or body');
+      if (person && !onClip) throw new Error(`target "${target}" goes on one clip: give segmentId`);
+      if (asset.restricted && !person) warnings.push(`UNVERIFIED: this effect looks like an AI, body or face effect (${asset.restricted}); it was allowed because this project already uses it`);
       if (!asset.template) warnings.push('UNVERIFIED: a new effect material has category_id and category_name empty (the catalogue does not give them to this tool); CapCut may fill them in');
       warnings.push('UNVERIFIED: the effect was built from the layout of real effects in other projects; whether CapCut shows it as an effect from this tool has not been confirmed in the app');
       if (onClip) {
@@ -4266,7 +4269,8 @@ export class CapCutDraft {
         let at = 0; while (at < refs.length && ['speeds', 'placeholder_infos', 'video_effects'].includes(findMat(c, refs[at])[0])) at++;
         refs.splice(at, 0, r.id);
         warnings.push('UNVERIFIED: an effect on one clip follows one real sample (apply_target_type 0, render index 11000, listed after the speed and before the other effects)');
-        return { segmentId, effectId: r.id, name: asset.name, settings: showSettings(adjust, asset.params), warnings };
+        if (person) warnings.push(`UNVERIFIED (CC-063): no real project holds a ${target} effect, so nothing beyond an ordinary clip effect is written (disable_effect_faces stays empty, the effect's own files tell CapCut what to detect); whether it follows the person in CapCut has not been seen`);
+        return { segmentId, effectId: r.id, name: asset.name, settings: showSettings(adjust, asset.params), ...(person && { target, followsPerson: true, note: `needs a person in frame: CapCut finds and follows the ${target === 'face' ? 'face' : 'body'} while it plays; this tool only sets the effect up on the clip` }), warnings };
       }
       this._effectRange(atUs, durUs, 'effect');
       const { tr, ti, created } = this._ownTrack('effect', atUs, durUs, trackIndex, warnings);
