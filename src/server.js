@@ -278,6 +278,16 @@ s.tool('capcut_enhance_media', 'Make ONE video or image clip bigger and/or stead
     return edit(a, 'enhance_media', d => ({ draft: a.draft, ...d.enhanceMedia(a.segmentId, opts) }));
   }));
 
+s.tool('capcut_reverse_segment', 'Play ONE clip backwards (CC-029): the part of its file the clip uses is rendered backwards with ffmpeg into a copy and the clip is pointed at it through the same swap as capcut_replace_media. Not CapCut\'s own reverse. The clip keeps its place, length, speed, effects and keyframes (they are in timeline time, so keyframes stay at the same times and only the picture runs the other way); its first frame is now the last frame it showed and the other way round. audio: "reverse" (default) reverses the sound too (exact 16-bit samples), "mute" drops it (refused when the clip has fades or other sound settings, remove them first); an audio-only clip is reversed as sound (.wav). The copy (H.264 .mov crf 14, 8-bit; rotation applied to the pixels) is written into the project folder (Resources/mcp_reverse, a new name each run, beside a record); the original file is never changed. Reversing holds every frame in memory, so the used part of the file is limited to 60 s and about 3 GB of pictures; the answer warns when the copy may take more than 200 MB of disk (estimate is an upper bound; it stays on disk after undo). restore: true points the clip back at the original (a trim made since is kept); a clip that already plays a copy made here is refused (go back with restore). dryRun: true writes nothing and reports the estimate, frames and memory. Needs CapCut closed for a real run, ffmpeg, and 500 MB more than the estimate free on disk. Refused with nothing changed: images, text, compound clips, clips reversed with CapCut\'s own reverse, speed curves, HDR or transparent video, missing files, ranges that are too long or too big. capcut_undo undoes the swap in one step. UNVERIFIED in CapCut. Session edit: capcut_save keeps it.',
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the clip (see capcut_read_timeline)'), audio: z.enum(['reverse', 'mute']).optional().describe('what happens to the sound, default reverse'),
+    restore: z.boolean().optional().describe('go back to the original file'), dryRun: z.boolean().optional() },
+  wrap(async a => {
+    const opts = { audio: a.audio ?? 'reverse', restore: !!a.restore };
+    if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.reverseSegment(a.segmentId, { ...opts, dryRun: true }) };
+    if (capcutRunning()) throw new Error('CapCut is running. Quit it first: this tool writes a file into the project folder.');
+    return edit(a, 'reverse_segment', d => ({ draft: a.draft, ...d.reverseSegment(a.segmentId, opts) }));
+  }));
+
 // Media tools work on every timeline of the project (a material can be used by several), so they take no `timeline`.
 const mediaTimelines = (draft, live) => listTimelines(draft).timelines.filter(t => t.present).map(t => {
   const id = t.id ?? undefined, { d, unsaved } = live ? { d: get(draft, id), unsaved: false } : view(draft, id);
