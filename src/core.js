@@ -24,7 +24,7 @@ import { MASK_RANGES, MASK_SHAPES } from './mask.js';
 import { SPEED_MIN, SPEED_MAX, SPEED_PRESETS, readCurvePoints, checkPoints, outputDuration, timeAt, sourceAt } from './speedcurve.js';
 import { chromaPath, CHROMA_RANGES, CHROMA_DEFAULTS, CHROMA_NAME, parseHexColor, toStored, fromStored, readFrame, dominantColor } from './chroma.js';
 import { strengthToValue, valueToStrength, filterValue, filterStrength, withStrength, buildFilterMaterial } from './filters.js';
-import { isAdjustMaterial, byType, adjustValue, parseSettings, parseReset, showAdjust, buildAdjust, findSource, insertIndex, toStored as adjToStored, inRange } from './adjust.js';
+import { isAdjustMaterial, isLayerMaterial, buildLayerMaterial, byType, adjustValue, parseSettings, parseReset, showAdjust, buildAdjust, findSource, insertIndex, toStored as adjToStored, inRange } from './adjust.js';
 import { splitHsl, showHsl, hslName, hslValues, findHslSource, buildHsl, hslIndex, isHslMaterial, validHsl, bandByType } from './hsl.js';
 import { RENDER_BASE, mergeSettings, showSettings, paramsOfMaterial, buildMaterial, buildTrack, buildSegment } from './effects.js';
 import { STICKER_RENDER_BASE, buildStickerMaterial, buildStickerSegment } from './stickers.js';
@@ -487,6 +487,7 @@ function classifyAsset(content, seg, id) {
   if (key === 'stickers') return { type: 'sticker', material: m, key, main };
   return null;
 }
+const OVERLAY_TRACKS = new Set(['effect', 'filter', 'adjust']);   // tracks whose clips lie over the others and do not count as timeline length (CC-062, CC-064, CC-066)
 const effectLabel = m => short(m.name, 80) || m.type || '?';
 // a short label and a few facts about an asset, for lists
 function assetFacts(a) {
@@ -585,7 +586,7 @@ export function copySegments(src, ids, dst, { atUs, toTrackIndex } = {}) {
     const [key, main] = findMat(src, seg.material_id);
     if (!main) throw new Error(`${what} has no main material (${seg.material_id}); nothing to copy`);
     if ((typeof seg.raw_segment_id === 'string' && seg.raw_segment_id) || clipExtras(src, seg).some(x => x.key === 'drafts')) throw new Error(`${what} is a compound clip; copying compound clips is not supported (CC-026)`);
-    if (!kinds || !kinds.includes(key)) throw new Error(`${what} is a ${tr.type}-track clip whose material is in materials.${key}; only ${Object.entries(COPY_KINDS).map(([t, k]) => `${t} clips (materials.${k.join('/')})`).join(', ')} are copied, other kinds are not verified`);
+    if (!kinds || !kinds.includes(key)) throw new Error(`${what} is ${/^[aeiou]/i.test(tr.type) ? 'an' : 'a'} ${tr.type}-track clip whose material is in materials.${key}; only ${Object.entries(COPY_KINDS).map(([t, k]) => `${t} clips (materials.${k.join('/')})`).join(', ')} are copied, other kinds are not verified`);
     if (Array.isArray(main.combo_info?.text_templates) && main.combo_info.text_templates.length) throw new Error(`${what} is a text template; copying text templates is not supported`);
     if (Array.isArray(seg.keyframe_refs) && seg.keyframe_refs.length) throw new Error(`${what} has keyframe_refs; copying that is not verified`);
     refList(seg);
@@ -1042,6 +1043,7 @@ function describeClip(content, { ti, seg }, mode) {
     if (extrasError) o.extrasError = extrasError;
     if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
     if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
+    if (tr.type === 'adjust') o.adjustmentLayer = true;
     if (matKey === 'stickers') o.sticker = describeSticker(m);
     if (matKey === 'shapes') o.shape = describeShape(m);
     if (kfs.length) o.keyframes = kfs.reduce((n, g) => n + (g.pointsTotal || g.points.length), 0);
@@ -1072,6 +1074,7 @@ function describeClip(content, { ti, seg }, mode) {
   }
   if (tr.type === 'effect' && matKey === 'video_effects') o.effect = { name: m.name, settings: showSettings(m.adjust_params) };
   if (tr.type === 'filter' && matKey === 'filters') o.filter = { name: m.name, strength: filterStrength(m) };
+  if (tr.type === 'adjust') o.adjustmentLayer = true;
   if (matKey === 'stickers') o.sticker = describeSticker(m);
   if (matKey === 'shapes') o.shape = describeShape(m);
   { const adj = adjustOf(extras.map(o2 => o2.e)); if (adj) o.adjust = adj; }
@@ -3162,6 +3165,18 @@ export class CapCutDraft {
     try { return clipFacts(this.content, this.dir, tr, ti, s); }
     catch (e) { throw new Error(e.message.replace('is a still image; it has no speech', 'is a still image; it has no scenes').replace('the speech cannot be placed exactly', 'its cuts cannot be placed exactly').replace('its speech cannot be transcribed', 'its cuts cannot be placed')); }
   }
+  // The picture a video or image clip shows, for colour matching (CC-070): the file and the part of it the clip uses (an image: the whole picture).
+  colorClip(segId) {
+    const { tr, s } = this._find(segId);
+    if (tr.type !== 'video') throw new Error(`clip ${segId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; colours are matched between video and image clips only`);
+    const mats = this.content.materials || {}, mat = (mats.videos || []).find(m => m && m.id === s.material_id);
+    if (!mat) throw new Error(`clip ${segId} is ${(mats.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; match the clips inside it' : 'not a plain video or image clip'}`);
+    const r = typeof mat.path === 'string' && mat.path ? resolveStored(mat.path, this.dir) : null;
+    if (!r || !r.abs) throw new Error(`clip ${segId}: the media path cannot be used on this computer (${mat.path || 'empty'}); relink the media first`);
+    const sr = s.source_timerange, image = mat.type === 'photo';
+    if (!image && !(sr && Number.isFinite(sr.start) && Number.isFinite(sr.duration) && sr.start >= 0 && sr.duration > 0)) throw new Error(`clip ${segId} has no usable source range`);
+    return { segmentId: segId, file: r.abs, image, srcStartUs: image ? 0 : sr.start, srcDurUs: image ? 0 : sr.duration };
+  }
   // Split clip segId at cuts given as SOURCE times (µs in the media file), mapped to the timeline (trim, position and constant speed
   // followed) and moved to the next frame of the timeline (never earlier than the cut). Same splitting as capcut_split_segment (halves own their extras, keyframes
   // are cut). A cut closer than minUs to a piece's edge, or off the clip's part of the file, is skipped.
@@ -3475,8 +3490,8 @@ export class CapCutDraft {
   adjust({ segmentId, settings, reset, source = null, dryRun = false } = {}) {
     return this._dry(dryRun, () => {
       const c = this.content, { tr, s } = this._find(segmentId), warnings = [];
-      if (tr.type !== 'video') throw new Error(`segment ${segmentId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips can be adjusted`);
-      if (!(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segmentId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; adjust the clips inside it' : 'not a video or image clip'}`);
+      if (tr.type !== 'video' && tr.type !== 'adjust') throw new Error(`segment ${segmentId} is ${/^[aeiou]/.test(tr.type) ? 'an' : 'a'} ${tr.type} clip; only video and image clips and adjustment layers can be adjusted`);
+      if (tr.type === 'video' && !(c.materials?.videos || []).some(m => m.id === s.material_id)) throw new Error(`segment ${segmentId} is ${(c.materials?.drafts || []).some(d => d.id === s.material_id) ? 'a compound clip; adjust the clips inside it' : 'not a video or image clip'}`);
       // HSL (CC-067): settings.hsl and the reset names "hsl" / "hsl.<colour>" are the `materials.hsl` entries (src/hsl.js)
       const split = splitHsl(settings, reset), { sets: hslSets, hslReset } = split;
       const sets = parseSettings(split.sliders), resets = parseReset(split.sliderReset);
@@ -4058,6 +4073,13 @@ export class CapCutDraft {
     const { tr, s } = this._find(segId); const dur = s.target_timerange.duration;
     if (newTrackIndex != null && !this.content.tracks[newTrackIndex]) throw new Error(`no track at index ${newTrackIndex}`);
     if (!Number.isSafeInteger(atUs + dur)) throw new Error('that time is out of range');
+    {   // an adjustment layer (CC-066) stays on an adjust track, inside the clips, without overlapping; no other clip goes onto an adjust track
+      const to = newTrackIndex ?? this.content.tracks.indexOf(tr), target = this.content.tracks[to];
+      if (tr.type === 'adjust') {
+        if (target.type !== 'adjust') throw new Error(`track ${to} is ${/^[aeiou]/i.test(target.type) ? 'an' : 'a'} ${target.type} track; an adjustment layer needs an adjust track`);
+        this._effectRange(atUs, dur, 'adjustment layer'); this._effectFree(target, atUs, dur, segId, 'adjustment layer');
+      } else if (target.type === 'adjust') throw new Error(`track ${to} is an adjust track; only adjustment layers (capcut_add_adjustment_layer) go there`);
+    }
     const kind = this._stickerKind(s);
     if (kind) {   // a sticker or shape stays on a sticker track, without overlapping, and its layer number follows the track
       const to = newTrackIndex ?? this.content.tracks.indexOf(tr), target = this.content.tracks[to];
@@ -4094,6 +4116,10 @@ export class CapCutDraft {
       const fm = (this.content.materials?.filters || []).find(x => x && x.id === s.material_id);
       if (fm) { const copy = { ...clone(fm), id: idMaker(this.content)() }; this.content.materials.filters.push(copy); right.material_id = copy.id; }
     }
+    if (tr.type === 'adjust') {   // each half of an adjustment layer owns its marker material (its sliders are copied with the extras)
+      const lm = (this.content.materials?.effects || []).find(x => isLayerMaterial(x) && x.id === s.material_id);
+      if (lm) { const copy = { ...clone(lm), id: idMaker(this.content)() }; this.content.materials.effects.push(copy); right.material_id = copy.id; }
+    }
     const kind = this._stickerKind(s);
     if (kind) {   // each half owns its sticker or shape material, as CapCut does with a split clip's media
       const list = this.content.materials[kind], copy = { ...clone(list.find(x => x?.id === s.material_id)), id: idMaker(this.content)() };
@@ -4112,7 +4138,7 @@ export class CapCutDraft {
   }
   // effect materials (CC-062) that only the removed clips used go with them
   _dropEffects(segs) {
-    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.audio_effects || []), ...(c.materials?.stickers || []), ...(c.materials?.shapes || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial), ...(c.materials?.material_animations || [])].map(m => m && m.id));
+    const c = this.content, fx = new Set([...(c.materials?.video_effects || []), ...(c.materials?.filters || []), ...(c.materials?.audio_effects || []), ...(c.materials?.stickers || []), ...(c.materials?.shapes || []), ...(c.materials?.effects || []).filter(m => isAdjustMaterial(m) || isLayerMaterial(m) || m?.type === 'text_effect' || m?.type === 'text_shape'), ...(c.materials?.hsl || []).filter(isHslMaterial), ...(c.materials?.material_animations || [])].map(m => m && m.id));
     for (const sg of segs) for (const id of new Set([sg.material_id, ...(Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : [])])) if (fx.has(id)) deleteMaterialIfUnreferenced(c, id);
   }
   deleteSegment(segId) {
@@ -4124,13 +4150,13 @@ export class CapCutDraft {
   // ---------- video effects (CC-062) ----------
   // Layouts and what is UNVERIFIED: see src/effects.js. An effect sits on its own `effect` track (a clip with the effect as its material) or is
   // listed by one video / image clip. `asset` is { effectId, resourceId, name, path, categoryId, categoryName, template?, params } (the tool resolves it).
-  _timelineEnd() { let m = 0; for (const tr of this.content.tracks) if (tr.type !== 'effect' && tr.type !== 'filter') for (const s of tr.segments || []) if (isPlain(s) && isPlain(s.target_timerange)) m = Math.max(m, s.target_timerange.start + s.target_timerange.duration); return m; }
+  _timelineEnd() { let m = 0; for (const tr of this.content.tracks) if (!OVERLAY_TRACKS.has(tr.type)) for (const s of tr.segments || []) if (isPlain(s) && isPlain(s.target_timerange)) m = Math.max(m, s.target_timerange.start + s.target_timerange.duration); return m; }
   _effectRange(atUs, durUs, what, noun = what) {
     if (!Number.isSafeInteger(atUs) || atUs < 0) throw new Error(`${what}: the start must be zero or later`);
     if (!Number.isSafeInteger(durUs) || durUs <= 0) throw new Error(`${what}: the length must be more than zero`);
     if (!Number.isSafeInteger(atUs + durUs)) throw new Error('that time is out of range');
     const end = this._timelineEnd();
-    if (!end) throw new Error(`the timeline has no clips yet; ${noun === 'effect' ? 'an' : 'a'} ${noun} needs something under it`);
+    if (!end) throw new Error(`the timeline has no clips yet; ${/^[aeiou]/i.test(noun) ? 'an' : 'a'} ${noun} needs something under it`);
     if (atUs + durUs > end) throw new Error(`the ${noun} would end at ${(atUs + durUs) / US}s but the clips end at ${end / US}s; it must stay within the timeline`);
   }
   _effectFree(tr, atUs, durUs, exceptId, noun = 'effect') {
@@ -4138,13 +4164,13 @@ export class CapCutDraft {
     if (hit) throw new Error(`another ${noun} (${hit.id}) is already on that track at ${hit.target_timerange.start / US}s to ${(hit.target_timerange.start + hit.target_timerange.duration) / US}s; choose another ${noun} track or leave trackIndex out for a free one (${noun}s on different tracks may overlap)`);
   }
   // an effect or filter track for a time range: the one asked for (trackIndex), the first free one, or a new one placed before the first audio track
-  _ownTrack(type, atUs, durUs, trackIndex, warnings) {
-    const c = this.content, noun = type;
+  _ownTrack(type, atUs, durUs, trackIndex, warnings, noun = type) {
+    const c = this.content;
     this._effectRange(atUs, durUs, noun);
     let tr, ti, created = false;
     if (trackIndex != null) {
       tr = this._trackAt(trackIndex); ti = trackIndex;
-      if (tr.type !== type) throw new Error(`track ${trackIndex} is a ${tr.type} track, not a${type === 'effect' ? 'n' : ''} ${noun} track`);
+      if (tr.type !== type) throw new Error(`track ${trackIndex} is a ${tr.type} track, not ${/^[aeiou]/i.test(noun) ? 'an' : 'a'} ${noun} track`);
       this._effectFree(tr, atUs, durUs, undefined, noun);
     } else {
       const free = c.tracks.map((t, i) => [t, i]).filter(([t]) => t.type === type).find(([t]) => { try { this._effectFree(t, atUs, durUs, undefined, noun); return true; } catch { return false; } });
@@ -4259,7 +4285,7 @@ export class CapCutDraft {
   // the next render index for an effect or filter clip on its own track: one more than the highest of both kinds (11000 and up)
   _nextOverlayRender() {
     let ri = RENDER_BASE - 1;
-    for (const t of this.content.tracks) if (t.type === 'effect' || t.type === 'filter') for (const sg of t.segments || []) if (isPlain(sg) && Number.isSafeInteger(sg.render_index) && sg.render_index > ri) ri = sg.render_index;
+    for (const t of this.content.tracks) if (OVERLAY_TRACKS.has(t.type)) for (const sg of t.segments || []) if (isPlain(sg) && Number.isSafeInteger(sg.render_index) && sg.render_index > ri) ri = sg.render_index;
     return ri + 1;
   }
   _effectOf(segId, effectId) {
@@ -4279,7 +4305,7 @@ export class CapCutDraft {
     if (!f) throw new Error(`clip ${segId} does not use the effect ${effectId}${list.length ? ` (it has ${list.map(x => x.id).join(', ')})` : ''}`);
     return { tr, s, m: f.material, onTrack: false };
   }
-  addEffect({ asset, atUs, durUs, segmentId, trackIndex, settings, dryRun = false } = {}) {
+  addEffect({ asset, atUs, durUs, segmentId, trackIndex, settings, target = 'clip', dryRun = false } = {}) {
     return this._dry(dryRun, () => {
       const c = this.content, warnings = [];
       if (!isPlain(asset) || !asset.effectId || !asset.resourceId) throw new Error('the effect is not fully known (id, resource id and name are needed); it is not invented');
@@ -4288,7 +4314,10 @@ export class CapCutDraft {
       if (!onClip && (atUs == null || durUs == null)) throw new Error('give one place: segmentId (one clip) or both atSec and durSec (its own effect track)');
       const adjust = mergeSettings(asset.params || [], asset.template?.adjust_params, settings, { fresh: true });
       if (adjust.length === 0 && settings && Object.keys(settings).length) throw new Error('this effect has no settings');
-      if (asset.restricted) warnings.push(`UNVERIFIED: this effect looks like an AI, body or face effect (${asset.restricted}); it was allowed because this project already uses it`);
+      const person = target === 'face' || target === 'body';
+      if (!person && target !== 'clip') throw new Error('target must be clip, face or body');
+      if (person && !onClip) throw new Error(`target "${target}" goes on one clip: give segmentId`);
+      if (asset.restricted && !person) warnings.push(`UNVERIFIED: this effect looks like an AI, body or face effect (${asset.restricted}); it was allowed because this project already uses it`);
       if (!asset.template) warnings.push('UNVERIFIED: a new effect material has category_id and category_name empty (the catalogue does not give them to this tool); CapCut may fill them in');
       warnings.push('UNVERIFIED: the effect was built from the layout of real effects in other projects; whether CapCut shows it as an effect from this tool has not been confirmed in the app');
       if (onClip) {
@@ -4300,7 +4329,8 @@ export class CapCutDraft {
         let at = 0; while (at < refs.length && ['speeds', 'placeholder_infos', 'video_effects'].includes(findMat(c, refs[at])[0])) at++;
         refs.splice(at, 0, r.id);
         warnings.push('UNVERIFIED: an effect on one clip follows one real sample (apply_target_type 0, render index 11000, listed after the speed and before the other effects)');
-        return { segmentId, effectId: r.id, name: asset.name, settings: showSettings(adjust, asset.params), warnings };
+        if (person) warnings.push(`UNVERIFIED (CC-063): no real project holds a ${target} effect, so nothing beyond an ordinary clip effect is written (disable_effect_faces stays empty, the effect's own files tell CapCut what to detect); whether it follows the person in CapCut has not been seen`);
+        return { segmentId, effectId: r.id, name: asset.name, settings: showSettings(adjust, asset.params), ...(person && { target, followsPerson: true, note: `needs a person in frame: CapCut finds and follows the ${target === 'face' ? 'face' : 'body'} while it plays; this tool only sets the effect up on the clip` }), warnings };
       }
       this._effectRange(atUs, durUs, 'effect');
       const { tr, ti, created } = this._ownTrack('effect', atUs, durUs, trackIndex, warnings);
@@ -4458,6 +4488,39 @@ export class CapCutDraft {
       if (!r.removed) throw new Error(`the filter ${m.id} is also used by ${r.stillUsedBy.join(', ')}; nothing changed`);
       return { removed: m.id, segmentId, materialDeleted: r.deleted };
     });
+  }
+  // ---------- adjustment layers (CC-066) ----------
+  // A clip on its own `adjust` track, over the clips below it, carrying the same slider entries a video clip would (see src/adjust.js; the whole layout is
+  // UNVERIFIED: no real project holds a layer). Only clips below it and inside its time range are changed. `source` as for adjust().
+  addAdjustmentLayer({ atUs, durUs, settings, trackIndex, source = null, dryRun = false } = {}) {
+    return this._dry(dryRun, () => {
+      const c = this.content, warnings = [];
+      if (!isPlain(settings) || !Object.keys(settings).length) throw new Error('settings are needed: the adjustments the layer applies, like { "brightness": 20, "contrast": -10 } (see capcut_adjust for the names and ranges)');
+      if (atUs == null || durUs == null) throw new Error('give atSec and durSec: where the adjustment layer starts and how long it lasts');
+      if (!source) throw new Error('this project has no adjustment yet and CapCut\'s adjust bundle was not found in its effect cache on this computer, so its folder cannot be named (this tool does not invent paths); adjust one clip in CapCut once, then try again');
+      parseSettings(splitHsl(settings, undefined).sliders);   // refuse bad names and values before anything is built
+      this._effectRange(atUs, durUs, 'adjustment layer');
+      const { tr, ti, created } = this._ownTrack('adjust', atUs, durUs, trackIndex, warnings, 'adjustment layer');
+      if (c.config?.render_index_track_mode_on !== true && c.render_index_track_mode_on !== true) warnings.push('UNVERIFIED: this timeline is not in layer mode; the layer clip numbers follow the layer mode rule only');
+      const mk = idMaker(c);
+      const mat = { ...buildLayerMaterial(source), id: mk() };
+      (c.materials.effects = c.materials.effects || []).push(mat);
+      const seg = buildSegment({ id: mk(), materialId: mat.id, start: atUs, duration: durUs, renderIndex: this._nextOverlayRender(), trackIndex: ti });
+      tr.segments.push(seg); tr.segments.sort((a, b) => a.target_timerange.start - b.target_timerange.start);
+      const r = this.adjust({ segmentId: seg.id, settings, source });
+      seg.enable_adjust = true;
+      this._recalcDuration();
+      const covered = this._layerCovers(seg);
+      warnings.push('UNVERIFIED in CapCut: no real project holds an adjustment layer. It is built as a clip on a track of type "adjust" (a new one goes before the audio tracks) whose material is one effects entry of type "adjust", with the sliders listed in the clip like a video clip\'s (the app\'s own engine has a separate picture-adjust clip kind; its file layout was not seen), a layer number of 11000 and up, and enable_adjust on. CapCut may not open it, may ignore it, or may show it as an ordinary clip', ...(r.warnings || []));
+      if (created) warnings.push(`a new adjustment track was added at index ${ti}`);
+      return { segmentId: seg.id, layerId: mat.id, trackIndex: ti, ...(created && { newTrack: true }), atSec: atUs / US, durSec: durUs / US, adjust: r.adjust, clipsAffected: covered, warnings };
+    });
+  }
+  // the video and image clips an adjustment layer reaches: the layer track sits after every video track and its layer number is above theirs, so every video clip that overlaps its time range lies below it
+  _layerCovers(layer) {
+    const c = this.content, t0 = layer.target_timerange.start, t1 = t0 + layer.target_timerange.duration, out = [];
+    for (const tr of c.tracks) if (tr.type === 'video') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange) && sg.target_timerange.start < t1 && t0 < sg.target_timerange.start + sg.target_timerange.duration) out.push(sg.id);
+    return out;
   }
   // ---------- voice effects (CC-103) ----------
   // Layout and what is UNVERIFIED: see src/voicefx.js. At most one per clip. `asset` is { resourceId, name, path, params, template? }
@@ -4887,7 +4950,7 @@ export class CapCutDraft {
         if (!fx.has(sg.material_id)) warnings.push(`effect clip ${sg.id} names the effect ${sg.material_id}, which does not exist`);
         for (const r of Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []) if (!findMat(c, r)[1]) warnings.push(`effect clip ${sg.id} lists ${r}, which does not exist`);
       }
-      let end = 0; for (const tr of c.tracks || []) if (tr.type !== 'effect' && tr.type !== 'filter') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
+      let end = 0; for (const tr of c.tracks || []) if (!OVERLAY_TRACKS.has(tr.type)) for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
       for (const tr of c.tracks || []) if (tr.type === 'effect') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange) && end > 0 && sg.target_timerange.start + sg.target_timerange.duration > end) warnings.push(`effect clip ${sg.id} ends at ${(sg.target_timerange.start + sg.target_timerange.duration) / US}s, after the last clip (${end / US}s)`);
       for (const id of fx.keys()) if (!used.has(id)) warnings.push(`effect ${id} (${short(fx.get(id).name, 60)}) is used by no clip`);
     }
@@ -4909,7 +4972,7 @@ export class CapCutDraft {
     }
     {   // filters (CC-064): a filter clip needs its filter, a filter needs a user, strength is 0..1 in the file, a filter clip stays inside the clips, no overlap on one track
       const fl = new Map((c.materials?.filters || []).filter(isPlain).map(m => [m.id, m])), used = new Set();
-      let end = 0; for (const tr of c.tracks || []) if (tr.type !== 'effect' && tr.type !== 'filter') for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
+      let end = 0; for (const tr of c.tracks || []) if (!OVERLAY_TRACKS.has(tr.type)) for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
       for (const tr of c.tracks || []) {
         const here = [];
         for (const sg of tr.segments || []) {
@@ -4933,6 +4996,29 @@ export class CapCutDraft {
         if (fv === null || fv < 0 || fv > 1) warnings.push(`filter ${id} (${short(m.name, 60)}) has a strength value of ${JSON.stringify(fv)}, outside 0 to 1`);
       }
     }
+    {   // adjustment layers (CC-066): a layer clip needs its material and its own adjustments, stays inside the clips, no overlap on one track
+      const lm = new Map((c.materials?.effects || []).filter(isLayerMaterial).map(m => [m.id, m])), used = new Set();
+      let end = 0; for (const tr of c.tracks || []) if (!OVERLAY_TRACKS.has(tr.type)) for (const sg of tr.segments || []) if (isPlain(sg) && isPlain(sg.target_timerange)) end = Math.max(end, sg.target_timerange.start + sg.target_timerange.duration);
+      for (const tr of c.tracks || []) {
+        const here = [];
+        for (const sg of tr.segments || []) {
+          if (!isPlain(sg)) continue;
+          if (lm.has(sg.material_id) && tr.type !== 'adjust') warnings.push(`clip ${sg.id} (${tr.type}) uses an adjustment layer material; it belongs on an adjust track`);
+          if (tr.type !== 'adjust') continue;
+          used.add(sg.material_id);
+          if (!lm.has(sg.material_id)) warnings.push(`adjustment layer ${sg.id} names the material ${sg.material_id}, which does not exist`);
+          const sliders = (Array.isArray(sg.extra_material_refs) ? sg.extra_material_refs : []).filter(r => { const [k, m] = findMat(c, r); return k === 'hsl' || (k === 'effects' && isAdjustMaterial(m)); });
+          if (!sliders.length) warnings.push(`adjustment layer ${sg.id} has no adjustments, so it changes nothing`);
+          else if (sg.enable_adjust !== true && sliders.some(r => findMat(c, r)[0] === 'effects')) warnings.push(`adjustment layer ${sg.id} lists adjustments but enable_adjust is off`);
+          if (isPlain(sg.target_timerange)) {
+            if (end > 0 && sg.target_timerange.start + sg.target_timerange.duration > end) warnings.push(`adjustment layer ${sg.id} ends at ${(sg.target_timerange.start + sg.target_timerange.duration) / US}s, after the last clip (${end / US}s)`);
+            for (const o of here) if (sg.target_timerange.start < o.target_timerange.start + o.target_timerange.duration && o.target_timerange.start < sg.target_timerange.start + sg.target_timerange.duration) warnings.push(`adjustment layers ${o.id} and ${sg.id} overlap on one adjust track`);
+            here.push(sg);
+          }
+        }
+      }
+      for (const [id] of lm) if (!used.has(id)) warnings.push(`adjustment layer material ${id} is used by no layer clip`);
+    }
     {   // basic adjustments (CC-065): an adjust entry needs a clip, a number in its slider's range, and one entry per slider on a clip
       const listed = new Map();
       for (const tr of c.tracks || []) for (const sg of tr.segments || []) {
@@ -4943,7 +5029,7 @@ export class CapCutDraft {
           if (k !== 'effects' || !isAdjustMaterial(m)) continue;
           listed.set(r, (listed.get(r) || 0) + 1);
           seen.set(m.type, (seen.get(m.type) || 0) + 1);
-          if (tr.type !== 'video') warnings.push(`clip ${sg.id} (${tr.type}) lists the adjustment ${byType(m.type).name}; only video and image clips can be adjusted`);
+          if (tr.type !== 'video' && tr.type !== 'adjust') warnings.push(`clip ${sg.id} (${tr.type}) lists the adjustment ${byType(m.type).name}; only video and image clips can be adjusted`);
         }
         for (const [t, n] of seen) if (n > 1) warnings.push(`segment ${sg.id} lists ${n} "${byType(t).name}" adjustments; this tool handles one per slider`);
       }
@@ -4966,7 +5052,7 @@ export class CapCutDraft {
           listed.add(r);
           const b = bandByType(m.hsl_color_type);
           if (b) seen.set(b.name, (seen.get(b.name) || 0) + 1);
-          if (tr.type !== 'video') warnings.push(`clip ${sg.id} (${tr.type}) lists an hsl entry; only video and image clips can be adjusted`);
+          if (tr.type !== 'video' && tr.type !== 'adjust') warnings.push(`clip ${sg.id} (${tr.type}) lists an hsl entry; only video and image clips can be adjusted`);
           else if (sg.enable_hsl !== true) warnings.push(`clip ${sg.id} lists an hsl entry but enable_hsl is off`);
         }
         for (const [n, k] of seen) if (k > 1) warnings.push(`segment ${sg.id} lists ${k} hsl "${n}" entries; this tool handles one per colour`);
@@ -5530,4 +5616,6 @@ function hexToRgb(hex) { const h = hex.replace('#', ''); return [parseInt(h.slic
 function deepMerge(t, s) { for (const k of Object.keys(s)) { if (s[k] && typeof s[k] === 'object' && !Array.isArray(s[k]) && t[k] && typeof t[k] === 'object') deepMerge(t[k], s[k]); else t[k] = s[k]; } return t; }
 
 export { TEXT_STYLE_KEYS };
+// for src/timelines.js (CC-031)
+export { contentFile, readIndex, writeAtomic, uid, checkName as checkDraftName };
 export const _us = US;

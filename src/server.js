@@ -19,18 +19,22 @@ import { loadPreset, savePreset, listPresets, deletePreset, checkName } from './
 import { readSrtFile, parseSrt, wrapText, formatSrt, cleanForSrt, writeSrtFile, MAX_REPORTED, MAX_PROBLEMS, MAX_CUES, MAX_SRT_BYTES, MAX_LANES } from './captions.js';
 import { clipAudioSource, clipFacts, transcribeRange, transcribeClip, groupWords, wordCues, LINE_GAP_US, GROUP_DEFAULTS, MAX_AUDIO_SEC } from './transcribe.js';
 import { installModel, MODELS } from './modelinstall.js';
-import { restrictedReason, paramsOfMaterial } from './effects.js';
+import { restrictedReason, paramsOfMaterial, personTargetReason } from './effects.js';
 import { projectAssets, projectFill, folderFill, textEffectMaterial } from './textfx.js';
 import { cloneReason, paramDefs } from './voicefx.js';
-import { findSource, ADJUSTS } from './adjust.js';
+import { findSource, ADJUSTS, isAdjustMaterial } from './adjust.js';
+import { matchColor } from './colormatch.js';
 import { HSL_BANDS } from './hsl.js';
-import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker, searchAudio, findAudio } from './catalogue.js';
+import { projectAssetReport } from './availability.js';
+import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker, searchAudio, findAudio, checkAsset } from './catalogue.js';
 import { stickersNamed } from './stickers.js';
 import { beatsInFile, BEATS } from './beats.js';
 import { scenesInFile, SCENES } from './scenes.js';
 import { inspectMedia, FOOTAGE } from './footage.js';
 import { REFRAME, SAMPLE_LIMITS } from './reframe.js';
 import { TRACK } from './track.js';
+import { makePreview, PREVIEW } from './preview.js';
+import { createTimeline, duplicateTimeline, renameTimeline, reorderTimelines, undoTimelineChange } from './timelines.js';
 import { silencesInFile, isFiller, PAUSES } from './pauses.js';
 import { TRANSCRIPT, layoutSignature, parseWordIds, planCuts, passagesOf, remember, recall } from './transcript.js';
 
@@ -88,6 +92,10 @@ s.tool('capcut_search_assets', `Search names and IDs of the effects, transitions
   { query: z.string().optional().describe('text to look for in names, or an ID; may be empty when type is given'), type: z.enum(ASSET_TYPES).optional().describe('only this kind of asset'),
     limit: z.number().int().min(1).max(100).optional().describe('how many results, default 20, at most 100') },
   wrap(async ({ query, type, limit }) => searchAssets({ query, type, limit })));
+
+s.tool('capcut_check_asset', 'Is one library asset usable on this computer (CC-012)? assetId: an id as capcut_search_assets shows it (id or resourceId; a song id works too); type narrows it. status: "downloaded" (its folder is in CapCut\'s cache, or a song\'s file is in its music cache), "not_downloaded" (in the catalogue, not on this computer), "pro" (the catalogue marks it as needing CapCut Pro; downloaded says whether it is here) or "unknown" (neither in the cached catalogue nor in CapCut\'s cache: it may still exist online). "ambiguous" when the id belongs to several kinds of asset with different states (see matches). Read-only and offline: nothing is downloaded, and nothing gets around Pro. Only asset fields are returned. capcut_validate runs the same check on a project.',
+  { assetId: z.string().describe('the asset id'), type: z.enum(ASSET_TYPES).optional().describe('only this kind of asset') },
+  wrap(async ({ assetId, type }) => checkAsset(assetId, { type })));
 
 s.tool('capcut_search_audio', 'Search the songs and sounds CapCut has cached on this computer (CC-107). Read-only, offline: only what CapCut has listed, not its whole online library. query matches a name, an ID or an artist (case-insensitive; exact ID, exact name, name start, word start, part of a name, artist, in that order). kind: song, sound or any (default). downloadedOnly: only those whose file is already on this computer (found through CapCut\'s music cache list; nothing is downloaded). Each result has id, name, kind, artist, durationSec (whole seconds), genres, downloaded (true or false) and licence: isPro (CapCut Pro), paidType, isCommerce and commercialScope as the catalogue holds them, with a note. The catalogue has no field for song versus sound effect: kind is our reading of its tag, genres and length (UNVERIFIED). The licence fields are shown, not interpreted, and say nothing about whether the music is safe to post.',
   { query: z.string().optional().describe('name, ID or artist; may be empty when kind or downloadedOnly is given'), kind: z.enum(['song', 'sound', 'any']).optional().describe('default any'),
@@ -150,6 +158,15 @@ s.tool('capcut_break_compound', 'Break a compound clip apart again (CC-026): its
 s.tool('capcut_read_segment', 'Read everything about one clip: times, track, media, speed, volume, transform, keyframes, text and style, and every extra (effects, animations, fades, masks ...; unknown kinds are listed by key and type). Read-only. Includes unsaved session edits (unsavedEdits: true).',
   { draft: z.string(), ...tlArg, segmentId: z.string() },
   wrap(async ({ draft, timeline, segmentId }) => { const { d, unsaved } = view(draft, timeline); const segment = d.segment(segmentId); return { draft, ...(d.tl.explicit && { timeline: { id: d.tl.id ?? d.content.id, name: d.tl.name ?? (d.content.name || draft), main: d.tl.main } }), ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }), segment }; }));
+
+const previewCommon = 'Rough preview (CC-008), NOT CapCut\'s renderer: a small ffmpeg picture drawn from the timeline to check cuts, order, timing and sound. Drawn: video and image clips in layer order with trim, constant speed, position, scale, rotation, flip, rectangular crop, opacity and normal blending; plain text (one style, stand-in font, approximate size and position; a box when ffmpeg has no drawtext or no font is found); audio (audio clips and video sound, volume, constant speed, fades; gaps are silent). Missing media is a grey box. Everything else is listed in the answer\'s notShown (effects, filters, transitions, animations, masks, chroma key, keyframes, speed curves, stickers, compound clips, adjustment layers, blend modes other than normal, exact fonts), each with clip ids; nothing is dropped silently. Read-only: nothing is written to the project, so it works while CapCut is open, and it includes unsaved session edits (unsavedEdits: true). The file goes to ~/.capcut-mcp/previews/ or outPath (an absolute path ending in the right extension in an existing folder outside every CapCut drafts folder; an existing file is never replaced, a numbered name is used instead). Position, scale, rotation and text size follow CapCut\'s stored values by inference and are UNVERIFIED against CapCut. Needs ffmpeg.';
+s.tool('capcut_preview', `Make a low-resolution MP4 (15 fps, at most ${PREVIEW.maxWidth} px wide, with sound) of fromSec to toSec of the timeline. At most ${PREVIEW.maxSeconds} s and ${PREVIEW.maxVisual} picture clips at once; toSec past the end is cut to the end. The length is whole frames of 1/15 s (within one frame of the range). ` + previewCommon,
+  { draft: z.string(), ...tlArg, fromSec: z.number().min(0), toSec: z.number().min(0), outPath: z.string().optional().describe('absolute path ending in .mp4'), width: z.number().int().min(PREVIEW.minWidth).max(PREVIEW.maxWidth).optional().describe(`picture width in pixels, default ${PREVIEW.defaultWidth}`) },
+  wrap(async ({ draft, timeline, fromSec, toSec, outPath, width }) => { const { d, unsaved } = view(draft, timeline); const r = await makePreview(d.content, d.dir, { fromSec, toSec, outPath, width, draftName: draft, mode: 'video' }); return { draft, ...r, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }) }; }));
+
+s.tool('capcut_preview_frame', 'Make one PNG still of the timeline at atSec (the frame that plays at that time; a time after the last frame of a clip shows nothing of it). ' + previewCommon,
+  { draft: z.string(), ...tlArg, atSec: z.number().min(0), outPath: z.string().optional().describe('absolute path ending in .png'), width: z.number().int().min(PREVIEW.minWidth).max(PREVIEW.maxWidth).optional().describe(`picture width in pixels, default ${PREVIEW.defaultWidth}`) },
+  wrap(async ({ draft, timeline, atSec, outPath, width }) => { const { d, unsaved } = view(draft, timeline); const r = await makePreview(d.content, d.dir, { atSec, outPath, width, draftName: draft, mode: 'frame' }); return { draft, ...r, ...(unsaved && { unsavedEdits: true, unsavedNote: UNSAVED_NOTE }) }; }));
 
 s.tool('capcut_list_used_assets', `List the assets a project already uses, on every timeline unless one is named: effects, text effects, text bubbles, blend modes, text styles, shapes, stickers and sounds. Read-only; includes unsaved session edits. Types: ${USED_TYPES.join(', ')}; leave type out for all. The same asset used by several clips is listed once with a count (uses) and one place to copy it from (from: timeline, segmentId, asset). Pass those to capcut_copy_asset.`,
   { draft: z.string(), ...tlArg, type: z.enum(USED_TYPES).optional().describe('only this kind of asset'), limit: z.number().int().min(1).max(500).optional().describe('how many, default 50, at most 500') },
@@ -305,6 +322,28 @@ s.tool('capcut_relink_media', 'Point missing media at the files you approve: mat
 
 s.tool('capcut_list_timelines', 'List the timelines of a draft (id, name, which is main, length). Only the main timeline is mirrored at project level; others are edited in place.',
   { draft: z.string() }, wrap(async ({ draft }) => listTimelines(draft)));
+
+// Timeline management (CC-031): these write the files that LIST the timelines straight to disk (like capcut_clone_draft), never the content of an existing timeline.
+const tmCommon = 'Changes only the project list (Timelines/project.json), the tab layout (timeline_layout.json) and the per-timeline settings, and adds a new timeline folder; no existing timeline is touched. Refused while CapCut is open (force:true only overrides a stale .locked file); dryRun:true reports without writing (also while CapCut is open). capcut_undo steps the latest timeline change of the draft back (while this server runs; .mcpbak copies of the changed files stay next to them). UNVERIFIED in CapCut: that the tabs show up as described; see CHECKS.md.';
+s.tool('capcut_create_timeline', `Add an EMPTY timeline (a new tab) to a project: one empty video track, the canvas size, ratio and fps of the main timeline (or of copyFrom). The new timeline is last in the tab order and never the main one. Names are trimmed, unique in the project (ignoring case), 1-100 characters, no control characters. ${tmCommon}`,
+  { draft: z.string(), name: z.string().describe('name of the new timeline'), copyFrom: z.string().optional().describe('timeline (name or ID) to take canvas and fps from; default the main one. Its clips are NOT copied (use capcut_duplicate_timeline)'), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => createTimeline(a.draft, a.name, { copyFrom: a.copyFrom, dryRun: !!a.dryRun, force: !!a.force })));
+
+s.tool('capcut_duplicate_timeline', `Copy a whole timeline (also the main one) as a new tab, last in the tab order, never the main one. Every timeline, track, clip and material in the copy gets a fresh ID, so the copy shares nothing with the original, and the original is not changed. name defaults to "<name>(1)" (then (2) and so on). Refused if the source has unsaved edits in this session (save or discard them first: the copy is made from disk). ${tmCommon}`,
+  { draft: z.string(), timeline: z.string().describe('the timeline to copy (name or ID)'), name: z.string().optional(), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => {
+    const live = open.get(keyOf(a.draft, a.timeline));
+    if (live && live.hasUnsavedEdits()) throw new Error('that timeline has unsaved edits in this session; capcut_save or capcut_discard first (the copy is made from the saved file)');
+    return duplicateTimeline(a.draft, a.timeline, a.name, { dryRun: !!a.dryRun, force: !!a.force });
+  }));
+
+s.tool('capcut_rename_timeline', `Rename a timeline (name or ID, see capcut_list_timelines): the project list and the tab layout change together; the timeline's own files are not touched. ${tmCommon}`,
+  { draft: z.string(), timeline: z.string(), name: z.string().describe('the new name'), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => renameTimeline(a.draft, a.timeline, a.name, { dryRun: !!a.dryRun, force: !!a.force })));
+
+s.tool('capcut_reorder_timelines', `Set the tab order: order lists EVERY timeline once (names or IDs). The main timeline must keep its place in the order (changing which timeline is main is not done here). Writes timeline_layout.json (the tab order); only a project without one gets its project list reordered instead. ${tmCommon}`,
+  { draft: z.string(), order: z.array(z.string()).min(1).max(500).describe('every timeline, in the new order'), dryRun: z.boolean().optional(), force: z.boolean().optional() },
+  wrap(async a => reorderTimelines(a.draft, a.order, { dryRun: !!a.dryRun, force: !!a.force })));
 
 s.tool('capcut_clone_draft', 'Copy a draft folder to a new name (valid scaffolding). empty:true clears all clips/tracks for a fresh build.',
   { base: z.string(), newName: z.string(), empty: z.boolean().optional() },
@@ -1094,7 +1133,7 @@ s.tool('capcut_clear_animation', 'Remove the in, out, combo or loop animation of
 // ---- video effects (CC-062) ----
 // Find the effect the caller named: first among the effects this project already uses (reused as written), then in the local catalogue.
 // Never invents an id or a path: an effect that cannot be resolved with its folder is refused. AI, body and face effects are CC-063 and refused.
-async function resolveEffect(content, query) {
+async function resolveEffect(content, query, target = 'clip') {
   const q = String(query ?? '').trim().normalize('NFKC').toLowerCase();
   if (!q) throw new Error('asset must be a name or an id');
   const same = x => typeof x === 'string' && x.normalize('NFKC').toLowerCase() === q;
@@ -1123,9 +1162,15 @@ async function resolveEffect(content, query) {
     asset.path = local.path;
   }
   asset.params = local.params;
+  asset.needs = [...new Set([...(f?.needs || []), ...(local.needs || [])])].sort();
+  if (target === 'face' || target === 'body') {   // CC-063: only an effect that really follows a person, and never a retouching one
+    const bad = personTargetReason(target, { name: asset.name, categoryName: asset.categoryName, needs: asset.needs, markers: local.markers });
+    if (bad) throw new Error(`"${asset.name}" is refused as a ${target} effect: ${bad}`);
+    return asset;
+  }
   const why = restrictedReason({ categoryName: asset.categoryName, name: asset.name, markers: local.markers });
   if (why && asset.template) asset.restricted = why;   // already used in this project: allowed, with a warning
-  else if (why) throw new Error(`"${asset.name}" is refused: ${why}. AI, body and face effects are not supported by capcut_add_effect (planned as CC-063). The check is a guess from category and file names (UNVERIFIED)`);
+  else if (why) throw new Error(`"${asset.name}" is refused: ${why}. AI, body and face effects are not applied as ordinary effects (for one that follows a person use target "face" or "body", CC-063). The check is a guess from category and file names (UNVERIFIED)`);
   return asset;
 }
 // ---- stickers (CC-091) ----
@@ -1185,13 +1230,16 @@ s.tool('capcut_edit_shape', 'Change the size (canvas pixels), fill, border or sh
   }));
 
 const EFFECT_SETTINGS = z.record(z.string(), z.number()).describe('settings by name, like { "blur": 0.5 } (the name with or without its "effects_adjust_" start); each value must be inside the range the effect itself gives (shown in the answer)');
-s.tool('capcut_add_effect', 'Add a video effect (CC-062), in one of two places: on its own effect track for a time range (atSec and durSec; a free effect track is used or a new one made; effects on the same track may not overlap, effects on different tracks may), or on one video or image clip (segmentId; it covers the whole clip). Give one place only. asset: the effect\'s name or id; it is looked up among the effects this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type effect). The effect must be downloaded in CapCut (nothing is downloaded or invented); a name or id that matches several effects is refused. settings: values by name inside the range the effect gives (an out-of-range value or an unknown name is refused; the answer lists the names and ranges). AI, body and face effects are refused (CC-063). A time range must stay within the clips of the timeline. dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. Parts not seen in real CapCut projects are listed in the answer\'s warnings as UNVERIFIED.',
+s.tool('capcut_add_effect', 'Add a video effect (CC-062), in one of two places: on its own effect track for a time range (atSec and durSec; a free effect track is used or a new one made; effects on the same track may not overlap, effects on different tracks may), or on one video or image clip (segmentId; it covers the whole clip). Give one place only. asset: the effect\'s name or id; it is looked up among the effects this project already uses (reused as written), then in CapCut\'s cached catalogue (capcut_search_assets type effect). The effect must be downloaded in CapCut (nothing is downloaded or invented); a name or id that matches several effects is refused. settings: values by name inside the range the effect gives (an out-of-range value or an unknown name is refused; the answer lists the names and ranges). AI effects are refused. target (CC-063): \'face\' or \'body\' puts an effect that follows a person on ONE clip (segmentId required); it must be a downloaded catalogue effect that asks CapCut for a face (face) or a body or person outline (body); retouching, reshaping, slimming, enlarging, ageing, skin and makeup effects are refused by name, category and files (a conservative word list), and so is an effect that cannot be told from an ordinary one. The person must be in frame: CapCut finds and follows them while it plays, this tool only sets the effect up. Default \'clip\' is an ordinary effect. A time range must stay within the clips of the timeline. dryRun: true shows the result and changes nothing. Session edit: capcut_save keeps it, capcut_undo steps back. Parts not seen in real CapCut projects are listed in the answer\'s warnings as UNVERIFIED.',
   { draft: z.string(), ...tlArg, asset: z.string().describe('effect name or id'), atSec: z.number().min(0).optional().describe('start on the timeline, seconds (own track)'), durSec: z.number().positive().optional().describe('length, seconds (own track)'),
     segmentId: z.string().optional().describe('put the effect on this one video or image clip instead'), trackIndex: z.number().int().min(0).optional().describe('an existing effect track (own track only); default: the first free one, else a new one'),
-    settings: EFFECT_SETTINGS.optional(), dryRun: z.boolean().optional().describe('only report what would change') },
+    settings: EFFECT_SETTINGS.optional(), target: z.enum(['clip', 'face', 'body']).optional().describe('clip (default): an ordinary effect. face or body: an effect that follows a person (needs segmentId); only a catalogue effect that asks CapCut for a face / a body or person outline is accepted, retouching and reshaping effects are refused'),
+    dryRun: z.boolean().optional().describe('only report what would change') },
   wrap(async a => {
-    const asset = await resolveEffect(view(a.draft, a.timeline).d.content, a.asset);
-    const o = { asset, atUs: sec(a.atSec), durUs: sec(a.durSec), segmentId: a.segmentId, trackIndex: a.trackIndex, settings: a.settings };
+    const target = a.target ?? 'clip';
+    if (target !== 'clip' && a.segmentId == null) throw new Error(`target "${target}" goes on one clip: give segmentId (a face or body effect is set on the clip that shows the person, not on an effect track over everything)`);
+    const asset = await resolveEffect(view(a.draft, a.timeline).d.content, a.asset, target);
+    const o = { asset, atUs: sec(a.atSec), durUs: sec(a.durSec), segmentId: a.segmentId, trackIndex: a.trackIndex, settings: a.settings, target };
     if (a.dryRun) return { draft: a.draft, ...view(a.draft, a.timeline).d.addEffect({ ...o, dryRun: true }) };
     return edit(a, 'add_effect', d => ({ draft: a.draft, ...d.addEffect(o) }));
   }));
@@ -1347,7 +1395,7 @@ s.tool('capcut_remove_voice_effect', 'Take the voice effect off a clip (CC-103).
 
 // ---- basic adjustments (CC-065) ----
 const ADJUST_SETTING = z.union([z.number(), z.record(z.string(), z.record(z.string(), z.number()))]).describe('the slider value; under the name "hsl": { colour: { hue, saturation, lightness } }');
-s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video or image clip (CC-065). settings: named values in the sliders' units, only the ones given change; names and ranges: ${ADJUSTS.map(a => `${a.name} ${a.min}..${a.max}`).join(', ')}. Out of range or unknown names are refused. reset: true takes every adjustment off the clip, or a list of names takes just those off (the entries are deleted); give settings or reset, not both. An entry shared with another clip is copied first; deleting, splitting and copying clips handle them like other extras. The stored scale of these sliders (slider / 100) and the entry types are UNVERIFIED in CapCut: every real adjust entry on this computer still has value 0, and the answer says so. HSL (CC-067): settings.hsl = { colour: { hue?, saturation?, lightness? } } with colour ${HSL_BANDS.map(b => b.name).join(', ')} and whole numbers -100..100, one entry per colour, only what is given changes; reset "hsl" takes all of them off (colours picked by hand in CapCut too), "hsl.red" one colour; reset: true includes HSL. No moved HSL slider exists in a real project: UNVERIFIED in CapCut. HSL curves, colour curves, wheels and LUTs are not here. dryRun: true shows the result. Session edit, one undo step.`,
+s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video or image clip or one adjustment layer (CC-065, CC-066). settings: named values in the sliders' units, only the ones given change; names and ranges: ${ADJUSTS.map(a => `${a.name} ${a.min}..${a.max}`).join(', ')}. Out of range or unknown names are refused. reset: true takes every adjustment off the clip, or a list of names takes just those off (the entries are deleted); give settings or reset, not both. An entry shared with another clip is copied first; deleting, splitting and copying clips handle them like other extras. The stored scale of these sliders (slider / 100) and the entry types are UNVERIFIED in CapCut: every real adjust entry on this computer still has value 0, and the answer says so. HSL (CC-067): settings.hsl = { colour: { hue?, saturation?, lightness? } } with colour ${HSL_BANDS.map(b => b.name).join(', ')} and whole numbers -100..100, one entry per colour, only what is given changes; reset "hsl" takes all of them off (colours picked by hand in CapCut too), "hsl.red" one colour; reset: true includes HSL. No moved HSL slider exists in a real project: UNVERIFIED in CapCut. HSL curves, colour curves, wheels and LUTs are not here. dryRun: true shows the result. Session edit, one undo step.`,
   { draft: z.string(), ...tlArg, segmentId: z.string().describe('the video or image clip (see capcut_read_timeline)'),
     settings: z.record(z.string(), ADJUST_SETTING).optional().describe(`{ ${ADJUSTS.slice(0, 3).map(a => `"${a.name}": 20`).join(', ')}, "hsl": { "red": { "saturation": 20 } } }`),
     reset: z.union([z.boolean(), z.array(z.string())]).optional().describe('true = all adjustments of the clip (HSL too), or a list of names, "hsl", "hsl.<colour>"'),
@@ -1358,6 +1406,41 @@ s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video
     const o = { segmentId: a.segmentId, settings: a.settings, reset: a.reset, source };
     if (a.dryRun) return { draft: a.draft, ...live.adjust({ ...o, dryRun: true }) };
     return edit(a, 'adjust', d => ({ draft: a.draft, ...d.adjust(o) }));
+  }));
+
+// ---- colour match (CC-070) ----
+s.tool('capcut_match_color', `Make one clip's colours closer to another's (CC-070), locally (ffmpeg; nothing is sent). Measures the clip segmentId (the target) and referenceSegmentId (both on the same timeline; video or image clips): 6 frames, the one showing at the start of each of 6 equal slots of the part of the file each clip uses (chosen from the file's own frame times; never a frame outside that part, refused when it holds no picture; a still image: its one picture), shrunk to 64x36, as 8-bit RGB in the file's own gamma-encoded values scaled 0 to 1 (luma = Rec.709 weights), pooled: mean and 5th/95th percentile luma, spread (p95 - p5), mean chroma (max - min of r, g, b), mean saturation and the three channel means. Then suggests basic sliders (brightness, contrast, saturation, temperature, tint; capcut_adjust's names and -100..100 range, whole numbers, clamped, zero ones left out) and answers the target's measurements, the reference's, the target's predicted after, and a difference before and after (RMS of the channel means, spread and chroma, in percent of full scale). apply: false (default) only reports. apply: true writes the suggestion as an ordinary capcut_adjust on the target (those five sliders are set; other sliders stay; undo and capcut_save work as for capcut_adjust); dryRun: true with apply shows what would be written and changes nothing. Honest limits: basic adjustments only (no curves, HSL, LUTs or per-region match), so the match is rough, and a clip with a different look in every shot is matched on its average. The measurement is of the SOURCE FILES: filters, effects, other adjustments, keyframes, masks and speed of the clips are not seen, and adjustments the target already has for these five sliders are overwritten. The sliders are solved against a stated model of the sliders (README, Colour match); CapCut's real slider scale is UNVERIFIED, so the predicted after is the model's, not CapCut's, and the result in CapCut may differ: check it by eye and nudge with capcut_adjust. Refused with nothing changed: text, audio, sticker and effect clips, compound clips, a clip with missing media, the same clip as target and reference, and files that are not ordinary image or video files.`,
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the target clip, which is changed when apply is true'), referenceSegmentId: z.string().describe('the clip whose look is wanted'),
+    apply: z.boolean().optional().describe('write the suggested sliders as capcut_adjust would (default false: only report)'), dryRun: z.boolean().optional().describe('with apply: show what would be written, change nothing') },
+  wrap(async a => {
+    if (a.segmentId === a.referenceSegmentId) throw new Error('the target and the reference are the same clip; give two different clips');
+    const live = view(a.draft, a.timeline).d, t = live.colorClip(a.segmentId), r = live.colorClip(a.referenceSegmentId);
+    for (const [c, who] of [[t, 'target'], [r, 'reference']]) if (!fs.existsSync(c.file)) throw new Error(`the media file of the ${who} clip is missing on this computer`);
+    const m = matchColor(t, r), notes = [...(m.notes || [])];
+    delete m.notes;
+    const MINE = ['brightness', 'contrast', 'saturation', 'temperature', 'tone'], had = live.clipExtras(a.segmentId, 'effects').filter(x => isAdjustMaterial(x.material) && MINE.includes(x.material.type));
+    if (had.length) notes.push(`the target already has ${had.length} adjustment(s) among these five sliders; the measurement ignores them and the suggested sliders replace them`);
+    if (!Object.keys(m.suggested).length) notes.push('the clips already look alike by these measurements; no slider is suggested');
+    const out = { draft: a.draft, segmentId: a.segmentId, referenceSegmentId: a.referenceSegmentId, ...m, applied: false, ...(notes.length && { notes }),
+      limits: 'basic adjustments only; the slider scale of CapCut is UNVERIFIED (the predicted after uses a stated model); the clips were measured without their filters and effects' };
+    if (!a.apply) return out;
+    if (!Object.keys(m.suggested).length) return out;
+    const source = findSource(live.content, localAsset), o = { segmentId: a.segmentId, settings: m.suggested, source };
+    if (a.dryRun) return { ...out, dryRun: true, wouldApply: live.adjust({ ...o, dryRun: true }) };
+    return { ...out, applied: true, adjust: edit(a, 'match_color', d => d.adjust(o)) };
+  }));
+
+// ---- adjustment layers (CC-066) ----
+s.tool('capcut_add_adjustment_layer', `Put an adjustment layer over the clips for a time range (CC-066): a clip on its own adjust track (a free adjust track is used or a new one is made before the audio tracks; layers on one track may not overlap, layers on different tracks may; never mixed with other clips), above the video clips, so only clips below it and inside atSec..atSec+durSec are changed and everything else stays as it is. settings: the same names and ranges as capcut_adjust (${ADJUSTS.map(a => `${a.name} ${a.min}..${a.max}`).join(', ')}, and hsl); at least one is needed. The layer must stay within the timeline's clips. The answer lists the video clips it reaches (clipsAffected). Change the layer's sliders later with capcut_adjust (segmentId = the layer, reset too), move it with capcut_move_segment, trim_segment or split_segment, and remove it with capcut_delete_segment; capcut_read_timeline shows it (adjustmentLayer: true, adjust). Masks on the layer are not here. No real project holds an adjustment layer, so the whole layout is UNVERIFIED in CapCut and the answer says so. dryRun: true shows the result. Session edit, one undo step.`,
+  { draft: z.string(), ...tlArg, atSec: z.number().min(0).describe('start on the timeline, seconds'), durSec: z.number().positive().describe('length, seconds'),
+    settings: z.record(z.string(), ADJUST_SETTING).describe(`{ ${ADJUSTS.slice(0, 3).map(a => `"${a.name}": 20`).join(', ')} }, as for capcut_adjust`),
+    trackIndex: z.number().int().min(0).optional().describe('an existing adjust track; default: the first free one, else a new one'), dryRun: z.boolean().optional().describe('only report what would change') },
+  wrap(async a => {
+    const live = view(a.draft, a.timeline).d;
+    const source = a.settings && Object.keys(a.settings).length ? findSource(live.content, localAsset) : null;
+    const o = { atUs: sec(a.atSec), durUs: sec(a.durSec), settings: a.settings, trackIndex: a.trackIndex, source };
+    if (a.dryRun) return { draft: a.draft, ...live.addAdjustmentLayer({ ...o, dryRun: true }) };
+    return edit(a, 'add_adjustment_layer', d => ({ draft: a.draft, ...d.addAdjustmentLayer(o) }));
   }));
 
 s.tool('capcut_set_keyframes', `Animate one property of a clip: replace ALL its keyframes with straight-line points. property: ${KEYFRAME_PROPERTIES.join(', ')}. positionX, positionY and scale (uniform) match real CapCut projects; rotation (degrees), opacity (0-1), volume (0-10, 1 = normal; clips with sound) are unverified in CapCut; brightness, contrast and saturation are refused (need a sample). Works on video-track clips and on sticker clips (stickers unverified). points: [{ timeSec, value }], time measured from the clip's start on the timeline, inside the clip, strictly increasing, 1 to ${MAX_KEYFRAMES} points; values are absolute (position in the same unit as posX/posY of capcut_set_props). The clip's own setting is not changed. Keyframes follow later trims, splits and speed changes. Session edit, one undo step.`,
@@ -1372,12 +1455,15 @@ s.tool('capcut_clear_keyframes', 'Remove the keyframes of one property of a clip
 s.tool('capcut_raw_patch', 'Advanced escape hatch: deep-merge a JSON patch into draft_content (undocumented ops). Use with care.',
   { draft: z.string(), ...tlArg, patch: z.record(z.string(), z.any()) }, wrap(async (a) => edit(a, 'raw_patch', d => d.rawPatch(a.patch))));
 
-s.tool('capcut_validate', 'Check the (in-session) draft for overlaps, duplicate ids/render_index, missing media.',
-  { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => get(draft, timeline).validate()));
+s.tool('capcut_validate', 'Check the (in-session) draft for overlaps, duplicate ids/render_index, missing media. Also warns about library assets (effects, filters, transitions, animations, stickers, text effects, voice effects, songs, sounds) that are not downloaded in CapCut, are Pro, or cannot be checked (CC-012; read-only, from the local catalogue; `assets` counts them, only when there is something to warn about). These warnings never make `ok` false.',
+  { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => {
+    const d = get(draft, timeline), v = d.validate(), { warnings, ...assets } = await projectAssetReport(d.content);
+    return { ...v, warnings: [...v.warnings, ...warnings], ...(warnings.length && { assets }) };
+  }));
 
-s.tool('capcut_undo', 'Undo the latest unsaved edit of this draft and timeline, one step per call (up to 50 steps, and less on a very large project). Does nothing, and says so, when there is nothing to undo. Cannot undo a save; use capcut_restore_backup for that.',
+s.tool('capcut_undo', 'Undo the latest unsaved edit of this draft and timeline, one step per call (up to 50 steps, and less on a very large project). With no unsaved edit and no `timeline`, it steps back the latest timeline management change of the draft (capcut_create_timeline, _duplicate_, _rename_, _reorder_timelines; this server session only; refused while CapCut is open). Does nothing, and says so, when there is nothing to undo. Cannot undo a save; use capcut_restore_backup for that.',
   { draft: z.string(), ...tlArg },
-  wrap(async ({ draft, timeline }) => { const live = open.get(keyOf(draft, timeline)); return live ? live.undo() : { undone: false, message: 'nothing to undo: no unsaved edits in this session' }; }));
+  wrap(async ({ draft, timeline }) => { const live = open.get(keyOf(draft, timeline)); const r = live ? live.undo() : { undone: false, message: 'nothing to undo: no unsaved edits in this session' }; return !r.undone && !(timeline && timeline.trim()) && /^nothing to undo: no unsaved edits/.test(r.message) ? undoTimelineChange(draft) : r; }));
 
 s.tool('capcut_list_backups', 'List the .mcpbak backups that saves and restores made for a draft, newest first: file name, time, which timeline, size, and clip count and length when cheap to read. Optionally only one timeline. Backups are never deleted by this server.',
   { draft: z.string(), ...tlArg }, wrap(async ({ draft, timeline }) => listBackups(draft, timeline)));

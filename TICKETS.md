@@ -97,17 +97,19 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Edit, save, restore returns the exact earlier timeline in every synced copy.
   - Result: 2026-12-16. Built, tested (227 tests) and reviewed; waiting for Treyson's check in CapCut (see `CHECKS.md`). `undo` (50 steps / 64M characters, bounded), `list_backups` (newest first, bare names only) and `restore_backup` (backs up the current state first, writes every synced copy byte for byte, same running-app guard as save with no way around it). A failed edit is now rolled back and adds no undo step. Known gaps, left for later: no test covers the rollback or backup-name uniqueness; `list_backups` has no cap (1500 backups of 5 MB took 21 s); a restore that fails halfway leaves the project needing an open/close in CapCut, as `save` does.
 
-- [ ] **CC-007 · Sample kit** · Size S · Evidence – · Needs CC-002
+- [~] **CC-007 · Sample kit** · Size S · Evidence – · Needs CC-002
   - Tool: none (`SAMPLES.md` and a local compare script)
   - Scope: One short list of before/after samples for Treyson to make in CapCut, covering every other ticket marked C. The script shows what changed between two projects.
   - Out of scope: Building those features; committing sample projects.
   - Done when: Each of those tickets has a named sample, and the script shows a known change clearly.
+  - Result: `SAMPLES.md` has 11 before/after samples (one change each, grouped by CapCut panel) covering every Evidence C ticket: 025, 032, 044, 046, 048, 051, 068, 069, 086, 087, 104 (CC-013 stays in CHECKS.md). `scripts/compare-projects.js` is a read-only structural diff of two projects (names or folder paths; both project styles): added/removed items print in full, array items are paired by id so one removed segment of 200 is 1 difference, volatile fields are counted, output is capped (`--max`, `--full`). 2 reviews (round 1: hidden added content, index noise, bundled samples; round 2: weak tests). 2249 tests / 2247 pass. UNVERIFIED: CapCut menu names in the steps are from memory and may differ.
 
-- [ ] **CC-008 · Rough preview** · Size L · Evidence – · Needs CC-005
+- [~] **CC-008 · Rough preview** · Size L · Evidence – · Needs CC-005
   - Tool: `preview(draft, fromSec, toSec)`, `preview_frame(draft, atSec)`
   - Scope: Low-res ffmpeg video or still showing cuts, layers, transforms, speed, plain text and audio. List anything it could not show.
   - Out of scope: CapCut effects, transitions, animations or exact fonts; final export.
   - Done when: Preview length matches the timeline within one frame, and unsupported features are reported.
+  - Result: `capcut_preview` (low-res MP4, 15 fps, up to 640 px, AAC mix, max 60 s) and `capcut_preview_frame` (PNG) in `src/preview.js`. Draws video/image layers in track order with trim, constant speed, position, scale, rotation, flip, crop, opacity; plain text via drawtext (box fallback); audio with volume, speed and fades; gaps black/silent; missing media grey. Every feature it can't show is listed in `notShown` with counts and ids. Never writes the draft, works while CapCut is open, output only under `~/.capcut-mcp/previews/` or a safe `outPath`, never overwrites. Length is always whole 1/15 s frames, within one frame of the range; size cap fails loudly. 2 reviews (round 1: audio fade with speed, `%` in text, font path, seams, PNG written as JPEG; round 2: silent truncation at size cap, fixed without a third review). 2289 tests / 2287 pass. UNVERIFIED: how close it looks to CapCut (position/scale units, rotation direction, text size, fade shape): `mcp-check-preview`.
 
 ## 1. Asset library
 
@@ -125,11 +127,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: A copied text effect and blend mode both show in CapCut, and the source project is unchanged.
   - Result: Built as `capcut_list_used_assets` and `capcut_copy_asset` (text effect, blend mode, effect, text style, shape, sound; stickers refused as not supported yet). `validate` now accepts CapCut's own pair of identical text-effect materials. Waiting for Treyson's check in CapCut (CHECKS.md).
 
-- [ ] **CC-012 · Asset availability check** · Size M · Evidence B · Needs CC-010
+- [~] **CC-012 · Asset availability check** · Size M · Evidence B · Needs CC-010
   - Tool: `check_asset(assetId)`; also runs in `validate`
   - Scope: Report downloaded, not downloaded, Pro or unknown. Warn about missing assets in a project.
   - Out of scope: Downloading, or getting around Pro limits.
   - Done when: One downloaded, one missing and one Pro asset are each reported correctly.
+  - Result: `capcut_check_asset` (status downloaded / not_downloaded / pro / unknown / ambiguous, by catalogue id or resourceId, with cache-folder and material-path fallbacks) and `capcut_validate` now warns about library assets that are missing, Pro, ambiguous or unchecked (warnings only, `ok` unchanged, output identical when nothing to warn about; catalogue copied to temp and read once; 300-asset cap). New `src/availability.js`. 1 review round (no blockers; mutation survivors and the ambiguous reporting fixed). 2182 tests / 2180 pass. UNVERIFIED: Pro badge and download state agreement with CapCut's panel, id match for filters/transitions/stickers/masks (no real examples), see CHECKS.md.
 
 - [!] **CC-013 · Does CapCut fetch missing assets?** · Size S · Evidence C · Needs CC-010
   - Tool: none (experiment)
@@ -209,11 +212,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: The still matches the frame at the cut, with no jump in framing.
   - Result: `capcut_freeze_frame(draft, timeline?, segmentId, atSec, durSec, rippleAllTracks?, dryRun?)` takes the exact frame the clip shows at the cut (ffprobe finds the last frame at or before the source time, ffmpeg decodes it; source start, speed, rotation and variable frame rate handled; checked against a frame-counter video), writes it as a PNG in `Resources/mcp_freeze` with a record, splits the clip, inserts the still of the given length with the clip's framing (transform, scale, rotation, flip, crop, mask, effects; keyframed values baked at the cut) and shifts later clips on that track (other tracks only with `rippleAllTracks`, otherwise a warning). The still has no sound; sound continues in the second half. Refuses cut at clip start or end, images, audio-only, reversed, speed-curve, compound and transition clips, non-square pixels, HDR, missing file, CapCut running (real runs), low disk. The PNG stays after undo (documented). Review: 1 round, approved; fixed the start-offset warning (now checks the video stream), added keyframe tests, bad disk-space setting falls back to default, grouped-clip behaviour documented. UNVERIFIED in CapCut: that it plays the PNG, identical framing, colour match, the source-time convention for files whose video starts late; checks in CHECKS.md (mcp-check-freeze).
 
-- [ ] **CC-029 · Reverse clip** · Size S · Evidence A · Needs CC-022
+- [!] **CC-029 · Reverse clip** · Size S · Evidence A · Needs CC-022
   - Tool: `reverse_segment(draft, segmentId, audio)`
   - Scope: Render the used part backwards with ffmpeg and swap it in, with sound reversed or muted.
   - Out of scope: CapCut's native reverse. Warn about disk use on long clips.
   - Done when: First and last frames are swapped, and length is unchanged.
+  - Result: PARKED on local branch `parked/CC-029` after 3 review rounds. Built and mostly working (`capcut_reverse_segment`, exact frame reversal verified on 470+ constant-rate cases across mp4/mov/mkv/webm/avi/ts, audio sample-exact), but round 3 found two blockers: (1) `framesIn()` in src/reverse.js lists frame times with `ffprobe -read_intervals`, which silently omits frames when the next frame is more than about 1 s away or audio interleaving cuts the read short, so sparse or gappy VFR sources (screen recordings) produce a copy with wrong repeated pictures that `check()` cannot notice (fix: list frames without read_intervals or grow the end until a frame at or past the range end is seen, and compare the copy against source frame ids); (2) no test guards the decode-count line in `check()`. Both are small to fix; a fresh implementer can pick up `parked/CC-029`, fix them, and send it to one more review.
 
 - [~] **CC-030 · Project settings** · Size S · Evidence A · Needs CC-002
   - Tool: `set_canvas(draft, ratio, width, height, fps)`
@@ -222,11 +226,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: CapCut shows the new settings, and clip times are unchanged.
   - Result: Built and reviewed (1 review; only test, README and preset-list gaps, since fixed). `set_canvas` writes `canvas_config` ratio/width/height and top-level `fps` per timeline only (nothing in draft_meta_info); clip times and positions untouched (byte-equal tested). Ratios: original, 16:9, 9:16, 4:3, 3:4, 1:1, 2:1, 2.35:1, 1.85:1 (CapCut's own list); custom sizes even 64..8192 within 1% of the ratio; fps 24/25/30/50/60. Only 9:16, original (1080x1920), 30 and 60 fps exist in real data; the rest is unconfirmed, with warnings. Text sizes are absolute, so a size change changes how big text looks. Awaiting Treyson's check in CapCut.
 
-- [ ] **CC-031 · Manage timelines** · Size M · Evidence A · Needs CC-003
+- [~] **CC-031 · Manage timelines** · Size M · Evidence A · Needs CC-003
   - Tool: `create_timeline`, `duplicate_timeline`, `rename_timeline`, `reorder_timelines`
   - Scope: Update the project list, layout file and timeline folders together.
   - Out of scope: Deleting timelines; changing which one is main.
   - Done when: All changes show as tabs in CapCut, and the original timelines are unchanged.
+  - Result: `capcut_create_timeline`, `capcut_duplicate_timeline`, `capcut_rename_timeline`, `capcut_reorder_timelines` (new `src/timelines.js`). Names live in the project list and the layout file; new tabs go last, never main; duplicate remaps every track, clip, material and attachment id (and compound inner-draft paths, copying the subdraft folder) while ids CapCut shares with its library stay shared; reorder must list every timeline and keep main in place; `capcut_undo` reverts the latest timeline change. Original timelines are never written (byte-compared in tests). 2 reviews (blockers: stale attachment ids, compound paths; stray temp folder on failure, all fixed). 2165 tests / 2163 pass. UNVERIFIED in CapCut: tabs show up, missing extras accepted, compound subdraft handling; see `mcp-check-timelines`.
 
 - [ ] **CC-032 · Multi-camera clips** · Size L · Evidence C · Needs CC-007, CC-026
   - Tool: `read_multicam`, `switch_angle(draft, segmentId, atSec, angle)`
@@ -345,11 +350,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Both placements work, and changing a setting is visible in CapCut.
   - Result: Built and reviewed (2 reviews, fixes tested). `capcut_add_effect` / `update_effect` / `remove_effect`: effect on its own track (atSec/durSec) or on one clip. Assets resolve project-first, then catalogue; a new effect must be downloaded, ids/paths never invented. Settings use the asset's own `extra.json` names and ranges (out of range refused); a plain add uses the asset default. Same-track overlap refused; effect must end within the clips (validate warns otherwise); new effect track goes before the audio tracks; delete/ripple_delete drop effect materials only the deleted clip used. Face/body/AI effects refused only when marked in their files (unmarked ones cannot be detected). UNVERIFIED in CapCut: effect-clip `render_index`, track position among video/text tracks, clip-attached layout (one real sample), catalogue `category_id`. Awaiting Treyson's check.
 
-- [ ] **CC-063 · Body and face effects** · Size M · Evidence B · Needs CC-062
+- [~] **CC-063 · Body and face effects** · Size M · Evidence B · Needs CC-062
   - Tool: `target` option on `add_effect`
   - Scope: Decorative effects that follow a person, such as outlines and glows.
   - Out of scope: Retouching, reshaping or changing how someone's face or body looks.
   - Done when: One effect follows a person in CapCut.
+  - Result: `capcut_add_effect` has a `target` option (`clip` default, `face`, `body`). Face/body accept only catalogue effects whose requirements (or cached algorithm config) ask for a face or a body outline, go on a video or image clip by `segmentId`, and refuse retouch/reshape effects by a documented whole-word deny-list. Written as an ordinary clip effect; the answer says a person must be in frame and CapCut does the following at playback. `capcut_search_assets` shows a derived `needs` list. 1 review (no blockers; deny-list false positive, config file read cap and containment, and mutation-test gaps fixed). 2222 tests / 2220 pass. UNVERIFIED: no real project holds a face or body effect, so whether CapCut follows a person with this layout is unchecked (`mcp-check-face-effect`).
 
 - [~] **CC-064 · Filters** · Size M · Evidence B · Needs CC-004, CC-010
   - Tool: `set_filter(draft, asset, strength, segmentId or time range)`
@@ -365,11 +371,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Done when: Each value matches the slider shown in CapCut.
   - Result: Built and reviewed (1 review, test gaps fixed). `capcut_adjust(draft, segmentId, settings | reset)`: brightness, contrast, saturation, temperature, tint, highlights, shadows, exposure, sharpen, clarity, fade, vignette, grain; one `materials.effects` entry per slider, partial update, reset all or named, cleaned up on delete. Layout matches real entries for sharpen, clarity, grain, fade, vignette. UNVERIFIED in CapCut: scale stored = slider/100 (every real value is 0), type names of the other eight sliders, 0..100 limit for sharpen/clarity/grain. Awaiting Treyson's check.
 
-- [ ] **CC-066 · Adjustment layers** · Size M · Evidence B · Needs CC-065
+- [~] **CC-066 · Adjustment layers** · Size M · Evidence B · Needs CC-065
   - Tool: `add_adjustment_layer(draft, atSec, durSec, settings)`
   - Scope: Apply the same adjustments to everything below for a time range.
   - Out of scope: Masks on the layer.
   - Done when: Only clips below and inside the range change.
+  - Result: `capcut_add_adjustment_layer(draft, timeline?, atSec, durSec, settings, trackIndex?, dryRun?)`: one clip on its own `adjust` track above the video, same slider names and ranges as `capcut_adjust` (also works on the layer's segmentId), answer lists `clipsAffected`; split, delete, undo, dry run, validate warnings and `move_segment` rules (a layer stays on an adjust track, inside the clips, no overlap) handled. 1 review round (approved; test survivors, copy wording and move rules fixed). 2198 tests / 2196 pass. UNVERIFIED (all of it): no real adjustment layer exists in the projects, so the track type `adjust`, material type and layer number 11000+ are guesses; see `mcp-check-adjustment-layer` (make one by hand and send it if CapCut ignores this one).
 
 - [~] **CC-067 · HSL** · Size S · Evidence A · Needs CC-065
   - Tool: `hsl` settings on `adjust`
@@ -390,11 +397,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Downloading or making LUTs.
   - Done when: A strong test LUT shows in CapCut and survives reopening.
 
-- [ ] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
+- [~] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
   - Tool: `match_color(draft, segmentId, referenceSegmentId)`
   - Scope: Measure both clips locally, then suggest or apply basic adjustments.
   - Out of scope: CapCut's own colour match; perfect matching.
   - Done when: The measured difference drops on test clips, and the result is ordinary editable adjustments.
+  - Result: `capcut_match_color(draft, timeline?, segmentId, referenceSegmentId, apply?, dryRun?)` measures 6 frames from the used range of each clip (frame list from ffprobe packets, exact frames picked by presentation time and decoded with select-by-pts, counts verified, otherwise refused), solves whole-number brightness/contrast/saturation/temperature/tint against a stated slider model, and with `apply: true` writes an ordinary `capcut_adjust` on those five sliders only. Refuses text, audio, compound, missing media, empty ranges, duplicate timestamps, files whose pictures have no display time (for example AVI with B-frames) and files with no start time. 3 review rounds (sampling blockers: wrong frame for 1-frame and last-frame ranges, silent fallback to frame 0, AVI B-frame pts dropped; all fixed) plus tests for every surviving mutant. 2326 tests / 2324 pass. UNVERIFIED: CapCut's slider scale and the colour result (`mcp-check-colour-match`).
 
 ## 5. Text, captions and stickers
 

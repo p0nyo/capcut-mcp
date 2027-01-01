@@ -92,6 +92,18 @@ export function buildAdjust(adj, ui, source) {
   delete base.id;
   return { ...base, type: adj.type, name: '', sub_type: 'none', version: adj.version, value: toStored(ui), adjust_params: [], apply_target_type: 0, time_range: null, bloom_params: null };
 }
+// Adjustment layer (CC-066): the material a layer clip names as its own. NO real project holds an adjustment layer (40 timeline files read-only: only video,
+// audio, text, sticker and effect tracks), so this is UNVERIFIED. The app's own engine knows a `segment_picture_adjust` clip kind beside `segment_filter` and
+// `segment_video_effect`, which says the layer is a clip of its own, not a clip effect; its JSON layout is not in any project here. It is built as a clip on a track of
+// type "adjust" whose material is one `materials.effects` entry of type "adjust" (not one of the slider types, so isAdjustMaterial is false for it) and whose
+// sliders are listed in the clip's own extra_material_refs, exactly like a video clip's sliders, with enable_adjust on.
+export const LAYER_TYPE = 'adjust';
+export const isLayerMaterial = m => !!m && typeof m === 'object' && !Array.isArray(m) && m.type === LAYER_TYPE;
+export function buildLayerMaterial(source) {
+  const base = source.template ? JSON.parse(JSON.stringify(source.template)) : { ...JSON.parse(JSON.stringify(BASE)), effect_id: source.effectId, resource_id: source.resourceId, path: source.path, lumi_hub_path: source.lumiHubPath || '' };
+  delete base.id;
+  return { ...base, type: LAYER_TYPE, name: 'Adjustment', sub_type: 'none', version: '', value: 1, adjust_params: [], apply_target_type: 2, time_range: null, bloom_params: null };
+}
 // the resource to copy: an adjust entry this project already has (reused as written), else the app's bundle in its effect cache (localAsset), else null
 export function findSource(content, local) {
   const t = (content.materials?.effects || []).find(m => isAdjustMaterial(m) && m.resource_id && m.path);
