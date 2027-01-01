@@ -22,7 +22,8 @@ import { installModel, MODELS } from './modelinstall.js';
 import { restrictedReason, paramsOfMaterial, personTargetReason } from './effects.js';
 import { projectAssets, projectFill, folderFill, textEffectMaterial } from './textfx.js';
 import { cloneReason, paramDefs } from './voicefx.js';
-import { findSource, ADJUSTS } from './adjust.js';
+import { findSource, ADJUSTS, isAdjustMaterial } from './adjust.js';
+import { matchColor } from './colormatch.js';
 import { HSL_BANDS } from './hsl.js';
 import { projectAssetReport } from './availability.js';
 import { searchAssets, cleanupNow, localAsset, findAnimation, findEffect, findFilter, findTextEffect, findVoiceEffect, voiceImitates, TYPES as ASSET_TYPES, findSticker, localSticker, searchAudio, findAudio, checkAsset } from './catalogue.js';
@@ -1395,6 +1396,28 @@ s.tool('capcut_adjust', `Set or reset the basic picture adjustments of one video
     const o = { segmentId: a.segmentId, settings: a.settings, reset: a.reset, source };
     if (a.dryRun) return { draft: a.draft, ...live.adjust({ ...o, dryRun: true }) };
     return edit(a, 'adjust', d => ({ draft: a.draft, ...d.adjust(o) }));
+  }));
+
+// ---- colour match (CC-070) ----
+s.tool('capcut_match_color', `Make one clip's colours closer to another's (CC-070), locally (ffmpeg; nothing is sent). Measures the clip segmentId (the target) and referenceSegmentId (both on the same timeline; video or image clips): 6 frames, the one showing at the start of each of 6 equal slots of the part of the file each clip uses (chosen from the file's own frame times; never a frame outside that part, refused when it holds no picture; a still image: its one picture), shrunk to 64x36, as 8-bit RGB in the file's own gamma-encoded values scaled 0 to 1 (luma = Rec.709 weights), pooled: mean and 5th/95th percentile luma, spread (p95 - p5), mean chroma (max - min of r, g, b), mean saturation and the three channel means. Then suggests basic sliders (brightness, contrast, saturation, temperature, tint; capcut_adjust's names and -100..100 range, whole numbers, clamped, zero ones left out) and answers the target's measurements, the reference's, the target's predicted after, and a difference before and after (RMS of the channel means, spread and chroma, in percent of full scale). apply: false (default) only reports. apply: true writes the suggestion as an ordinary capcut_adjust on the target (those five sliders are set; other sliders stay; undo and capcut_save work as for capcut_adjust); dryRun: true with apply shows what would be written and changes nothing. Honest limits: basic adjustments only (no curves, HSL, LUTs or per-region match), so the match is rough, and a clip with a different look in every shot is matched on its average. The measurement is of the SOURCE FILES: filters, effects, other adjustments, keyframes, masks and speed of the clips are not seen, and adjustments the target already has for these five sliders are overwritten. The sliders are solved against a stated model of the sliders (README, Colour match); CapCut's real slider scale is UNVERIFIED, so the predicted after is the model's, not CapCut's, and the result in CapCut may differ: check it by eye and nudge with capcut_adjust. Refused with nothing changed: text, audio, sticker and effect clips, compound clips, a clip with missing media, the same clip as target and reference, and files that are not ordinary image or video files.`,
+  { draft: z.string(), ...tlArg, segmentId: z.string().describe('the target clip, which is changed when apply is true'), referenceSegmentId: z.string().describe('the clip whose look is wanted'),
+    apply: z.boolean().optional().describe('write the suggested sliders as capcut_adjust would (default false: only report)'), dryRun: z.boolean().optional().describe('with apply: show what would be written, change nothing') },
+  wrap(async a => {
+    if (a.segmentId === a.referenceSegmentId) throw new Error('the target and the reference are the same clip; give two different clips');
+    const live = view(a.draft, a.timeline).d, t = live.colorClip(a.segmentId), r = live.colorClip(a.referenceSegmentId);
+    for (const [c, who] of [[t, 'target'], [r, 'reference']]) if (!fs.existsSync(c.file)) throw new Error(`the media file of the ${who} clip is missing on this computer`);
+    const m = matchColor(t, r), notes = [...(m.notes || [])];
+    delete m.notes;
+    const MINE = ['brightness', 'contrast', 'saturation', 'temperature', 'tone'], had = live.clipExtras(a.segmentId, 'effects').filter(x => isAdjustMaterial(x.material) && MINE.includes(x.material.type));
+    if (had.length) notes.push(`the target already has ${had.length} adjustment(s) among these five sliders; the measurement ignores them and the suggested sliders replace them`);
+    if (!Object.keys(m.suggested).length) notes.push('the clips already look alike by these measurements; no slider is suggested');
+    const out = { draft: a.draft, segmentId: a.segmentId, referenceSegmentId: a.referenceSegmentId, ...m, applied: false, ...(notes.length && { notes }),
+      limits: 'basic adjustments only; the slider scale of CapCut is UNVERIFIED (the predicted after uses a stated model); the clips were measured without their filters and effects' };
+    if (!a.apply) return out;
+    if (!Object.keys(m.suggested).length) return out;
+    const source = findSource(live.content, localAsset), o = { segmentId: a.segmentId, settings: m.suggested, source };
+    if (a.dryRun) return { ...out, dryRun: true, wouldApply: live.adjust({ ...o, dryRun: true }) };
+    return { ...out, applied: true, adjust: edit(a, 'match_color', d => d.adjust(o)) };
   }));
 
 // ---- adjustment layers (CC-066) ----

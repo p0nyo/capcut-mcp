@@ -397,12 +397,12 @@ Tool names leave out the `capcut_` prefix. All times are in seconds.
   - Out of scope: Downloading or making LUTs.
   - Done when: A strong test LUT shows in CapCut and survives reopening.
 
-- [!] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
+- [~] **CC-070 · Colour match** · Size M · Evidence – · Needs CC-065
   - Tool: `match_color(draft, segmentId, referenceSegmentId)`
   - Scope: Measure both clips locally, then suggest or apply basic adjustments.
   - Out of scope: CapCut's own colour match; perfect matching.
   - Done when: The measured difference drops on test clips, and the result is ordinary editable adjustments.
-  - Result: PARKED on local branch `parked/CC-070` after 3 review rounds. `capcut_match_color` is built and tested (2225 tests; solver improved the measured difference in 87 of 94 reviewer pairs, never out of range; apply writes an ordinary `capcut_adjust`; sampling picks the frame showing at each of 6 slot starts inside the used range and refuses rather than substituting frames; independent matrices of ~600 cases had no silent errors except one). Round 3 blocker: `listFrames` in src/colormatch.js silently drops packets whose ffprobe pts_time is N/A (AVI files with mpeg4 B-frames: 7 of 12 frames listed), so such a file can be measured on a wrong frame; fix: refuse when any packet has no pts (or use a verified dts-derived pts) and add an AVI B-frame test. Also add tests for the surviving mutants (range-end check, count check, retry, duplicate-timestamp check, seek margin, sort, slot rule `<=`), and consider that ordinary B-frame mp4 with a discard-flagged last packet and single-frame ts files are refused. A fresh implementer can pick up `parked/CC-070`, fix these and send it to one more review.
+  - Result: `capcut_match_color(draft, timeline?, segmentId, referenceSegmentId, apply?, dryRun?)` measures 6 frames from the used range of each clip (frame list from ffprobe packets, exact frames picked by presentation time and decoded with select-by-pts, counts verified, otherwise refused), solves whole-number brightness/contrast/saturation/temperature/tint against a stated slider model, and with `apply: true` writes an ordinary `capcut_adjust` on those five sliders only. Refuses text, audio, compound, missing media, empty ranges, duplicate timestamps, files whose pictures have no display time (for example AVI with B-frames) and files with no start time. 3 review rounds (sampling blockers: wrong frame for 1-frame and last-frame ranges, silent fallback to frame 0, AVI B-frame pts dropped; all fixed) plus tests for every surviving mutant. 2326 tests / 2324 pass. UNVERIFIED: CapCut's slider scale and the colour result (`mcp-check-colour-match`).
 
 ## 5. Text, captions and stickers
 
