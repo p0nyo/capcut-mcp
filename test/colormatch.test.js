@@ -8,7 +8,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { setup, media, findSegment, findMaterial } from './helpers/harness.js';
 import { sampleContent } from './helpers/fixtures.js';
-import { matchColor, readFrames, statsOf, applyModel, ffmpegFilter, distance, sampleRate } from '../src/colormatch.js';
+import { matchColor, readFrames, listFrames, chooseFrames, statsOf, applyModel, ffmpegFilter, distance, sampleRate } from '../src/colormatch.js';
 
 const draft = 'Sample';
 const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'capcut-colormatch-')));
@@ -33,6 +33,15 @@ function renderedDistance(target, ref, suggested) {
   const t = readFrames(target.file, { startUs: target.srcStartUs, durUs: target.srcDurUs, vf: ffmpegFilter(suggested) });
   return distance(statsOf(t), refStats);
 }
+const lumaOf = (f, o) => statsOf(readFrames(f, o)).lumaMean * 255;
+const lvl = i => 20 + 10 * i;
+const unique = (name, ext, n, rate, extra = []) => {
+  const f = path.join(dir, `${name}.${ext}`), seq = path.join(dir, `${name}-seq`); fs.mkdirSync(seq, { recursive: true });
+  for (let i = 0; i < n; i++) ff('-f', 'lavfi', '-i', `color=c=0x${lvl(i).toString(16).padStart(2, '0').repeat(3)}:s=64x36`, '-frames:v', '1', path.join(seq, `f${String(i + 1).padStart(3, '0')}.png`));
+  ff('-framerate', String(rate), '-i', path.join(seq, 'f%03d.png'), '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv444p', ...extra, f);
+  return f;
+};
+const near = (v, i) => Math.abs(v - lvl(i)) < 4;
 const match = (a, b) => matchColor(V(files[a]), V(files[b]));
 
 describe('colour match: pure parts', () => {
@@ -108,7 +117,6 @@ describe('colour match: measured clips', () => {
     assert.equal(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', f]).toString().trim(), String(levels.length));
     return f;
   };
-  const lumaOf = (f, o) => statsOf(readFrames(f, o)).lumaMean * 255;
   test('short clips and ranges at the ends of a file are measured on the right frames', () => {
     const fr = 1e6 / 30;
     const one = greys('g1', [180]), two = greys('g2', [60, 200]), five = greys('g5', [40, 80, 120, 160, 200]);
@@ -125,14 +133,6 @@ describe('colour match: measured clips', () => {
     { const v = lumaOf(tail, { startUs: 0, durUs: 20 * fr }); assert.ok(Math.abs(v - 50) < 6, `the first 20 frames (${v})`); }
   });
   // flat clips with a unique level per frame in other containers / rates / GOPs
-  const lvl = i => 20 + 10 * i;
-  const unique = (name, ext, n, rate, extra = []) => {
-    const f = path.join(dir, `${name}.${ext}`), seq = path.join(dir, `${name}-seq`); fs.mkdirSync(seq, { recursive: true });
-    for (let i = 0; i < n; i++) ff('-f', 'lavfi', '-i', `color=c=0x${lvl(i).toString(16).padStart(2, '0').repeat(3)}:s=64x36`, '-frames:v', '1', path.join(seq, `f${String(i + 1).padStart(3, '0')}.png`));
-    ff('-framerate', String(rate), '-i', path.join(seq, 'f%03d.png'), '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv444p', ...extra, f);
-    return f;
-  };
-  const near = (v, i) => Math.abs(v - lvl(i)) < 4;
   test('frame choice is exact in mov 29.97, ts with a long GOP, whole-file and past-the-end ranges', () => {
     const mov = unique('u-mov', 'mov', 8, 30000 / 1001), ts = unique('u-ts', 'ts', 12, 25, ['-g', '600', '-bf', '2']);
     const fr = 1e6 * 1001 / 30000;
@@ -159,6 +159,115 @@ describe('colour match: measured clips', () => {
   test('a playlist disguised as a picture is refused', () => {
     const f = path.join(dir, 'fake.png'); fs.writeFileSync(f, `ffconcat version 1.0\nfile '${files.plain}'\n`);
     assert.throws(() => matchColor({ file: f, image: true }, V(files.plain)), /not an ordinary image or video/);
+  });
+});
+
+// ffprobe / ffmpeg stand-ins on PATH: they run the real tool, but can log the arguments, fake the output, or break a call, so failure paths that real files rarely reach are checked
+describe('colour match: frame picking guards', () => {
+  const realOf = n => execFileSync('sh', ['-c', `command -v ${n}`]).toString().trim();
+  const shim = (name, body) => {
+    const d = fs.mkdtempSync(path.join(dir, 'shim-')), log = path.join(d, 'log');
+    fs.writeFileSync(path.join(d, name), `#!/bin/sh\necho "$*" >> '${log}'\n${body}\n`, { mode: 0o755 });
+    return { d, log, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []) };
+  };
+  const withPath = (d, fn) => { const old = process.env.PATH; process.env.PATH = `${d}:${old}`; try { return fn(); } finally { process.env.PATH = old; } };
+  const fakeProbe = text => shim('ffprobe', `cat <<'EOF'\n${text}\nEOF`);
+  const fr = (...t) => t.map((pts, i) => ({ pts, end: t[i + 1] ?? pts + 0.1 }));
+
+  test('an AVI with B-frames has packets without a display time: refused, never measured on a wrong frame', () => {
+    const f = path.join(dir, 'bframes.avi');
+    ff('-f', 'lavfi', '-i', 'testsrc2=s=64x36:r=25:d=0.48', '-c:v', 'mpeg4', '-bf', '2', '-f', 'avi', f);
+    const pts = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', f]).toString();
+    assert.ok(/N\/A/.test(pts), 'the test file really has packets with no pts');
+    assert.throws(() => listFrames(f), /without a display time/);
+    assert.throws(() => readFrames(f, { startUs: 0, durUs: 4.8e5 }), /without a display time/);
+    assert.throws(() => matchColor(V(f, { srcDurUs: 4.8e5 }), V(files.plain)), /without a display time/);
+  });
+  test('an ordinary mp4 with B-frames (out-of-order pts) is measured on the right frames', () => {
+    const f = unique('u-bf', 'mp4', 8, 50, ['-bf', '2']);
+    const fr50 = 1e6 / 50, v = lumaOf(f, { startUs: 5 * fr50 + 500, durUs: fr50 / 2 });
+    assert.ok(near(v, 5), `frame 5 (${v})`);
+  });
+  test('a file whose start time is unknown is refused', () => {
+    const f = path.join(dir, 'nostart.mpg');
+    ff('-f', 'lavfi', '-i', 'testsrc2=s=64x36:r=25', '-frames:v', '1', '-c:v', 'mpeg2video', f);
+    const r = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=start_time', '-of', 'csv=p=0', f]).toString().trim();
+    if (r === 'N/A') assert.throws(() => listFrames(f), /no start time/);
+    else assert.ok(listFrames(f).frames.length === 1);   // this ffmpeg reports a start time: nothing to refuse
+  });
+  test('packets are sorted by time, and two with the same time are refused', () => {
+    const s = fakeProbe('0.08,0.04\n0.00,0.04\n0.04,0.04\n0.5'), got = withPath(s.d, () => listFrames('x.mp4'));
+    assert.deepEqual(got.frames.map(f => f.pts), [0, 0.04, 0.08]); assert.equal(got.start, 0.5);
+    assert.deepEqual(got.frames.map(f => f.end), [0.04, 0.08, 0.12]);
+    const dup = fakeProbe('0.00,0.04\n0.04,0.04\n0.04,0.04\n0');
+    assert.throws(() => withPath(dup.d, () => listFrames('x.mp4')), /same time/);
+    const close = fakeProbe('0.04,0.04\n0.0400001,0.04\n0');
+    assert.throws(() => withPath(close.d, () => listFrames('x.mp4')), /same time/);
+    const empty = fakeProbe('0');
+    assert.throws(() => withPath(empty.d, () => listFrames('x.mp4')), /no picture/);
+  });
+  test('the end of the last frame uses its duration, or the step before it, or its own time', () => {
+    const a = withPath(fakeProbe('0.0,0.04\n0.04,N/A\n0').d, () => listFrames('x.mp4')).frames;
+    assert.equal(a[1].end, 0.08);   // no duration: the step
+    const b = withPath(fakeProbe('2.0,N/A\n0').d, () => listFrames('x.mp4')).frames;
+    assert.equal(b[0].end, 2.0);    // a single frame of unknown length is shown for no time
+    assert.throws(() => chooseFrames(b, 2.5, 3), /no picture/);
+    assert.deepEqual(chooseFrames(b, 1.5, 2.5).picks, [0, 0, 0, 0, 0, 0]);
+  });
+  test('chooseFrames: each boundary', () => {
+    const f = fr(0, 1, 2, 3, 4, 5, 6, 7);
+    assert.throws(() => chooseFrames(fr(10, 11), 0, 5), /no picture/, 'frames all after the range end');
+    assert.throws(() => chooseFrames(fr(0, 1), 5, 6), /no picture/, 'frames all before the range');
+    assert.throws(() => chooseFrames([{ pts: 0, end: 1 }, { pts: 1, end: 2 }, { pts: 5, end: 6 }], 2, 5), /no picture/, 'a frame starting exactly at the range end is outside it');
+    assert.deepEqual(chooseFrames(f, 0, 6).picks, [0, 1, 2, 3, 4, 5]);
+    // a frame that starts a tiny amount after the slot start still counts as the slot's frame only within the tolerance (pts <= slot start + EPS)
+    const sk = 1, eps = 2e-6, edge = fr(0, sk + eps, 2);
+    assert.deepEqual(chooseFrames(edge, 0, 6, 6).picks.slice(0, 2), [0, 1], 'at the tolerance it is the frame of the slot');
+    assert.deepEqual(chooseFrames(fr(0, sk + 2 * eps, 2), 0, 6, 6).picks.slice(0, 2), [0, 0], 'beyond the tolerance it is not');
+    // the part starts inside a frame that began before it: that frame, with a note; a frame that ended exactly at the start is not used
+    const mid = chooseFrames(fr(0, 1, 2), 1.5, 1.9, 2);
+    assert.deepEqual(mid.picks, [1, 1]); assert.match(mid.notes.join(' '), /between frames/);
+    const endsAtA = chooseFrames([{ pts: 0, end: 1 }, { pts: 1, end: 2 }], 1, 1.5, 2);
+    assert.deepEqual(endsAtA.picks, [1, 1]); assert.equal(endsAtA.notes.length, 0);
+    const shortEnd = chooseFrames([{ pts: 0, end: 1 }, { pts: 1.2, end: 2 }], 1, 1.5, 2);   // the frame before ended at 1 (= a): next frame
+    assert.deepEqual(shortEnd.picks[0], 1);
+  });
+  test('chooseFrames refuses a NaN or missing start instead of taking frame 0', () => {
+    for (const [a, b] of [[NaN, 1], [0, NaN], [undefined, 1], [0, undefined], [NaN, NaN]]) assert.throws(() => chooseFrames(fr(0, 1, 2), a, b), /no valid start or length/);
+    assert.throws(() => readFrames(files.plain, { startUs: NaN, durUs: 1e6 }), /no valid start or length/);
+  });
+  test('an empty or negative used part is refused', () => {
+    for (const durUs of [0, -5, NaN, undefined]) assert.throws(() => readFrames(files.plain, { startUs: 0, durUs }), /no length/);
+  });
+  test('the frames are read from 3 s before the first one chosen, and from the start when that comes back short', () => {
+    const f = unique('u-seek', 'mp4', 8, 1);   // 1 frame per second: frame k at k s
+    const real = realOf('ffmpeg'), pass = shim('ffmpeg', `exec '${real}' "$@"`);
+    const got = withPath(pass.d, () => readFrames(f, { startUs: 6e6, durUs: 1.5e6, n: 2 }));
+    assert.ok(near(statsOf([got[0]]).lumaMean * 255, 6));
+    const c = pass.calls();
+    assert.equal(c.length, 1); assert.match(c[0], /-ss 3\.000000 /, c[0]);
+    // the seeking call returns nothing: the retry from the start gets the frames
+    const flaky = shim('ffmpeg', `case "$*" in *" -ss "*) exit 0;; esac\nexec '${real}' "$@"`);
+    const again = withPath(flaky.d, () => readFrames(f, { startUs: 6e6, durUs: 1.5e6, n: 2 }));
+    assert.ok(near(statsOf([again[0]]).lumaMean * 255, 6));
+    const fc = flaky.calls(); assert.equal(fc.length, 2); assert.ok(/ -ss /.test(fc[0]) && !/ -ss /.test(fc[1]), JSON.stringify(fc));
+    // a first frame under 3 s into the file is read without a seek
+    const early = shim('ffmpeg', `exec '${real}' "$@"`);
+    withPath(early.d, () => readFrames(f, { startUs: 2e6, durUs: 1.5e6, n: 2 }));
+    assert.ok(!/ -ss /.test(early.calls()[0]), early.calls()[0]);
+  });
+  test('when the wrong number of frames comes back both times, nothing is measured', () => {
+    const f = unique('u-count', 'mp4', 8, 1), real = realOf('ffmpeg');
+    // every call loses its last frame
+    const lossy = shim('ffmpeg', `'${real}' "$@" | head -c 13824`);   // one 64x36x3 frame = 6912 bytes; two frames wanted, two sent... so send one
+    const one = shim('ffmpeg', `'${real}' "$@" | head -c 6912`);
+    assert.throws(() => withPath(one.d, () => readFrames(f, { startUs: 0, durUs: 8e6, n: 2 })), /could not be picked out exactly \(1 of 2 came back/);
+    assert.equal(one.calls().length, 2, 'the retry happened before giving up');
+    const ok = withPath(lossy.d, () => readFrames(f, { startUs: 0, durUs: 8e6, n: 2 }));
+    assert.equal(ok.length, 2);
+    // more frames than chosen is just as wrong
+    const extra = shim('ffmpeg', `'${real}' "$@" | (cat; cat /dev/zero | head -c 6912)`);
+    assert.throws(() => withPath(extra.d, () => readFrames(f, { startUs: 0, durUs: 8e6, n: 2 })), /could not be picked out exactly \(3 of 2/);
   });
 });
 

@@ -33,13 +33,16 @@ export function listFrames(file) {
   if (r.error?.code === 'ENOENT') throw new Error('ffprobe is not installed, so colours cannot be measured');
   if (r.error || r.status !== 0) throw new Error(`could not list the frames of ${path.basename(file)}`);
   const lines = r.stdout.toString().split('\n').map(l => l.trim()).filter(Boolean), pk = [];
-  let start = 0;
+  let start = NaN;
   for (const l of lines) {
     const [a, b] = l.split(',');
     const t = parseFloat(a);
-    if (b === undefined) { if (Number.isFinite(t)) start = t; continue; }   // the format line has one field
-    if (Number.isFinite(t)) pk.push({ pts: t, dur: parseFloat(b) });
+    if (b === undefined) { start = t; continue; }   // the format line has one field (N/A gives NaN)
+    // a packet without a presentation time (seen in AVI with B-frames) cannot be placed, and leaving it out would measure a wrong frame: refuse
+    if (!Number.isFinite(t)) throw new Error(`${path.basename(file)} has pictures without a display time (an AVI with B-frames, for example), so the right frame cannot be picked; convert it to mp4 first`);
+    pk.push({ pts: t, dur: parseFloat(b) });
   }
+  if (!Number.isFinite(start)) { if (pk.length) throw new Error(`${path.basename(file)} has no start time, so the used part cannot be placed in it`); start = 0; }
   pk.sort((x, y) => x.pts - y.pts);
   for (let i = 1; i < pk.length; i++) if (pk[i].pts <= pk[i - 1].pts + EPS) throw new Error(`${path.basename(file)} has two pictures with the same time, so its frames cannot be told apart`);
   const step = pk.length > 1 ? pk[pk.length - 1].pts - pk[pk.length - 2].pts : 0;
@@ -50,6 +53,7 @@ export function listFrames(file) {
 
 // the frames (indices into `frames`) for the n slots of [a, b) (seconds, file timeline), with a note when something is not as it seems
 export function chooseFrames(frames, a, b, n = MATCH.frames) {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !(n >= 1)) throw new Error('the used part of the file has no valid start or length');
   const picks = [], notes = [];
   let before = false;
   for (let k = 0; k < n; k++) {
