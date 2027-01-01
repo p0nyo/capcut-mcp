@@ -38,22 +38,36 @@ export function probeAudio(file) {
   return { hasAudio: true, audioRate: Number(a.sample_rate) || 48000, audioChannels: Math.min(Number(a.channels) || 2, 8), durationSec, startTime: num(j.format?.start_time) };
 }
 
+// where the first sound stream ends in the file's own time (null when it is not known)
+function audioEnd(file) {
+  try {
+    const j = JSON.parse(execFileSync('ffprobe', ['-v', 'error', ...SAFE_INPUT, '-select_streams', 'a:0', '-show_entries', 'stream=start_time,duration', '-of', 'json', `file:${file}`], { timeout: 30000, maxBuffer: 1 << 20 }).toString()).streams?.[0];
+    return Number.isFinite(parseFloat(j?.duration)) ? num(j.duration) + num(j.start_time) : null;
+  } catch { return null; }
+}
+
 // The frames a clip shows inside source range [startSec, startSec + durSec): times in the file's own time (ffprobe), from the one showing at
 // startSec (the last at or before it; the first one if none is) up to the last one before the end. -> { times (file time), first, last, startTime }
 export function framesIn(file, startSec, durSec, startTime, eps = 5e-6, margin = 1) {
   const from = startSec + startTime, to = startSec + durSec + startTime;
+  // ffprobe stops a read by decode time, so with -read_intervals it can stop before the frames that still belong to the range (a frame that
+  // stands over a gap of a second or more, sound interleaved ahead of the picture). So the end grows until a frame at or past the end of the
+  // range has been seen, and the last try reads to the end of the file; a listing that reaches the file's end is complete.
   for (const lo of [Math.max(0, from - Math.max(10, margin)), 0]) {
-    const r = spawnSync('ffprobe', ['-v', 'error', ...SAFE_INPUT, '-select_streams', 'v:0', '-read_intervals', `${lo.toFixed(6)}%${(to + margin).toFixed(6)}`,
-      '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'csv=p=0', `file:${file}`], { timeout: REVERSE.timeout, maxBuffer: 1 << 28 });
-    if (r.error?.code === 'ENOENT') throw new Error('ffprobe is not installed, so the frames cannot be found; nothing was changed');
-    if (r.error || r.status !== 0) throw new Error(`could not read the frame times of ${path.basename(file)}; nothing was changed`);
-    const raw = String(r.stdout).split('\n').map(x => parseFloat(x.split(',')[0])).filter(Number.isFinite), all = [...new Set(raw)].sort((a, b) => a - b);
-    const atOrBefore = all.filter(t => t <= from + eps);
-    if (!atOrBefore.length && lo > 0) continue;
-    const f0 = atOrBefore.length ? atOrBefore[atOrBefore.length - 1] : all[0];
-    const times = all.filter(t => t >= f0 && t < to - eps);
-    const last = times[times.length - 1], same = raw.filter(t => t >= f0 && t <= last).length - times.length;   // frames sharing a time
-    return { times, first: times[0], last, startTime, same };
+    for (const end of [to + margin, to + Math.max(margin, 10) * 8, Infinity]) {
+      const whole = !Number.isFinite(end), r = spawnSync('ffprobe', ['-v', 'error', ...SAFE_INPUT, '-select_streams', 'v:0', ...(whole && lo === 0 ? [] : ['-read_intervals', whole ? `${lo.toFixed(6)}%` : `${lo.toFixed(6)}%${end.toFixed(6)}`]),
+        '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'csv=p=0', `file:${file}`], { timeout: REVERSE.timeout, maxBuffer: 1 << 28 });
+      if (r.error?.code === 'ENOENT') throw new Error('ffprobe is not installed, so the frames cannot be found; nothing was changed');
+      if (r.error || r.status !== 0) throw new Error(`could not read the frame times of ${path.basename(file)}; nothing was changed`);
+      const raw = String(r.stdout).split('\n').map(x => parseFloat(x.split(',')[0])).filter(Number.isFinite), all = [...new Set(raw)].sort((a, b) => a - b);
+      if (!whole && !all.some(t => t >= to - eps)) continue;   // the read may have stopped early: look further
+      const atOrBefore = all.filter(t => t <= from + eps);
+      if (!atOrBefore.length && lo > 0) break;   // not the frame showing at the start: read from the beginning
+      const f0 = atOrBefore.length ? atOrBefore[atOrBefore.length - 1] : all[0];
+      const times = all.filter(t => t >= f0 && t < to - eps);
+      const last = times[times.length - 1], same = raw.filter(t => t >= f0 && t <= last).length - times.length;   // frames sharing a time
+      return { times, first: times[0], last, startTime, same };
+    }
   }
   return { times: [] };
 }
@@ -78,6 +92,10 @@ export function plan(source, projectDir, { kind, startSec, durSec, audio = 'reve
     if (startSec + durSec > info.durationSec + 0.05) throw new Error(`the clip uses ${startSec.toFixed(3)} s to ${(startSec + durSec).toFixed(3)} s of ${name}, which is only ${info.durationSec.toFixed(3)} s long; nothing was changed`);
     if (info.rate > REVERSE.maxFps) throw new Error(`${name} runs at ${info.rate.toFixed(0)} frames a second; reversing is limited to ${REVERSE.maxFps} (the copy gets a held last picture and must stay under the 240 fps the tool can read back); nothing was changed`);
     if (audio === 'reverse' && info.hasAudio && info.audioChannels > 8) throw new Error(`${name} has ${info.audioChannels} sound channels; at most 8 are supported`);
+    if (audio === 'reverse' && info.hasAudio) {
+      const a = audioEnd(source);
+      if (a !== null && startSec + info.startTime >= a - 0.001) throw new Error(`the sound of ${name} ends at ${(a - info.startTime).toFixed(3)} s, before the part the clip uses (from ${startSec.toFixed(3)} s), so there is no sound to reverse; use audio "mute"; nothing was changed`);
+    }
     frames = framesIn(source, startSec, durSec, info.startTime, undefined, Math.min(120, Math.max(1, 30 / info.rate)));   // (ffprobe stops by decode time: a few frames of delay are a long time at 1 frame a second)
     if (!frames.times.length) throw new Error(`no picture was found in the range the clip uses of ${name}; nothing was changed`);
     memory = memoryBytes(info.width, info.height, frames.times.length);
@@ -91,12 +109,13 @@ export function plan(source, projectDir, { kind, startSec, durSec, audio = 'reve
     // only the first durSec of it: frames that would land after that are lost. One is the frame showing at the start (M3); more mean a hole.
     const lost = t.filter(x => x - t[0] >= durSec - 1e-6).length;
     if (lost > 1) throw new Error(`${name} has uneven frame spacing in the range the clip uses (a gap of up to ${(Math.max(...t.slice(1).map((x, i) => x - t[i]))).toFixed(2)} s between pictures), so ${lost} of its ${t.length} pictures would fall outside the clip's length once reversed; nothing was changed. Make the file constant frame rate first, or reverse a different part`);
-    const gap = Math.max(minGap, 1 / 240), need = durSec - span;
+    const gap = Math.max(minGap, 1 / 100), need = durSec - span;   // (held pictures at least 10 ms apart: a few pictures in a few milliseconds would read as over 240 frames a second)
     frames.pad = Math.max(2, Math.min(4, Math.ceil(need / gap - 1e-6)));
     frames.padGap = Math.max(gap, need / frames.pad);
     frames.span = span;
     const wantSound = audio === 'reverse' && info.hasAudio;
-    est = estimateVideo({ ...info, hasAudio: wantSound, durationSec: durSec, size: info.size * durSec / info.durationSec, frames: frames.times.length }, { width: info.width, height: info.height }, 'video');
+    // (the ceiling is per frame: a source of a frame every few seconds would otherwise get a buffer smaller than one picture and come out as grey mush)
+    est = estimateVideo({ ...info, rate: Math.max(info.rate, 30), hasAudio: wantSound, durationSec: durSec, size: info.size * durSec / info.durationSec, frames: frames.times.length }, { width: info.width, height: info.height }, 'video');
   }
   const dir = path.join(projectDir, 'Resources', REVERSE.dir);
   const out = path.join(dir, `${stemOf(source)}-reversed-${pathKey(stored)}-${crypto.randomBytes(6).toString('hex')}.${kind === 'audio' ? 'wav' : 'mov'}`);
@@ -106,14 +125,15 @@ export function plan(source, projectDir, { kind, startSec, durSec, audio = 'reve
   return { source, out, dir, projectDir, kind, info, startSec, durSec, audio, frames, memoryBytes: memory, ...est, freeBytes: free };
 }
 
+const selectMargin = p => { const t = p.frames.times, gap = t.length > 1 ? Math.min(...t.slice(1).map((x, i) => x - t[i])) : 1 / p.info.rate; return Math.min(0.01, Math.max(1e-4, gap / 3)); };
+
 export function renderArgs(p, out) {
   const { info } = p, E = p.startSec + p.durSec, z = info.startTime || 0;
   const aStart = p.startSec.toFixed(6), aEnd = E.toFixed(6), afilter = `atrim=start=${aStart}:end=${aEnd},asetpts=PTS-STARTPTS,areverse,asetpts=PTS-STARTPTS`;
   if (p.kind === 'audio') return [...SAFE_INPUT, '-t', (E + (info.startTime || 0) + 1).toFixed(6), '-i', `file:${p.source}`, '-map', '0:a:0', '-vn', '-af', afilter, '-c:a', 'pcm_s16le', '-f', 'wav', `file:${out}`];
   // frame times in file time -> the time ffmpeg's filters see (its start is the file's start time)
   // select (not trim: trim dropped the last frame of avi files); a margin of a third of the closest frame gap covers the rounding of millisecond timebases (mkv, webm, avi)
-  const t = p.frames.times, gap = t.length > 1 ? Math.min(...t.slice(1).map((x, i) => x - t[i])) : 1 / info.rate, m = Math.min(0.01, Math.max(1e-4, gap / 3));
-  const a = p.frames.first - z - m, b = p.frames.last - z + m;
+  const m = selectMargin(p), a = p.frames.first - z - m, b = p.frames.last - z + m;
   const nf = p.frames.times.length, pad = `,tpad=stop_mode=clone:stop=${p.frames.pad},setpts='if(gte(N,${nf}),PREV_OUTPTS+max(1,round(${p.frames.padGap.toFixed(6)}/TB)),PTS)'`;
   const vfilter = `select='gte(t,${Math.max(0, a).toFixed(6)})*lt(t,${b.toFixed(6)})',setpts=PTS-STARTPTS,format=yuv420p,reverse,setpts=PTS-STARTPTS${pad}`;
   const sound = p.audio === 'reverse' && info.hasAudio;
@@ -149,6 +169,31 @@ function removeStaleParts(dir) {
   }
 }
 
+// 16x16 grey thumbnails of the pictures `vf` lets through, in the order they are decoded (a few hundred bytes each)
+const THUMB = 16 * 16;
+function thumbs(file, vf, tSec) {
+  const out = run([...SAFE_INPUT, '-t', tSec.toFixed(6), '-i', `file:${file}`, '-map', '0:v:0', '-an', '-sn', '-dn', '-vf', `${vf}format=yuv420p,scale=16:16:flags=area,format=gray`, '-fps_mode', 'passthrough', '-f', 'rawvideo', '-'], 'comparing the pictures of the copy with the clip', REVERSE.timeout);
+  return Array.from({ length: Math.floor(out.length / THUMB) }, (_, i) => out.subarray(i * THUMB, (i + 1) * THUMB));
+}
+const distance = (a, b) => { let s = 0; for (let i = 0; i < THUMB; i++) s += Math.abs(a[i] - b[i]); return s / THUMB; };
+
+// The pictures themselves: decode the range of the ORIGINAL (by time, with ffmpeg, independent of the ffprobe list) and the copy, and
+// require picture i of the copy to be picture (n - 1 - i) of the original: within half the distance to the nearest different neighbour
+// (and 6 of 255 at most), so a missing, repeated or shifted picture cannot pass; identical neighbours may trade places. Not verifiable -> refused.
+function checkPictures(p, file) {
+  const z = p.info.startTime || 0, E = p.startSec + p.durSec, m = selectMargin(p), n = p.frames.times.length;
+  const a = Math.max(0, p.frames.first - z - m), b = E - 5e-6;
+  const src = thumbs(p.source, `select='gte(t,${a.toFixed(6)})*lt(t,${b.toFixed(6)})',setpts=PTS-STARTPTS,`, Math.max(E, b) + z + 2);
+  if (src.length !== n) throw new Error(`the pictures of the clip could not be verified: ${src.length} were decoded from the original in the range, ${n} were expected, so the copy was not kept; nothing was changed`);
+  const out = thumbs(file, '', p.durSec + (p.frames.span || 0) + 10);
+  if (out.length < n) throw new Error(`only ${out.length} of the ${n} pictures of the clip could be compared in the copy, so it was not kept; nothing was changed`);
+  for (let i = 0; i < n; i++) {
+    const j = n - 1 - i, near = [src[j - 1], src[j + 1]].filter(Boolean).map(x => distance(x, src[j])).filter(d => d > 0.5);
+    const tol = Math.min(6, near.length ? Math.min(...near) / 2 : 6);
+    if (distance(out[i], src[j]) > tol) throw new Error(`picture ${i + 1} of the copy is not picture ${n - i} of the clip backwards (a picture is missing, repeated or changed), so it was not kept; nothing was changed`);
+  }
+}
+
 // the finished file: size, the number of frames, a length not shorter than the range, sound only when asked
 export function check(p, file) {
   if (p.kind === 'audio') {
@@ -166,7 +211,8 @@ export function check(p, file) {
   const end = (p.frames.span || 0) + (p.frames.pad || 0) * (p.frames.padGap || 0);
   if (o.durationSec > Math.max(end, p.durSec) + (p.frames.padGap || 0) + 0.1) throw new Error(`the copy is ${o.durationSec.toFixed(2)} s long, but the range is ${p.durSec.toFixed(2)} s, so it was not kept; nothing was changed`);
   const wantSound = p.audio === 'reverse' && p.info.hasAudio;
-  if (wantSound !== o.hasAudio) throw new Error(wantSound ? 'the copy lost the sound, so it was not kept; nothing was changed' : 'the copy has sound although it was to be muted, so it was not kept; nothing was changed');
+  if (wantSound !== o.hasAudio) throw new Error(wantSound ? 'the copy lost the sound (the original\'s sound may be too short or unreadable over this range; audio "mute" skips it), so it was not kept; nothing was changed' : 'the copy has sound although it was to be muted, so it was not kept; nothing was changed');
+  checkPictures(p, file);
   return o;
 }
 

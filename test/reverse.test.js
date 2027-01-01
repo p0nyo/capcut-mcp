@@ -473,3 +473,47 @@ describe('reverse: variable frame rate, offsets and low frame rates', () => {
     }
   });
 });
+
+// ---- pictures that ffprobe's interval read loses, and the guards of check() (stand-ins for ffprobe on PATH) ----
+describe('reverse: the list of frames and the check of the finished copy', () => {
+  const realOf = n => execFileSync('sh', ['-c', `command -v ${n}`]).toString().trim();
+  const shim = body => { const d = fs.mkdtempSync(path.join(dir, 'shim-')); fs.writeFileSync(path.join(d, 'ffprobe'), `#!/bin/sh\nREAL='${realOf('ffprobe')}'\n${body}\n`, { mode: 0o755 }); return d; };
+  const withPath = (d, fn) => { const old = process.env.PATH; process.env.PATH = `${d}:${old}`; try { return fn(); } finally { process.env.PATH = old; } };
+  test('a picture standing over a long gap, with sound interleaved, is not lost (ffprobe stops an interval read before it)', () => {
+    // 12 pictures, a hole of 6 s, 28 more; B-frames and aac sound; the range starts in the first part and ends inside the hole
+    const gap = ff('gap.mp4', ...lav('color=c=black:s=64x48:r=24:d=3'), ...chirp, '-vf', `${COUNTER},setpts='if(gte(N\\,12)\\,PTS+6/TB\\,PTS)',format=yuv420p`, '-frames:v', '40', '-fps_mode', 'vfr', '-c:v', 'libx264', '-crf', '8', '-bf', '2', '-c:a', 'aac');
+    for (const [S, D] of [[0.1, 2], [0.3, 3.5], [0.2, 0.8]]) {
+      const r = reversed(gap, S, D), f = framesIn(gap, S, D, 0);
+      assert.equal(f.times.length, r.want.length, `${S} ${D}`);
+    }
+  });
+  test('a list that lacks a picture is refused, never turned into a copy with a repeated one', () => {
+    const lacking = shim(`case "$*" in *best_effort_timestamp_time*) "$REAL" "$@" | grep -v '^1\\.4583';; *) exec "$REAL" "$@";; esac`);
+    const d = proj();
+    assert.throws(() => withPath(lacking, () => make(plan(counter, d, { kind: 'video', startSec: 0.5, durSec: 1 }))), /could not be verified/);
+    assert.equal(fs.existsSync(path.join(d, 'Resources', 'mcp_reverse')) && fs.readdirSync(path.join(d, 'Resources', 'mcp_reverse')).length, false, 'nothing is left behind');
+  });
+  test('check: a copy with a picture swapped for another is refused', () => {
+    const d = proj(), p = plan(counter, d, { kind: 'video', startSec: 0.5, durSec: 1 }); make(p);
+    const other = plan(counter, d, { kind: 'video', startSec: 1.5, durSec: 1 }); make(other);
+    assert.throws(() => check({ ...p, out: other.out }, other.out), /is not picture/);
+    assert.ok(check(p, p.out));
+  });
+  test('check: the decode count of the copy is verified (stand-in for ffprobe that reports fewer decodable pictures)', () => {
+    const d = proj(), p = plan(counter, d, { kind: 'video', startSec: 0.5, durSec: 1 }); make(p);
+    const real = p.frames.times.length, packets = real + p.frames.pad;
+    const report = n => shim(`case "$*" in *-count_frames*) echo '{"streams":[{"nb_read_packets":"${packets}","nb_read_frames":"${n}"}]}';; *) exec "$REAL" "$@";; esac`);
+    assert.throws(() => withPath(report(real - 1), () => check(p, p.out)), new RegExp(`only ${real - 1} of the ${real} pictures of the clip can be decoded`));
+    assert.ok(withPath(report(real), () => check(p, p.out)), 'as many as the clip has is enough');
+    assert.ok(withPath(report(packets), () => check(p, p.out)));
+  });
+  test('a sound that ends before the range is refused with a reason; a short range of one picture works; a very sparse file keeps its pictures', () => {
+    const shortSound = ff('shortsound.mp4', ...lav('color=c=black:s=64x48:r=24:d=3'), ...lav('aevalsrc=0.5*sin(2*PI*300*t):s=48000:d=0.5:c=mono'), '-vf', `${COUNTER},format=yuv420p`, '-c:v', 'libx264', '-crf', '8', '-c:a', 'aac');
+    assert.throws(() => plan(shortSound, proj(), { kind: 'video', startSec: 1, durSec: 1 }), /sound of shortsound.mp4 ends at.*audio "mute"/);
+    assert.ok(plan(shortSound, proj(), { kind: 'video', startSec: 1, durSec: 1, audio: 'mute' }).frames.times.length > 20);
+    const f24 = counterIn('tiny.mp4', 24, '-c:v', 'libx264', '-crf', '8');
+    assert.equal(reversed(f24, 0.019, 0.01).want.length, 1);
+    const sparse = ff('sparse.mov', ...lav('color=c=black:s=64x48:r=24:d=3'), '-vf', `${COUNTER},setpts='N*3.5/TB',format=yuv420p`, '-frames:v', '5', '-fps_mode', 'vfr', '-c:v', 'libx264', '-crf', '8', '-bf', '2');
+    assert.equal(reversed(sparse, 7.663, 5.988).want.length, 2);
+  });
+});
